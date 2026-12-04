@@ -1,8 +1,10 @@
+#include "app/settings.h"
 #include "controller/report.h"
 #include "controller/sensor_clock.h"
 #include "interaction/gestures.h"
 #include "platform/json.h"
 #include "steamvr/codec.h"
+#include "steamvr/optical_socket.h"
 #include "tracking/acquisition.h"
 #include "tracking/math.h"
 #include "tracking/position.h"
@@ -150,9 +152,30 @@ int main() {
         parent = child;
     }
     rejects([&] { json::encode(nested.get()); });
+    auto old_settings = json::parse(R"({"brightness":90,"smoothing_ms":25})");
+    auto settings = Settings::from_json(old_settings.get());
+    assert(settings.pointer_angle_deg == -12 && settings.brightness == 90 &&
+           settings.smoothing_ms == 25);
+    for (const int degrees : {MinPointerAngle, 0, MaxPointerAngle}) {
+        settings.pointer_angle_deg = degrees;
+        assert(Settings::from_json(settings.to_json().get()).pointer_angle_deg == degrees);
+    }
+    for (const auto value : {"null", "1.5", "\"12\"", "-31", "31"}) {
+        auto invalid =
+            json::parse(std::string(R"({"brightness":90,"smoothing_ms":25,"pointer_angle_deg":)") +
+                        value + "}");
+        rejects([&] { Settings::from_json(invalid.get()); });
+    }
     rejects([&] { bridge_input(0, 1, std::nullopt, {}, false); });
     auto input = bridge_input(10, 10.1, std::nullopt, {}, false);
     assert(wire::app_input(input, 10.1, 0, 10));
+    assert(input.pointer_angle_deg == DefaultPointerAngle);
+    optical::Packet packet;
+    packet.version = 1;
+    packet.input.pointer_angle_deg = 1;
+    assert(!packet.read_header());
+    packet.input.pointer_angle_deg = 0;
+    assert(packet.read_header() && packet.input.pointer_angle_deg == DefaultPointerAngle);
     InputControls confirmed;
     confirmed.activate = false;
     input = bridge_input(10, 10.1, std::nullopt, confirmed, true);
@@ -167,6 +190,8 @@ int main() {
     assert(!wire::app_input(input, 10.1, 0, 10));
     input.buttons = 16u;
     assert(wire::app_input(input, 10.1, 0, 10));
+    input.pointer_angle_deg = MaxPointerAngle + 1;
+    assert(!wire::app_input(input, 10.1, 0, 10));
     for (int i = 0; i < 10000; ++i) {
         const double time = 10 + i * .01;
         position.sample(time, {}, 0);

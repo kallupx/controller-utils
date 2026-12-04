@@ -617,7 +617,8 @@ std::optional<BodyPoseMessage> OpticalSession::step(const std::vector<Controller
         if (serial.size() >= sizeof(packet.serial))
             throw std::runtime_error("Invalid controller serial");
         serial.copy(packet.serial, serial.size());
-        packet.input = bridge_input(started, now, driver_pose, controls, input.native_active);
+        packet.input = bridge_input(started, now, driver_pose, controls, input.native_active,
+                                    settings.pointer_angle_deg);
         if (cursor_only)
             packet.input.flags |= wire::TouchpadCursor;
         const ssize_t n = send(driver.get(), &packet, sizeof(packet), MSG_NOSIGNAL);

@@ -1,5 +1,6 @@
 #pragma once
 #include "body_pose.h"
+#include "interaction/pointer_angle.h"
 #include "platform/json.h"
 #include <functional>
 #include <variant>
@@ -18,7 +19,7 @@ struct Status {
     std::string message, pointer_label;
     bool enabled, binding_capture, steam_shortcuts, autostart, pinned;
     double brightness, smoothing;
-    int pointer_buttons;
+    int pointer_buttons, pointer_angle_deg;
     std::optional<bool> gamepad_connected, status_attention;
     std::optional<SoftwareUpdate> update;
 };
@@ -48,6 +49,9 @@ struct Action {
 struct PointerEnabled {
     bool enabled;
 };
+struct PointerAngle {
+    int degrees;
+};
 struct KeyboardState {
     double time;
     bool visible, gaze_valid, gaze_on_keyboard;
@@ -56,7 +60,8 @@ struct OriginChanged {
     std::array<float, 12> transform;
 };
 struct Quit {};
-using Event = std::variant<Action, PointerEnabled, KeyboardState, OriginChanged, Quit>;
+using Event =
+    std::variant<Action, PointerEnabled, PointerAngle, KeyboardState, OriginChanged, Quit>;
 using EventSink = std::function<void(Event)>;
 json::Value event_json(const Event &event);
 } // namespace ct::ui

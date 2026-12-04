@@ -70,7 +70,7 @@ class Provider final : public vr::IServerTrackedDeviceProvider {
             const auto n = recv(peer.get(), &p, sizeof(p), MSG_TRUNC | MSG_DONTWAIT);
             if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
                 break;
-            if (n != sizeof(p) || p.version != 1 || !memchr(p.serial, 0, sizeof(p.serial))) {
+            if (n != sizeof(p) || !p.read_header()) {
                 release();
                 return;
             }

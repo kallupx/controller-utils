@@ -68,9 +68,13 @@ std::optional<Command> command(json_object *object) {
         const double light = number(field(object, "brightness"));
         const double blend = number(field(object, "smoothing_ms"));
         const double binding = number(field(object, "pointer_buttons"));
+        json_object *angle = nullptr;
+        const auto degrees = json_object_object_get_ex(object, "pointer_angle_deg", &angle)
+                                 ? json::integer(angle)
+                                 : DefaultPointerAngle;
         if (binding <= 0 || binding > 0x0ccfffff || binding != int(binding) ||
             (uint32_t(binding) & ~0x0ccfffffu) || light < 0 || light > 100 || blend < 0 ||
-            blend > 150)
+            blend > 150 || !valid_pointer_angle(degrees))
             throw std::runtime_error("invalid control settings");
         Status result{text(object, "message", 240),
                       text(object, "pointer_label", 120),
@@ -82,6 +86,7 @@ std::optional<Command> command(json_object *object) {
                       light,
                       blend,
                       int(binding),
+                      int(degrees),
                       {},
                       {},
                       {}};
@@ -153,6 +158,9 @@ json::Value event_json(const Event &event) {
             } else if constexpr (std::is_same_v<T, PointerEnabled>) {
                 add("op", json_object_new_string("pointer_enabled"));
                 add("enabled", json_object_new_boolean(value.enabled));
+            } else if constexpr (std::is_same_v<T, PointerAngle>) {
+                add("op", json_object_new_string("pointer_angle"));
+                add("degrees", json_object_new_int(value.degrees));
             } else if constexpr (std::is_same_v<T, KeyboardState>) {
                 add("op", json_object_new_string("keyboard_state"));
                 add("time", json_object_new_double(value.time));

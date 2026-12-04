@@ -9,6 +9,8 @@ struct Dashboard {
     static constexpr int width = 1200, height = 800;
     static constexpr int padding = 24, content_x = 256 + padding, content_right = width - padding;
     static constexpr int content_width = content_right - content_x;
+    static constexpr int angle_row = 352, angle_start = 856, angle_end = 1138;
+    static constexpr char angle_slider[] = "pointer_angle";
     vr::IVROverlay *api;
     ct::ui::EventSink emit;
     vr::VROverlayHandle_t panel = 0, thumbnail = 0;
@@ -26,6 +28,8 @@ struct Dashboard {
     bool steam_shortcuts = true;
     std::string pointer_label = "R4";
     int brightness = 100, smoothing = 20, page = 0, pointer_buttons = 0x80;
+    int pointer_angle_deg = ct::DefaultPointerAngle;
+    float angle_mouse_x = 0;
     cairo_surface_t *artwork = nullptr;
     const char *hovered = nullptr;
     const char *pressed = nullptr;
@@ -45,7 +49,7 @@ struct Dashboard {
         {1094, 407, 58, 58, 0, Step, "smoothing_up", "+"},
         {280, 136, content_width, 96, 1, Switch, "input_toggle", ""},
         {954, 262, 198, 60, 1, Action, "pointer_binding", "R4"},
-        {280, 576, content_width, 96, 1, Switch, "steam_shortcuts", ""},
+        {280, 608, content_width, 80, 1, Switch, "steam_shortcuts", ""},
         {280, 136, content_width, 80, 2, Switch, "autostart", ""},
         {280, 228, content_width, 80, 2, Switch, "pinned", ""},
         {280, 372, content_width, 80, 2, Switch, "automatic_updates", ""},
@@ -158,6 +162,10 @@ struct Dashboard {
         enabled = next->enabled;
         brightness = int(next->brightness);
         smoothing = int(next->smoothing);
+        if (pressed != angle_slider) {
+            dirty |= pointer_angle_deg != next->pointer_angle_deg;
+            pointer_angle_deg = next->pointer_angle_deg;
+        }
         autostart = next->autostart;
         pointer_buttons = next->pointer_buttons;
         pinned = next->pinned;
@@ -177,6 +185,9 @@ struct Dashboard {
     const char *hit(float x, float y) const {
         if (!std::isfinite(x) || !std::isfinite(y))
             return nullptr;
+        if (page == 1 && x >= angle_start - 14 && x <= angle_end + 14 && y >= angle_row &&
+            y < angle_row + 96)
+            return angle_slider;
         for (const auto &b : buttons)
             if ((b.page == -1 || b.page == page) && available(b) && x >= b.x && x < b.x + b.w &&
                 y >= b.y && y < b.y + b.h)
@@ -199,12 +210,28 @@ struct Dashboard {
             return update && !update->busy && update->ready == (action == "apply_update");
         return true;
     }
+    void adjust_pointer_angle(float x) {
+        if (!std::isfinite(x))
+            return;
+        const float ratio = (std::clamp(x, float(angle_start), float(angle_end)) - angle_start) /
+                            (angle_end - angle_start);
+        const int degrees =
+            ct::MinPointerAngle + std::lround(ratio * (ct::MaxPointerAngle - ct::MinPointerAngle));
+        if (degrees != pointer_angle_deg) {
+            pointer_angle_deg = degrees;
+            dirty = true;
+            emit(ct::ui::PointerAngle{degrees});
+        }
+    }
     const char *pointer(const vr::VREvent_t &event) {
         if (event.eventType == vr::VREvent_MouseMove) {
             // OpenVR supplies panel coordinates, the texture flip is not an input transform.
             const auto next = hit(event.data.mouse.x, event.data.mouse.y);
             dirty |= next != hovered;
             hovered = next;
+            angle_mouse_x = event.data.mouse.x;
+            if (pressed == angle_slider)
+                adjust_pointer_angle(angle_mouse_x);
         } else if (event.eventType == vr::VREvent_FocusLeave ||
                    event.eventType == vr::VREvent_OverlayHidden) {
             dirty |= hovered != nullptr;
@@ -213,9 +240,11 @@ struct Dashboard {
                    event.data.mouse.button == vr::VRMouseButton_Left) {
             pressed = hovered;
             dirty |= pressed != nullptr;
+            if (pressed == angle_slider)
+                adjust_pointer_angle(angle_mouse_x);
         } else if (event.eventType == vr::VREvent_MouseButtonUp &&
                    event.data.mouse.button == vr::VRMouseButton_Left) {
-            const auto action = pressed == hovered ? hovered : nullptr;
+            const auto action = pressed == hovered && pressed != angle_slider ? hovered : nullptr;
             dirty |= pressed != nullptr;
             pressed = nullptr;
             return action;
@@ -396,20 +425,36 @@ struct Dashboard {
                                     " or use this switch to turn on.");
             row(c, 244, "Toggle shortcut",
                 "Press once to turn both aiming and the pad cursor on or off.", 96, 626);
-            text(c, 280, 390, "WHILE UI CONTROL IS ON", 19, 0x8b929a);
-            centered(c, 280, 408, 188, 48, "Point or swipe", 24, 0xdcdedf, true);
-            centered(c, 492, 408, 684, 48,
+            row(c, angle_row, "Pointer angle", "Adjusts the aim for the laser and pad cursor.", 96,
+                528);
+            const double knob = angle_start + (angle_end - angle_start) *
+                                                  double(pointer_angle_deg - ct::MinPointerAngle) /
+                                                  (ct::MaxPointerAngle - ct::MinPointerAngle);
+            const auto angle_label = std::to_string(std::abs(pointer_angle_deg)) + "°" +
+                                     (pointer_angle_deg < 0   ? " down"
+                                      : pointer_angle_deg > 0 ? " up"
+                                                              : "");
+            centered(c, angle_start, angle_row + 8, angle_end - angle_start, 38, angle_label, 22);
+            const int track_y = angle_row + 62;
+            rectangle(c, angle_start, track_y - 3, angle_end - angle_start, 6, 0x67707b);
+            rectangle(c, angle_start, track_y - 3, knob - angle_start, 6, 0x1a9fff);
+            color(c, hovered == angle_slider || pressed == angle_slider ? 0xffffff : 0xdcdedf);
+            cairo_arc(c, knob, track_y, 11, 0, 6.283185307);
+            cairo_fill(c);
+            text(c, 280, 479, "WHILE UI CONTROL IS ON", 19, 0x8b929a);
+            centered(c, 280, 485, 188, 38, "Point or swipe", 24, 0xdcdedf, true);
+            centered(c, 492, 485, 684, 38,
                      "Aim the controller. Swipe [RightPad] for a cursor. Lift to aim again.", 21,
                      0xb8bcbf, true);
-            centered(c, 280, 464, 188, 48, "Click", 24, 0xdcdedf, true);
-            centered(c, 492, 464, 684, 48, "[R2] or [RightPadClick] to click. [L2] to right-click.",
+            centered(c, 280, 524, 188, 38, "Click", 24, 0xdcdedf, true);
+            centered(c, 492, 524, 684, 38, "[R2] or [RightPadClick] to click. [L2] to right-click.",
                      21, 0xb8bcbf, true);
-            centered(c, 280, 520, 188, 48, "Scroll", 24, 0xdcdedf, true);
-            centered(c, 492, 520, 684, 48, "[RightStick] or [LeftPad] to scroll.", 21, 0xb8bcbf,
+            centered(c, 280, 563, 188, 38, "Scroll", 24, 0xdcdedf, true);
+            centered(c, 492, 563, 684, 38, "[RightStick] or [LeftPad] to scroll.", 21, 0xb8bcbf,
                      true);
-            row(c, 576, "[Steam] shortcuts",
-                "Recenter, take screenshots, and control passthrough.");
-            text(c, 280, 708,
+            row(c, 608, "[Steam] shortcuts", "Recenter, take screenshots, and control passthrough.",
+                80);
+            text(c, 280, 713,
                  "Keyboard: [Steam] + [X]. Look at keys, touch pads to type. Lift both to aim.", 20,
                  0xb8bcbf);
         } else {
