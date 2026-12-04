@@ -18,5 +18,6 @@ struct InputControls {
 InputControls input_controls(const ControllerReport &report);
 wire::AppInput bridge_input(double session_start, double timestamp,
                             const std::optional<BodyPoseMessage> &pose,
-                            const InputControls &controls, bool enabled);
+                            const InputControls &controls, bool enabled,
+                            int pointer_angle_deg = DefaultPointerAngle);
 } // namespace ct

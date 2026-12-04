@@ -21,9 +21,9 @@ void save_settings(const std::filesystem::path &path, const Settings &options) {
 Settings Settings::from_json(json_object *value) {
     if (!value || json_object_get_type(value) != json_type_object)
         throw std::invalid_argument("invalid saved settings");
-    constexpr std::array<const char *, 8> names{
-        "brightness", "smoothing_ms",    "tracking_enabled", "autostart",
-        "pinned",     "pointer_buttons", "steam_shortcuts",  "automatic_updates"};
+    constexpr std::array<const char *, 9> names{
+        "brightness",      "smoothing_ms",    "tracking_enabled",  "autostart",        "pinned",
+        "pointer_buttons", "steam_shortcuts", "automatic_updates", "pointer_angle_deg"};
     json_object_object_foreach(value, key, item) {
         (void)item;
         if (std::none_of(names.begin(), names.end(),
@@ -44,6 +44,13 @@ Settings Settings::from_json(json_object *value) {
     };
     result.brightness = integer("brightness", 100);
     result.smoothing_ms = integer("smoothing_ms", 150);
+    json_object *angle = nullptr;
+    if (json_object_object_get_ex(value, "pointer_angle_deg", &angle)) {
+        const auto degrees = json::integer(angle);
+        if (!valid_pointer_angle(degrees))
+            throw std::invalid_argument("invalid pointer angle");
+        result.pointer_angle_deg = int(degrees);
+    }
     auto flag = [&](const char *name, bool current) {
         json_object *field = nullptr;
         if (!json_object_object_get_ex(value, name, &field))
@@ -72,6 +79,8 @@ json::Value Settings::to_json() const {
     json::Value result(json_object_new_object());
     json_object_object_add(result.get(), "brightness", json_object_new_int(brightness));
     json_object_object_add(result.get(), "smoothing_ms", json_object_new_int(smoothing_ms));
+    json_object_object_add(result.get(), "pointer_angle_deg",
+                           json_object_new_int(pointer_angle_deg));
     json_object_object_add(result.get(), "tracking_enabled",
                            json_object_new_boolean(tracking_enabled));
     json_object_object_add(result.get(), "autostart", json_object_new_boolean(autostart));

@@ -22,8 +22,18 @@ inline bool same_user(int fd) {
            cred.uid == getuid();
 }
 struct Packet {
-    uint32_t version = 1;
+    static constexpr uint32_t Version = 2;
+    uint32_t version = Version;
     char serial[20]{};
     wire::AppInput input{};
+
+    bool read_header() {
+        // Version 1 reserved the angle field and required it to be zero.
+        if (version == 1 && input.pointer_angle_deg == 0)
+            input.pointer_angle_deg = DefaultPointerAngle;
+        else if (version != Version)
+            return false;
+        return memchr(serial, 0, sizeof(serial));
+    }
 };
 } // namespace ct::optical

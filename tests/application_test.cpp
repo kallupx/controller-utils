@@ -42,6 +42,21 @@ int main() {
         app_replay::Host host;
         auto current = j::parse("{}");
         host.current = current.get();
+        ct::Application app(
+            host, {}, true, [&] { return host.now; }, [&] { return host.now + 1000; });
+        app.step(true, true, {});
+        current = j::parse(R"({"events":[{"op":"pointer_angle","degrees":-27}]})");
+        host.current = current.get();
+        app.step(true, true, {});
+        app.step(true, true, {});
+        assert(app.options().pointer_angle_deg == -27);
+        assert(count(host, "track") == 1 && count(host, "save") == 2 &&
+               count(host, "options") == 1);
+    }
+    {
+        app_replay::Host host;
+        auto current = j::parse("{}");
+        host.current = current.get();
         host.checkpoint = ct::TrackingResume{"HEADSET", "CONTROLLER", {0, 1, -.4}, {0, 1, 0}, {}};
         ct::Application app(
             host, {}, true, [&] { return host.now; }, [&] { return host.now + 1000; });
@@ -269,6 +284,8 @@ int main() {
         const auto event :
         {R"({"op":"pointer_enabled","enabled":1})",
          R"({"op":"pointer_enabled","enabled":true,"extra":true})", R"({"op":"pointer_enabled"})",
+         R"({"op":"pointer_angle","degrees":31})", R"({"op":"pointer_angle","degrees":-12.5})",
+         R"({"op":"pointer_angle","degrees":0,"extra":null})",
          R"({"op":"keyboard_state","time":1100,"visible":true,"gaze_valid":false,"gaze_on_keyboard":true})",
          R"({"op":"keyboard_state","time":1100.021,"visible":true,"gaze_valid":true,"gaze_on_keyboard":true})",
          R"({"op":"keyboard_state","time":1100,"visible":1,"gaze_valid":true,"gaze_on_keyboard":true})",

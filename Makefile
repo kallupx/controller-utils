@@ -83,7 +83,7 @@ build/ui_renderer_test: tests/ui_renderer_test.cpp $(OBJECTS) build/native/src/u
 build/sanitize/ui_renderer_test: tests/ui_renderer_test.cpp $(SANITIZE_OBJECTS) build/sanitize/src/ui/renderer.o | build/fake_openvr.so
 	$(CXX) $(CXXFLAGS) $(SANITIZE_FLAGS) $(shell pkg-config --cflags json-c) $^ -o $@ $(LIBS) $(UI_LIBS)
 
-build/dashboard_test: tests/dashboard_test.cpp tests/fake_openvr_interfaces.h src/steamvr/controller_input.h src/ui/messages.cpp src/ui/messages.h src/platform/json.cpp src/ui/dashboard.h src/ui/alignment.h src/ui/pointer.h src/ui/button_glyphs.h src/ui/vr.h src/ui/body_pose.h src/interaction/pointer_math.h src/interaction/pose_math.h src/ui/gaze.h third_party/openvr/openvr.h
+build/dashboard_test: tests/dashboard_test.cpp tests/fake_openvr_interfaces.h src/steamvr/controller_input.h src/ui/messages.cpp src/ui/messages.h src/platform/json.cpp src/ui/dashboard.h src/ui/alignment.h src/ui/pointer.h src/ui/button_glyphs.h src/ui/vr.h src/ui/body_pose.h src/interaction/pointer_angle.h src/interaction/pointer_math.h src/interaction/pose_math.h src/ui/gaze.h third_party/openvr/openvr.h
 	mkdir -p build
 	$(CXX) $(CXXFLAGS) $(shell pkg-config --cflags gl json-c cairo fontconfig) $(filter %.cpp,$^) -o $@ $(shell pkg-config --libs gl json-c cairo fontconfig) -ldl
 
@@ -124,7 +124,7 @@ build/pointer_math_test: tests/pointer_math_test.cpp src/interaction/pointer_mat
 
 driver: native-driver
 
-build/tracked_input_test: tests/tracked_input_test.cpp tests/tracked_input_support.h driver/tracked_input.h driver/tip_cursor.h src/interaction/pointer_math.h src/interaction/pose_math.h third_party/openvr/openvr_driver.h
+build/tracked_input_test: tests/tracked_input_test.cpp tests/tracked_input_support.h driver/tracked_input.h driver/tip_cursor.h src/interaction/pointer_angle.h src/interaction/pointer_math.h src/interaction/pose_math.h third_party/openvr/openvr_driver.h
 	mkdir -p build
 	$(CXX) $(CXXFLAGS) $< -o $@
 
@@ -134,7 +134,7 @@ build/input_filter_js.h: src/steamvr/input_filter.js
 
 native-driver: build/native-driver/bin/$(ARCH)/driver_controllerutils_native.so build/native-driver/driver.vrdrivermanifest build/native-driver/resources/input/sc26_profile.json build/native-driver/resources/input/vrcompositor_bindings_sc26.json build/native-driver/resources/rendermodels/sc26_input/sc26_input.obj
 
-build/native-driver/bin/$(ARCH)/driver_controllerutils_native.so: driver/optical_driver.cpp driver/publish_input.h driver/tracked_input.h driver/tip_cursor.h src/interaction/pointer_math.h src/interaction/pose_math.h src/steamvr/optical_socket.h src/steamvr/protocol.h src/platform/linux/resource.h third_party/openvr/openvr_driver.h Makefile
+build/native-driver/bin/$(ARCH)/driver_controllerutils_native.so: driver/optical_driver.cpp driver/publish_input.h driver/tracked_input.h driver/tip_cursor.h src/interaction/pointer_angle.h src/interaction/pointer_math.h src/interaction/pose_math.h src/steamvr/optical_socket.h src/steamvr/protocol.h src/platform/linux/resource.h third_party/openvr/openvr_driver.h Makefile
 	mkdir -p $(@D)
 	$(CXX) $(CXXFLAGS) -fPIC -shared -fvisibility=hidden $< -o $@
 

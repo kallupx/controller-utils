@@ -288,6 +288,20 @@ void Application::step(bool awake, bool connected, const std::vector<ControllerI
         } else if (name == "pointer_enabled") {
             exact_fields(event.get(), {"op", "enabled"}, "invalid pointer activation event");
             ui_enabled_ = json::boolean(json::field(event.get(), "enabled")) && awake && !capture_;
+        } else if (name == "pointer_angle") {
+            exact_fields(event.get(), {"op", "degrees"}, "invalid pointer angle event");
+            const auto degrees = json::integer(json::field(event.get(), "degrees"));
+            if (!valid_pointer_angle(degrees))
+                throw std::invalid_argument("invalid pointer angle");
+            if (degrees != options_.pointer_angle_deg) {
+                auto next = options_;
+                next.pointer_angle_deg = int(degrees);
+                host_.save(next);
+                options_ = next;
+                if (session_)
+                    session_->update_options(options_);
+                last_status_ = 0;
+            }
         } else if (name == "origin_changed") {
             if (session_)
                 session_->rebase(json::numbers<12>(json::field(event.get(), "transform")));

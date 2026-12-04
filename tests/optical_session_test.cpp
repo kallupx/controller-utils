@@ -206,6 +206,13 @@ int main() {
     for (int i = 0; i < 4; ++i)
         assert(step());
     assert((packet.input.flags & 3) == 3);
+    assert(packet.version == ct::optical::Packet::Version &&
+           packet.input.pointer_angle_deg == ct::DefaultPointerAngle);
+    ct::Settings options;
+    options.pointer_angle_deg = 0;
+    session.update_options(options);
+    assert(step() && step() && packet.input.pointer_angle_deg == 0 &&
+           (packet.input.flags & 3) == 3);
     report.report.buttons = 0x00200000;
     for (int i = 0; i < 4; ++i)
         assert(step());
@@ -231,6 +238,10 @@ int main() {
     for (int i = 0; i < 3; ++i)
         assert(step());
     assert(runtime.cursor_active && (packet.input.flags & ct::wire::TouchpadCursor));
+    options.pointer_angle_deg = -24;
+    session.update_options(options);
+    assert(step() && step() && packet.input.pointer_angle_deg == -24 &&
+           (packet.input.flags & ct::wire::TouchpadCursor));
     runtime.dashboard_pointer.reset();
     for (int i = 0; i < 3; ++i)
         assert(step());

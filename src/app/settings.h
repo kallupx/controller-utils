@@ -1,4 +1,5 @@
 #pragma once
+#include "interaction/pointer_angle.h"
 #include "platform/json.h"
 #include <cstdint>
 #include <filesystem>
@@ -6,6 +7,7 @@
 namespace ct {
 struct Settings {
     int brightness = 100, smoothing_ms = 20;
+    int pointer_angle_deg = DefaultPointerAngle;
     bool tracking_enabled = true, autostart = true, pinned = true;
     uint32_t pointer_buttons = 0x80;
     bool steam_shortcuts = true, automatic_updates = true;

@@ -37,7 +37,7 @@ InputControls input_controls(const ControllerReport &state) {
 }
 wire::AppInput bridge_input(double session_start, double timestamp,
                             const std::optional<BodyPoseMessage> &pose,
-                            const InputControls &controls, bool enabled) {
+                            const InputControls &controls, bool enabled, int pointer_angle_deg) {
     const double pose_time = pose ? pose->time : 0;
     const Quaternion orientation = pose ? pose->orientation : Quaternion{1, 0, 0, 0};
     const Vector3 position = pose ? pose->position : Vector3{};
@@ -51,7 +51,8 @@ wire::AppInput bridge_input(double session_start, double timestamp,
         std::any_of(analog.begin(), analog.end(), [](double v) { return !std::isfinite(v); }) ||
         analog[0] < 0 || analog[0] > 1 || analog[1] < 0 || analog[1] > 1 ||
         std::any_of(analog.begin() + 2, analog.end(), [](double v) { return std::abs(v) > 1; }) ||
-        (pose && !wire::fresh_input_time(pose_time, timestamp)))
+        (pose && !wire::fresh_input_time(pose_time, timestamp)) ||
+        !valid_pointer_angle(pointer_angle_deg))
         throw std::invalid_argument("invalid native input state");
     wire::AppInput input{};
     input.id = wire::ControllerId;
@@ -69,6 +70,7 @@ wire::AppInput bridge_input(double session_start, double timestamp,
     input.pad_y = float(controls.pad_y);
     input.scroll_x = float(controls.scroll_x);
     input.scroll_y = float(controls.scroll_y);
+    input.pointer_angle_deg = pointer_angle_deg;
     const std::array<bool, 8> buttons{
         controls.back,      controls.bumper,    controls.stick_touch,  controls.stick_click,
         controls.pad_touch, controls.pad_click, controls.scroll_touch, controls.scroll_click};

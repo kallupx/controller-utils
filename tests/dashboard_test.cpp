@@ -31,6 +31,40 @@ template <class Widget> bool accept_text(Widget &widget, const std::string &text
     return command && widget.accept(*command);
 }
 void discard(ct::ui::Event) {}
+void pointer_angle_slider() {
+    std::vector<int> changes;
+    Dashboard dashboard(nullptr, [&](ct::ui::Event event) {
+        const auto message = ct::ui::event_json(event);
+        assert(ct::json::string(ct::json::field(message.get(), "op")) == "pointer_angle");
+        changes.push_back(ct::json::integer(ct::json::field(message.get(), "degrees")));
+    });
+    assert(dashboard.pointer_angle_deg == -12);
+    dashboard.page = 1;
+    assert(accept_text(
+        dashboard,
+        R"({"op":"status","message":"","pointer_label":"R4","enabled":true,"binding_capture":false,"steam_shortcuts":true,"autostart":true,"pinned":true,"brightness":100,"smoothing_ms":20,"pointer_buttons":128,"pointer_angle_deg":-20})"));
+    assert(dashboard.pointer_angle_deg == -20);
+    const auto move = [&](float x, float y) {
+        vr::VREvent_t event{};
+        event.eventType = vr::VREvent_MouseMove;
+        event.data.mouse.x = x;
+        event.data.mouse.y = y;
+        dashboard.pointer(event);
+    };
+    vr::VREvent_t click{};
+    click.eventType = vr::VREvent_MouseButtonDown;
+    click.data.mouse.button = vr::VRMouseButton_Left;
+    move((Dashboard::angle_start + Dashboard::angle_end) / 2.f, Dashboard::angle_row + 62);
+    assert(!dashboard.pointer(click) && changes == std::vector<int>{0});
+    move(Dashboard::angle_end + 30, Dashboard::angle_row - 5);
+    assert(changes.back() == ct::MaxPointerAngle);
+    move(Dashboard::angle_start - 30, Dashboard::angle_row + 62);
+    assert(changes.back() == ct::MinPointerAngle && changes.size() == 3);
+    click.eventType = vr::VREvent_MouseButtonUp;
+    assert(!dashboard.pointer(click));
+    move(Dashboard::angle_end, Dashboard::angle_row + 62);
+    assert(changes.size() == 3);
+}
 struct PointerSystem : ct_test::System {
     bool connected = true;
     vr::ETrackedDeviceClass device_class = vr::TrackedDeviceClass_Controller;
@@ -171,6 +205,7 @@ int main() {
     } fonts;
     try {
         pointer_handoff();
+        pointer_angle_slider();
         Dashboard dashboard(nullptr, discard);
         if (!dashboard.hit(320, 190) || std::string(dashboard.hit(320, 190)) != "toggle" ||
             dashboard.hit(20, 20) || dashboard.hit(270, 190))

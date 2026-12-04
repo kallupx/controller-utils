@@ -46,6 +46,13 @@ int main() {
     assert(f.input.values.at("/input/activate/click") == 1);
     assert(f.input.values.at("/input/trigger/click") == 0);
     assert(std::abs(f.host.published.poseTimeOffset) < 1e-9);
+    assert(std::abs(-f.input.tip.m[1][2] - std::sin(-12. * std::acos(-1.) / 180)) < 1e-7);
+    f.state.pointer_angle_deg = 18;
+    f.pose.vecPosition[0] = .2;
+    f.tick(10.005);
+    assert(std::abs(-f.input.tip.m[1][2] - std::sin(18. * std::acos(-1.) / 180)) < 1e-7);
+    assert(f.host.published.vecPosition[0] == .2 && f.host.published.qRotation.w == 1);
+    assert(std::abs(f.input.tip.m[2][3] + .006f) < 1e-7);
     f.state.trigger = .6f;
     f.state.grip = .8f;
     f.state.stick_x = -.4f;
@@ -144,7 +151,12 @@ int main() {
     Fixture fallback;
     fallback.state.cursor_only = fallback.state.pad_touch = true;
     fallback.tick(26);
-    assert(std::abs(fallback.input.tip.m[2][3] - 3.994f) < 1e-5f);
+    assert(fallback.input.tip.m[1][3] > 0);
+    fallback.state.pointer_angle_deg = 20;
+    fallback.tick(26.005);
+    assert(fallback.input.tip.m[1][3] < 0);
+    assert(std::abs(fallback.input.tip.m[1][3] - 4 * fallback.input.tip.m[1][2] + .001f) < 1e-6f);
+    assert(std::abs(fallback.input.tip.m[2][3] - 4 * fallback.input.tip.m[2][2] + .006f) < 1e-6f);
     assert(fallback.host.published.vecPosition[2] == 0);
     fallback.state.pad_click = true;
     fallback.tick(26.01);
@@ -187,6 +199,10 @@ int main() {
     cursor.pose.vecPosition[0] += .1;
     cursor.device.update(cursor.pose, 30.041, cursor.state, 30.05);
     almost_same(world_tip(), ct::TipCursor::offset());
+    cursor.state.pointer_angle_deg = 20;
+    cursor.device.update(cursor.pose, 30.041, cursor.state, 30.051);
+    almost_same(world_tip(), ct::TipCursor::offset(20));
+    cursor.state.pointer_angle_deg = ct::DefaultPointerAngle;
     for (int i = 0; i < 100; ++i) {
         cursor.state.pad_x = .05f + (i % 2 ? .002f : -.002f);
         cursor.state.pad_y = i % 2 ? .003f : -.003f;
@@ -202,18 +218,26 @@ int main() {
     cursor.device.DebugRequest("cursor_status", diagnostic, sizeof(diagnostic));
     assert(std::string(diagnostic).find("\"flags\":15") != std::string::npos);
     const auto swiped = world_tip();
-    assert(-swiped[8] > .05f && -swiped[9] > .05f);
+    assert(-swiped[8] > .05f && -swiped[9] > -ct::TipCursor::offset()[9] + .05f);
     assert(cursor.input.values.at("/input/cursorpad/click") == 1);
     assert(cursor.input.values.at("/input/bumper/click") == 1);
     cursor.state.pad_touch = false;
     cursor.pose.vecPosition[0] += .1;
     cursor.tick(31.075);
     almost_same(world_tip(), swiped);
+    cursor.state.pointer_angle_deg = 20;
+    cursor.tick(31.076);
+    const auto retuned = world_tip();
+    assert(std::abs(retuned[8] - swiped[8]) < 2e-6f && -retuned[9] > -swiped[9] + .4f);
+    for (int i = 12; i < 15; ++i)
+        assert(std::abs(retuned[i] - swiped[i]) < 2e-6f);
+    assert(cursor.input.values.at("/input/cursorpad/click") == 1);
     cursor.state.pad_touch = cursor.state.pad_click = false;
     cursor.tick(31.08);
     for (int r = 0; r < 3; ++r)
         for (int c = 0; c < 4; ++c)
-            assert(std::abs(cursor.input.tip.m[r][c] - ct::TipCursor::offset()[c * 4 + r]) < 1e-7);
+            assert(std::abs(cursor.input.tip.m[r][c] - ct::TipCursor::offset(20)[c * 4 + r]) <
+                   1e-7);
     assert(cursor.input.values.at("/input/cursorpad/touch") == 0);
     assert(cursor.input.values.at("/input/cursorpad/click") == 0);
     assert(cursor.input.values.at("/input/bumper/click") == 0);
