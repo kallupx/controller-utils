@@ -38,6 +38,19 @@ leave Enable tracking on and follow the headset prompts.
 
 The app starts with SteamVR after its first launch. Change this in App settings.
 
+## Performance
+
+Tested Controller Utils 0.4.0 in Cubism on Steam Frame at 72 Hz for about one minute per mode.
+
+| Metric | Tracking off | Tracking on, aligned |
+| --- | ---: | ---: |
+| Game FPS | 72 | 72 |
+| Dropped frames | 0 | 0 |
+| Reprojected frames | 0 | 0 |
+| Average headset power | 11.94 W | 12.85 W |
+
+Average power was about 0.9 W higher with tracking on.
+
 <a name="troubleshooting-tracking"></a>
 <a name="debug-logs"></a>
 
