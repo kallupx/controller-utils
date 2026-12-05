@@ -18,8 +18,7 @@ struct ControllerPointer {
             }
             if (*op == ct::ui::Operation::InputOff) {
                 set_enabled(false);
-                dashboard.dirty |= dashboard.hovered != nullptr || dashboard.pressed != nullptr;
-                dashboard.hovered = dashboard.pressed = nullptr;
+                dashboard.cancel_pointer();
                 return true;
             }
             return false;
@@ -45,6 +44,8 @@ struct ControllerPointer {
     void set_enabled(bool value) {
         if (enabled != value) {
             grip_known = grip_down = 0;
+            if (dashboard.angle_drag)
+                dashboard.cancel_pointer();
             dashboard.emit(ct::ui::PointerEnabled{value});
         }
         enabled = value;

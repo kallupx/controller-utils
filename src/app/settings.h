@@ -1,6 +1,7 @@
 #pragma once
 #include "interaction/pointer_angle.h"
 #include "platform/json.h"
+#include "ui/popup_settings.h"
 #include <cstdint>
 #include <filesystem>
 
@@ -11,6 +12,7 @@ struct Settings {
     bool tracking_enabled = true, autostart = true, pinned = true;
     uint32_t pointer_buttons = 0x80;
     bool steam_shortcuts = true, automatic_updates = true;
+    ui::PopupSettings popup;
     static Settings from_json(json_object *value);
     json::Value to_json() const;
 };

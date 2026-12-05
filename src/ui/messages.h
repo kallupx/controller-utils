@@ -2,6 +2,7 @@
 #include "body_pose.h"
 #include "interaction/pointer_angle.h"
 #include "platform/json.h"
+#include "popup_settings.h"
 #include <functional>
 #include <variant>
 #include <vector>
@@ -22,6 +23,7 @@ struct Status {
     int pointer_buttons, pointer_angle_deg;
     std::optional<bool> gamepad_connected, status_attention;
     std::optional<SoftwareUpdate> update;
+    PopupSettings popup;
 };
 struct AppInfo {
     std::string version;
@@ -52,6 +54,9 @@ struct PointerEnabled {
 struct PointerAngle {
     int degrees;
 };
+struct PopupChanged {
+    PopupSettings settings;
+};
 struct KeyboardState {
     double time;
     bool visible, gaze_valid, gaze_on_keyboard;
@@ -60,8 +65,8 @@ struct OriginChanged {
     std::array<float, 12> transform;
 };
 struct Quit {};
-using Event =
-    std::variant<Action, PointerEnabled, PointerAngle, KeyboardState, OriginChanged, Quit>;
+using Event = std::variant<Action, PointerEnabled, PointerAngle, PopupChanged, KeyboardState,
+                           OriginChanged, Quit>;
 using EventSink = std::function<void(Event)>;
 json::Value event_json(const Event &event);
 } // namespace ct::ui

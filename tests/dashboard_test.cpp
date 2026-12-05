@@ -6,6 +6,8 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <deque>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <optional>
@@ -20,9 +22,11 @@
 #include "ui/dashboard.h"
 #include "ui/alignment.h"
 #include "ui/pointer.h"
+#include "../driver/tip_cursor.h"
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-parameter"
 #include "fake_openvr_interfaces.h"
+#include "fake_openvr_overlay.h"
 #pragma GCC diagnostic pop
 
 namespace {
@@ -31,39 +35,485 @@ template <class Widget> bool accept_text(Widget &widget, const std::string &text
     return command && widget.accept(*command);
 }
 void discard(ct::ui::Event) {}
+struct QueuedOverlay : ct_test::Overlay {
+    std::deque<vr::VREvent_t> queue;
+    bool PollNextOverlayEvent(vr::VROverlayHandle_t, vr::VREvent_t *event, uint32_t) override {
+        if (queue.empty())
+            return false;
+        *event = queue.front();
+        queue.pop_front();
+        return true;
+    }
+};
 void pointer_angle_slider() {
+    // Exercise the dashboard's VR event queue with coordinates from the native pointer pose.
+    QueuedOverlay overlay;
+    int applied = ct::DefaultPointerAngle;
     std::vector<int> changes;
-    Dashboard dashboard(nullptr, [&](ct::ui::Event event) {
-        const auto message = ct::ui::event_json(event);
-        assert(ct::json::string(ct::json::field(message.get(), "op")) == "pointer_angle");
-        changes.push_back(ct::json::integer(ct::json::field(message.get(), "degrees")));
+    Dashboard dashboard(&overlay, [&](ct::ui::Event event) {
+        const auto angle = std::get<ct::ui::PointerAngle>(event);
+        applied = angle.degrees;
+        changes.push_back(applied);
     });
-    assert(dashboard.pointer_angle_deg == -12);
     dashboard.page = 1;
-    assert(accept_text(
-        dashboard,
-        R"({"op":"status","message":"","pointer_label":"R4","enabled":true,"binding_capture":false,"steam_shortcuts":true,"autostart":true,"pinned":true,"brightness":100,"smoothing_ms":20,"pointer_buttons":128,"pointer_angle_deg":-20})"));
+    const auto sync_angle = [&](int angle) {
+        assert(accept_text(
+            dashboard,
+            std::string(
+                R"({"op":"status","message":"","pointer_label":"R4","enabled":true,"binding_capture":false,"steam_shortcuts":true,"autostart":true,"pinned":true,"brightness":100,"smoothing_ms":20,"pointer_buttons":128,"pointer_angle_deg":)") +
+                std::to_string(angle) + "}"));
+    };
+    const auto mouse = [&](vr::EVREventType type, Dashboard::MouseSource source,
+                           std::array<float, 2> point) {
+        vr::VREvent_t event{};
+        event.eventType = type;
+        event.trackedDeviceIndex = source.first;
+        event.data.mouse = {point[0], point[1], vr::VRMouseButton_Left, source.second};
+        overlay.queue.push_back(event);
+        dashboard.events();
+    };
+    const auto cancel = [&](vr::EVREventType type, vr::TrackedDeviceIndex_t device) {
+        vr::VREvent_t event{};
+        event.eventType = type;
+        event.trackedDeviceIndex = device;
+        overlay.queue.push_back(event);
+        dashboard.events();
+    };
+    const auto project = [&](const ct::Matrix &body) {
+        ct::TipCursor cursor;
+        const auto ray = ct::multiply(body, cursor.update(body, 0, 0, 1, false, true, applied));
+        const double distance = (-1 - ray[14]) / -ray[10];
+        const double x = ray[12] - distance * ray[8], y = ray[13] - distance * ray[9];
+        // The panel is one metre away. Its roll couples vertical ray drift into slider X.
+        constexpr double sin_roll = .342020143, cos_roll = .939692621;
+        return std::array{float((Dashboard::angle_start + Dashboard::angle_end) / 2. +
+                                500 * (x * cos_roll + y * sin_roll)),
+                          float(Dashboard::angle_row + Dashboard::card_height / 2. +
+                                500 * (x * sin_roll - y * cos_roll))};
+    };
+    const auto hand = [](int angle) {
+        auto pose = ct::TipCursor::offset(-angle);
+        pose[13] = pose[14] = 0;
+        return pose;
+    };
+    assert(dashboard.pointer_angle_deg == ct::DefaultPointerAngle);
+    applied = -20;
+    sync_angle(applied);
     assert(dashboard.pointer_angle_deg == -20);
-    const auto move = [&](float x, float y) {
+    const std::array<Dashboard::MouseSource, 2> sources{{{3, 0}, {4, 1}}};
+    for (size_t index = 0; index < sources.size(); ++index) {
+        const auto source = sources[index], other = sources[1 - index];
+        const int initial = applied;
+        auto pose = hand(initial);
+        const auto center = project(pose);
+        mouse(vr::VREvent_MouseMove, source, center);
+        mouse(vr::VREvent_MouseButtonDown, source, center);
+        assert(dashboard.angle_drag && applied == initial && changes.size() == index);
+        assert(std::abs(dashboard.pointer_angle_deg) <= 1);
+
+        pose[12] = index == 0 ? .12f : -.12f;
+        const auto point = project(pose);
+        mouse(vr::VREvent_MouseMove, source, point);
+        const int selected = dashboard.pointer_angle_deg;
+        assert((index == 0 ? selected : -selected) >= 10 && std::abs(selected) < 25);
+        const auto edge = std::array{float(Dashboard::angle_end), point[1]};
+        mouse(vr::VREvent_MouseMove, other, edge);
+        mouse(vr::VREvent_MouseButtonUp, other, edge);
+        cancel(vr::VREvent_FocusLeave, other.first);
+        sync_angle(initial);
+        assert(dashboard.angle_drag && dashboard.pointer_angle_deg == selected);
+        for (int repeat = 0; repeat < 100; ++repeat) {
+            const auto position = project(pose);
+            assert(position == point);
+            mouse(vr::VREvent_MouseMove, source, position);
+            assert(applied == initial && dashboard.pointer_angle_deg == selected);
+        }
+        mouse(vr::VREvent_MouseButtonUp, source, point);
+        const auto released = project(pose);
+        assert(!dashboard.angle_drag && applied == selected && changes.size() == index + 1);
+        assert(std::abs(released[0] - point[0]) > 10 && std::abs(released[1] - point[1]) > 20);
+        sync_angle(initial);
+        assert(dashboard.pointer_angle_deg == selected);
+        sync_angle(selected);
+        assert(!dashboard.pending_pointer_angle);
+    }
+    const auto mouse_pointer = Dashboard::MouseSource{vr::k_unTrackedDeviceIndexInvalid, 0};
+    for (const auto type : {vr::VREvent_FocusLeave, vr::VREvent_OverlayHidden,
+                            vr::VREvent_Modal_Cancel, vr::VREvent_DashboardDeactivated}) {
+        const auto y = float(Dashboard::angle_row + Dashboard::card_height / 2);
+        const int initial = applied;
+        const auto x = float(initial < 0 ? Dashboard::angle_end : Dashboard::angle_start);
+        mouse(vr::VREvent_MouseButtonDown, mouse_pointer, {x, y});
+        assert(dashboard.angle_drag && applied == initial &&
+               dashboard.pointer_angle_deg != initial);
+        const int selected = dashboard.pointer_angle_deg;
+        const auto count = changes.size();
+        cancel(type, mouse_pointer.first);
+        assert(!dashboard.angle_drag && applied == selected && changes.size() == count + 1);
+        mouse(vr::VREvent_MouseButtonUp, mouse_pointer, {x, y});
+        assert(changes.size() == count + 1);
+        sync_angle(selected);
+    }
+    const auto y = float(Dashboard::angle_row + Dashboard::card_height / 2);
+    const auto x = float(Dashboard::angle_end);
+    mouse(vr::VREvent_MouseMove, sources[0], {x, y});
+    mouse(vr::VREvent_MouseButtonDown, sources[0], {x, y});
+    assert(dashboard.angle_drag);
+    dashboard.render(false);
+    assert(!dashboard.angle_drag && applied == ct::MaxPointerAngle);
+    const std::array app_tab{100.f, 315.f};
+    mouse(vr::VREvent_MouseMove, sources[1], app_tab);
+    mouse(vr::VREvent_MouseButtonDown, sources[1], app_tab);
+    mouse(vr::VREvent_MouseButtonUp, sources[1], app_tab);
+    assert(dashboard.page == 2 && !dashboard.angle_drag);
+}
+void popup_dropdowns() {
+    using namespace ct::ui;
+    std::vector<PopupSettings> changes;
+    Dashboard dashboard(nullptr, [&](Event event) {
+        const auto json = event_json(event);
+        assert(ct::json::string(ct::json::field(json.get(), "op")) == "popup_settings");
+        changes.push_back(PopupSettings::from_json(json.get()));
+    });
+    const auto click = [&](float x, float y) {
+        vr::VREvent_t event{};
+        event.eventType = vr::VREvent_MouseMove;
+        event.data.mouse.x = x;
+        event.data.mouse.y = y;
+        assert(!dashboard.pointer(event));
+        event.data.mouse.button = vr::VRMouseButton_Left;
+        event.eventType = vr::VREvent_MouseButtonDown;
+        assert(!dashboard.pointer(event));
+        event.eventType = vr::VREvent_MouseButtonUp;
+        assert(!dashboard.pointer(event));
+    };
+    assert(dashboard.popup.size == PopupSize::Minimal &&
+           dashboard.popup.position == PopupPosition::Right);
+    click(1000, Dashboard::popup_size_y + 24);
+    assert(dashboard.open_dropdown == Dashboard::size_dropdown);
+    click(1000, dashboard.dropdown_top() + 2 * Dashboard::popup_item_h + 20);
+    assert(!dashboard.open_dropdown && dashboard.popup.size == PopupSize::Medium &&
+           changes.size() == 1);
+    dashboard.scroll_by(Dashboard::row_pitch);
+    click(1000, Dashboard::popup_position_y + 24 - dashboard.scroll_offset());
+    assert(dashboard.open_dropdown == Dashboard::position_dropdown);
+    click(1000,
+          dashboard.dropdown_top() + Dashboard::popup_item_h + 20 - dashboard.scroll_offset());
+    assert(dashboard.popup.position == PopupPosition::Left && changes.size() == 2 &&
+           changes.back().size == PopupSize::Medium);
+    click(1000, Dashboard::popup_size_y + 24 - dashboard.scroll_offset());
+    click(420, 550);
+    assert(!dashboard.open_dropdown && changes.size() == 2);
+    dashboard.scroll_by(Dashboard::row_pitch);
+    const int offset = dashboard.scroll_offset();
+    assert(offset == dashboard.scroll_limit(0));
+    click(1000, Dashboard::popup_size_y + 24 - offset);
+    assert(dashboard.open_dropdown == Dashboard::size_dropdown);
+    assert(dashboard.dropdown_top() - offset >= Dashboard::view_top);
+    assert(dashboard.dropdown_top() + 4 * Dashboard::popup_item_h - offset <=
+           Dashboard::view_bottom);
+    click(1000, dashboard.dropdown_top() + 20 - offset);
+    assert(!dashboard.open_dropdown && dashboard.popup.size == PopupSize::Off &&
+           dashboard.popup.position == PopupPosition::Left && changes.size() == 3);
+    dashboard.page = 1;
+    assert(dashboard.hit(1000, Dashboard::popup_size_y + 24) != Dashboard::size_dropdown);
+}
+void popup_motion() {
+    using namespace ct::ui;
+    using Card = AlignmentOverlay::Card;
+    Dashboard dashboard(nullptr, discard);
+    AlignmentOverlay popup(dashboard);
+    const auto feedback = [&](double at, const char *state, const char *message, double progress) {
+        assert(popup.accept(Feedback{true, state, message, at, progress}));
+    };
+    const auto preview = [&](const AlignmentOverlay::Frame &frame, double now, const char *path) {
+        auto image = popup.paint(frame, now);
+        cairo_surface_flush(image);
+        assert(cairo_image_surface_get_data(image)[3] == 0);
+        assert(cairo_surface_write_to_png(image, path) == CAIRO_STATUS_SUCCESS);
+        cairo_surface_destroy(image);
+    };
+    dashboard.popup = {PopupSize::Minimal, PopupPosition::Left};
+    feedback(10, "connecting", "Starting Frame cameras.", -1);
+    assert(!popup.update(true, 10));
+    const auto entering = popup.update(true, 10.08).value();
+    assert(entering.opacity > 0 && entering.opacity < 1 && popup.spinning());
+    const auto pill = popup.update(true, 10.16).value();
+    assert(pill.shape == popup.dimensions(Card::Pill) && pill.x() == 0 &&
+           pill.y() == (AlignmentOverlay::height - pill.shape[1]) / 2);
+    assert(pill.placement[1] > 0 && pill.placement[1] < .08 && pill.opacity == 1);
+    preview(pill, 10.16, "build/popup-minimal-check.png");
+
+    feedback(10.2, "error", "Tracking paused.", -1);
+    assert(popup.update(true, 10.2)->shape == pill.shape && !popup.spinning());
+    const auto growing = popup.update(true, 10.32).value();
+    assert(growing.shape[0] > pill.shape[0] && growing.shape[0] < popup.dimensions(Card::Error)[0]);
+    assert(growing.x() == pill.x() && growing.placement == pill.placement);
+    feedback(10.4, "error", "Tracking paused.", -1);
+    const auto error = popup.update(true, 10.46).value();
+    assert(error.shape == popup.dimensions(Card::Error) && error.opacity == 1);
+    preview(error, 10.46, "build/popup-error-check.png");
+
+    dashboard.popup.position = PopupPosition::Right;
+    assert(popup.update(true, 10.47)->placement == error.placement);
+    const auto moving = popup.update(true, 10.59).value();
+    assert(moving.x() > 0 && moving.placement[2] > error.placement[2] &&
+           moving.shape == error.shape);
+    const auto right = popup.update(true, 10.72).value();
+    assert(right.x() + right.shape[0] == AlignmentOverlay::width && right.y() == error.y() &&
+           right.placement[0] == -error.placement[0] && right.placement[1] == error.placement[1]);
+    assert(right.transform().m[2][3] == -AlignmentOverlay::depth);
+
+    dashboard.status_attention = true;
+    dashboard.status = "Camera worker stopped. Retrying.";
+    dashboard.popup.size = PopupSize::Off;
+    assert(!popup.update(true, 10.73) && dashboard.tracking_status() == dashboard.status);
+    feedback(10.75, "realign", "Point forward. Hold View + Menu.", .2);
+    assert(!popup.update(true, 10.76) && dashboard.tracking_instruction.find("Point forward") == 0);
+    dashboard.status_attention = false;
+    assert(dashboard.tracking_status() == dashboard.tracking_instruction);
+
+    dashboard.popup = {PopupSize::Minimal, PopupPosition::Center};
+    popup.update(true, 10.8);
+    assert(popup.update(true, 10.96)->shape == popup.dimensions(Card::Guide));
+    feedback(10.97, "restart", "Keep holding View + Menu to restart.", .8);
+    assert(popup.update(true, 10.98)->shape == popup.dimensions(Card::Guide) && !popup.spinning());
+    feedback(11., "ready", "Gamepad aligned.", 1);
+    popup.update(true, 11.);
+    assert(popup.update(true, 11.25)->shape == pill.shape);
+    popup.hide();
+    assert(popup.update(true, 11.26)->opacity == 1);
+    const double fading = popup.update(true, 11.35)->opacity;
+    assert(fading > 0 && fading < 1 && !popup.update(true, 11.45));
+    assert(dashboard.tracking_instruction.empty());
+
+    dashboard.popup.size = PopupSize::Medium;
+    feedback(12, "palm", "Hold the gamepad in front of Frame.", -1);
+    popup.update(true, 12.);
+    const auto medium = popup.update(true, 12.2).value();
+    assert(medium.shape == popup.dimensions(Card::Medium) && medium.x() > 0 && medium.y() > 0);
+    assert(medium.transform().m[0][3] == 0 && medium.transform().m[1][3] == -.24f);
+    dashboard.popup.size = PopupSize::Large;
+    popup.update(true, 12.21);
+    const auto large = popup.update(true, 12.46).value();
+    assert(large.shape == popup.dimensions(Card::Large) && large.x() == 0 && large.y() == 0);
+    assert(!popup.update(false, 12.47));
+}
+void popup_side_bounds() {
+    using namespace ct::ui;
+    using Overlay = AlignmentOverlay;
+    using Card = Overlay::Card;
+    struct NarrowSystem : ct_test::System {
+        void GetProjectionRaw(vr::EVREye eye, float *left, float *right, float *top,
+                              float *bottom) override {
+            *left = eye == vr::Eye_Left ? -.35f : -.29f;
+            *right = eye == vr::Eye_Left ? .27f : .34f;
+            *top = -.15f;
+            *bottom = .26f;
+        }
+    } system;
+    const auto narrow = Overlay::visible_bounds(&system);
+    assert(narrow.half_width > .14 && narrow.half_width < .20 && narrow.top < .12);
+    const auto bounds = [](const Overlay::Frame &frame) {
+        const double unit = Overlay::meters * frame.placement[4] / Overlay::width;
+        const double left = frame.placement[0] + (frame.x() - Overlay::width / 2.) * unit;
+        const double top = frame.placement[1] + (Overlay::height / 2. - frame.y()) * unit;
+        return std::array{left, left + frame.shape[0] * unit, top - frame.shape[1] * unit, top};
+    };
+    constexpr double epsilon = 1e-7;
+    for (const auto view : {Overlay::ViewBounds{}, narrow}) {
+        for (const auto size : {PopupSize::Minimal, PopupSize::Medium, PopupSize::Large}) {
+            for (const auto side : {PopupPosition::Left, PopupPosition::Right}) {
+                const auto anchor = Overlay::anchor(side, size, view);
+                const auto check = [&](Card card) {
+                    const auto edges = bounds({Overlay::dimensions(card), anchor, 1, 1});
+                    assert(edges[0] >= -view.half_width - epsilon &&
+                           edges[1] <= view.half_width + epsilon &&
+                           edges[2] >= view.bottom - epsilon && edges[3] <= view.top + epsilon);
+                    const double center = (edges[0] + edges[1]) / 2;
+                    assert((side == PopupPosition::Left ? -center : center) >= .03);
+                    assert(edges[3] < .13 && anchor[1] > -.1);
+                    return side == PopupPosition::Left ? edges[0] : edges[1];
+                };
+                if (size == PopupSize::Minimal) {
+                    const double edge = check(Card::Pill);
+                    assert(std::abs(edge - check(Card::Guide)) < epsilon);
+                    assert(std::abs(edge - check(Card::Error)) < epsilon);
+                    assert(std::abs(edge) <= .29 + epsilon);
+                } else {
+                    check(size == PopupSize::Medium ? Card::Medium : Card::Large);
+                    if (view.half_width == narrow.half_width)
+                        assert(anchor[4] < 1);
+                }
+            }
+        }
+    }
+    assert((Overlay::anchor(PopupPosition::Center, PopupSize::Large, narrow) ==
+            Overlay::Placement{0, -.24, .5, .5, 1}));
+}
+void dashboard_scroll_and_previews() {
+    Dashboard dashboard(nullptr, discard);
+    dashboard.enabled = dashboard.gamepad_connected = dashboard.debug_available = true;
+    dashboard.status = "Tracking with Frame cameras and gamepad motion sensors.";
+    dashboard.update = ct::ui::SoftwareUpdate{"Check for a new release.", true, false, false};
+    std::ifstream release("release.json");
+    const std::string source{std::istreambuf_iterator<char>(release), {}};
+    const auto metadata = ct::json::parse(source);
+    dashboard.app_version = ct::json::string(ct::json::field(metadata.get(), "version"));
+
+    const auto click = [&](float x, float y) {
         vr::VREvent_t event{};
         event.eventType = vr::VREvent_MouseMove;
         event.data.mouse.x = x;
         event.data.mouse.y = y;
         dashboard.pointer(event);
+        event.data.mouse.button = vr::VRMouseButton_Left;
+        event.eventType = vr::VREvent_MouseButtonDown;
+        dashboard.pointer(event);
+        event.eventType = vr::VREvent_MouseButtonUp;
+        return dashboard.pointer(event);
     };
-    vr::VREvent_t click{};
-    click.eventType = vr::VREvent_MouseButtonDown;
-    click.data.mouse.button = vr::VRMouseButton_Left;
-    move((Dashboard::angle_start + Dashboard::angle_end) / 2.f, Dashboard::angle_row + 62);
-    assert(!dashboard.pointer(click) && changes == std::vector<int>{0});
-    move(Dashboard::angle_end + 30, Dashboard::angle_row - 5);
-    assert(changes.back() == ct::MaxPointerAngle);
-    move(Dashboard::angle_start - 30, Dashboard::angle_row + 62);
-    assert(changes.back() == ct::MinPointerAngle && changes.size() == 3);
-    click.eventType = vr::VREvent_MouseButtonUp;
-    assert(!dashboard.pointer(click));
-    move(Dashboard::angle_end, Dashboard::angle_row + 62);
-    assert(changes.size() == 3);
+    const auto wheel = [&](vr::EVREventType type, float amount) {
+        vr::VREvent_t event{};
+        event.eventType = type;
+        event.data.scroll.ydelta = amount;
+        assert(!dashboard.pointer(event));
+    };
+    const auto pixel = [](cairo_surface_t *image, int x, int y) {
+        uint32_t value;
+        std::memcpy(&value,
+                    cairo_image_surface_get_data(image) +
+                        y * cairo_image_surface_get_stride(image) + 4 * x,
+                    sizeof(value));
+        return value;
+    };
+    const auto names = std::array{"Tracking", "Controls", "App"};
+    const auto directory = std::filesystem::path("build/settings-groups-previews");
+    std::filesystem::create_directories(directory);
+    for (int tab = 0; tab < int(names.size()); ++tab) {
+        dashboard.page = tab;
+        assert(dashboard.scroll_offset() == 0 && dashboard.scroll_limit(tab) > 0);
+        auto start = dashboard.paint();
+        cairo_surface_flush(start);
+        assert(pixel(start, Dashboard::content_x + 4, Dashboard::first_row) == 0xff23262e);
+        const auto rows =
+            tab == 0
+                ? std::array{Dashboard::first_row, Dashboard::second_row, Dashboard::smoothing_row}
+            : tab == 1
+                ? std::array{Dashboard::first_row, Dashboard::second_row, Dashboard::angle_row}
+                : std::array{Dashboard::first_row, Dashboard::second_row, Dashboard::version_row};
+        for (const auto row : rows) {
+            assert(pixel(start, Dashboard::content_right - 4, row + Dashboard::card_height - 1) ==
+                   0xff23262e);
+            assert(pixel(start, Dashboard::content_right - 4, row + Dashboard::card_height) ==
+                   0xff0e141b);
+        }
+        if (tab == 0) {
+            const int x = Dashboard::inner_x + 4;
+            assert(pixel(start, x, Dashboard::recovery_row - 1) == 0xff0e141b);
+            assert(pixel(start, x, Dashboard::recovery_button_y - 1) == 0xff23262e);
+            assert(pixel(start, x, Dashboard::recovery_button_y) == 0xff3d4450);
+            assert(pixel(start, x, Dashboard::recovery_bottom - 1) == 0xff23262e);
+            assert(pixel(start, x, Dashboard::recovery_bottom) == 0xff0e141b);
+            const int actions_y = Dashboard::recovery_button_y + Dashboard::control_height / 2;
+            assert(std::string(click(500, actions_y)) == "recenter");
+            assert(std::string(click(1050, actions_y)) == "acquire");
+        }
+        const int last_row = tab == 0   ? Dashboard::popup_position_y
+                             : tab == 1 ? Dashboard::shortcuts_row
+                                        : Dashboard::debug_log_row;
+        const int last_control = last_row + Dashboard::card_height / 2;
+        const auto offscreen = dashboard.hit(1050, last_control);
+        assert(!offscreen || std::string_view(offscreen) == "quit");
+        assert(cairo_surface_write_to_png(
+                   start, (directory / (std::string(names[tab]) + " - Main.png")).c_str()) ==
+               CAIRO_STATUS_SUCCESS);
+
+        wheel(tab == 1 ? vr::VREvent_ScrollSmooth : vr::VREvent_ScrollDiscrete,
+              tab == 1 ? -.5f : -1.f);
+        assert(dashboard.scroll_offset() > 0 &&
+               dashboard.scroll_offset() < dashboard.scroll_limit(tab));
+        for (int y = dashboard.scroll_offset(); y < dashboard.scroll_limit(tab);
+             y += Dashboard::row_pitch)
+            assert(!click(Dashboard::content_right + 12, Dashboard::view_bottom - 18));
+        const int offset = dashboard.scroll_offset();
+        assert(offset == dashboard.scroll_limit(tab));
+        const int visible_control = last_control - offset;
+        if (tab == 0)
+            assert(dashboard.hit(1050, visible_control) == Dashboard::position_dropdown);
+        if (tab == 1)
+            assert(std::string(click(1100, visible_control)) == "steam_shortcuts");
+        if (tab == 2)
+            assert(std::string(click(1050, visible_control)) == "save_debug_log");
+        dashboard.hovered = nullptr;
+        auto end = dashboard.paint();
+        cairo_surface_flush(end);
+        assert(pixel(end, Dashboard::content_x + 4,
+                     Dashboard::view_bottom - Dashboard::card_gap - 1) == 0xff23262e);
+        assert(pixel(end, Dashboard::content_x + 4, Dashboard::view_bottom) == 0xff0e141b);
+        const size_t stride = cairo_image_surface_get_stride(start);
+        const auto original = cairo_image_surface_get_data(start);
+        const auto scrolled = cairo_image_surface_get_data(end);
+        assert(std::memcmp(original, scrolled, stride * Dashboard::view_top) == 0);
+        assert(std::memcmp(original + stride * Dashboard::view_bottom,
+                           scrolled + stride * Dashboard::view_bottom,
+                           stride * (Dashboard::height - Dashboard::view_bottom)) == 0);
+        assert(cairo_surface_write_to_png(
+                   end, (directory / (std::string(names[tab]) + " - Scrolled.png")).c_str()) ==
+               CAIRO_STATUS_SUCCESS);
+        cairo_surface_destroy(start);
+        cairo_surface_destroy(end);
+        for (int y = offset; y > 0; y -= Dashboard::row_pitch)
+            assert(!click(Dashboard::content_right + 12, Dashboard::view_top + 18));
+        assert(dashboard.scroll_offset() == 0);
+    }
+    assert(dashboard.page == 2 && dashboard.scroll_limit(2) > 0);
+    const int online_limit = dashboard.scroll_limit(2);
+    dashboard.update.reset();
+    assert(dashboard.scroll_limit(2) == online_limit - Dashboard::row_pitch);
+    dashboard.scroll_by(dashboard.scroll_limit(2));
+    assert(std::string(click(1050, Dashboard::debug_log_row + Dashboard::card_height / 2 -
+                                       Dashboard::row_pitch - dashboard.scroll_offset())) ==
+           "save_debug_log");
+}
+void tracking_overlay_events() {
+    QueuedOverlay overlay;
+    std::vector<std::string> actions;
+    Dashboard dashboard(&overlay, [&](ct::ui::Event event) {
+        actions.push_back(std::get<ct::ui::Action>(event).name);
+    });
+    const auto click = [&](float x, float y) {
+        vr::VREvent_t event{};
+        event.data.mouse.x = x;
+        event.data.mouse.y = y;
+        event.data.mouse.button = vr::VRMouseButton_Left;
+        for (const auto type :
+             {vr::VREvent_MouseMove, vr::VREvent_MouseButtonDown, vr::VREvent_MouseButtonUp}) {
+            event.eventType = type;
+            overlay.queue.push_back(event);
+        }
+        dashboard.events();
+    };
+    click(100, 245);
+    assert(dashboard.page == 1);
+    click(100, 170);
+    assert(dashboard.page == 0);
+    click(1100, Dashboard::second_row + Dashboard::card_height / 2);
+    assert((actions == std::vector<std::string>{"toggle"}));
+    click(1120, Dashboard::smoothing_row + Dashboard::card_height / 2);
+    assert(actions.back() == "smoothing_up");
+    const int button =
+        Dashboard::recovery_button_y + Dashboard::control_height / 2 - dashboard.scroll_offset();
+    const int hint = Dashboard::recovery_hint_y + Dashboard::recovery_hint_height / 2 -
+                     dashboard.scroll_offset();
+    click(500, button);
+    assert(actions.size() == 2);
+    dashboard.enabled = dashboard.gamepad_connected = true;
+    click(500, hint);
+    assert(actions.size() == 2);
+    click(500, button);
+    click(1000, button);
+    assert((actions == std::vector<std::string>{"toggle", "smoothing_up", "recenter", "acquire"}));
 }
 struct PointerSystem : ct_test::System {
     bool connected = true;
@@ -206,14 +656,21 @@ int main() {
     try {
         pointer_handoff();
         pointer_angle_slider();
+        popup_dropdowns();
+        popup_motion();
+        popup_side_bounds();
+        dashboard_scroll_and_previews();
+        tracking_overlay_events();
         Dashboard dashboard(nullptr, discard);
-        if (!dashboard.hit(320, 190) || std::string(dashboard.hit(320, 190)) != "toggle" ||
-            dashboard.hit(20, 20) || dashboard.hit(270, 190))
+        const int toggle_y = Dashboard::second_row + Dashboard::card_height / 2;
+        if (!dashboard.hit(320, toggle_y) ||
+            std::string(dashboard.hit(320, toggle_y)) != "toggle" || dashboard.hit(20, 20) ||
+            dashboard.hit(270, toggle_y))
             throw std::runtime_error("dashboard hit test failed");
         vr::VREvent_t event{};
         event.eventType = vr::VREvent_MouseMove;
         event.data.mouse.x = 320;
-        event.data.mouse.y = 190;
+        event.data.mouse.y = toggle_y;
         dashboard.pointer(event);
         event.eventType = vr::VREvent_MouseButtonDown;
         event.data.mouse = {};
@@ -252,16 +709,19 @@ int main() {
                     throw std::runtime_error("settings text is not vertically centered at " +
                                              std::to_string(x) + "," + std::to_string(y));
             };
-            for (const auto &b : dashboard.buttons)
-                if ((b.page == -1 || b.page == dashboard.page) &&
-                    std::string(b.action) != "apply_update") {
-                    if (b.kind == Dashboard::Switch)
-                        check_text(b.x + 24, b.y, b.w - 144, b.h);
-                    else
-                        check_text(b.x + 12, b.y, b.w - 24, b.h);
-                }
-            if (dashboard.page == 2)
-                check_text(304, 458, 580, 104);
+            for (const auto &b : dashboard.buttons) {
+                if ((b.page != -1 && b.page != dashboard.page) || !dashboard.button_visible(b))
+                    continue;
+                const int y =
+                    dashboard.button_y(b) - (b.page == -1 ? 0 : dashboard.scroll_offset());
+                if (b.page != -1 && (y < Dashboard::view_top || y + b.h > Dashboard::view_bottom))
+                    continue;
+                const int inset = b.kind == Dashboard::Switch || b.kind == Dashboard::Navigation
+                                      ? Dashboard::padding
+                                      : Dashboard::card_gap;
+                const int text_width = b.w - (b.kind == Dashboard::Switch ? 144 : 2 * inset);
+                check_text(b.x + inset, y, text_width, b.h);
+            }
         };
         {
             Vr unused;
@@ -323,13 +783,15 @@ int main() {
         if (rc != CAIRO_STATUS_SUCCESS)
             throw std::runtime_error("dashboard image failed");
         dashboard.enabled = true;
-        if (dashboard.hit(320, 310) || dashboard.hit(900, 310))
+        const int action_y = Dashboard::recovery_button_y + 24 - dashboard.scroll_offset();
+        if (dashboard.hit(320, action_y) || dashboard.hit(900, action_y))
             throw std::runtime_error("tracking actions enabled without gamepad");
         dashboard.gamepad_connected = true;
-        if (!dashboard.hit(320, 310) || !dashboard.hit(900, 310) ||
-            std::string(dashboard.hit(900, 310)) != "acquire")
+        if (!dashboard.hit(320, action_y) || !dashboard.hit(900, action_y) ||
+            std::string(dashboard.hit(900, action_y)) != "acquire")
             throw std::runtime_error("connected tracking actions unavailable");
-        if (dashboard.hit(320, 345) || dashboard.hit(900, 345))
+        const int hint_y = Dashboard::recovery_hint_y + 10 - dashboard.scroll_offset();
+        if (dashboard.hit(320, hint_y) || dashboard.hit(900, hint_y))
             throw std::runtime_error("shortcut note became a button");
         dashboard.status = "Tracking starts automatically when your gamepad connects.";
         image = dashboard.paint();
@@ -351,23 +813,29 @@ int main() {
             throw std::runtime_error("controls image failed");
         dashboard.page = 2;
         dashboard.update = ct::ui::SoftwareUpdate{"Check for a new release.", true, false, false};
-        assert(std::string(dashboard.hit(320, 610)) == "debug_logging");
-        assert(!dashboard.hit(1050, 685));
+        dashboard.scroll_by(dashboard.scroll_limit(2));
+        const int debug_y = Dashboard::debug_logging_row + 48 - dashboard.scroll_offset();
+        const int save_y = Dashboard::debug_log_row + 48 - dashboard.scroll_offset();
+        const int automatic_y = Dashboard::automatic_updates_row + 48 - dashboard.scroll_offset();
+        const int version_y = Dashboard::version_row + 48 - dashboard.scroll_offset();
+        assert(std::string(dashboard.hit(320, debug_y)) == "debug_logging");
+        assert(!dashboard.hit(1050, save_y));
         accept_text(
             dashboard,
             R"({"op":"app_info","version":"0.1.0","debug":{"recording":true,"available":true,"busy":true,"message":"Saving to Downloads..."}})");
-        assert(dashboard.debug_recording && !dashboard.hit(320, 610) && !dashboard.hit(1050, 685));
+        assert(dashboard.debug_recording && !dashboard.hit(320, debug_y) &&
+               !dashboard.hit(1050, save_y));
         accept_text(
             dashboard,
             R"({"op":"app_info","version":"0.1.0","debug":{"recording":false,"available":true,"busy":false,"message":"Saved in Downloads."}})");
         assert(!dashboard.debug_recording &&
-               std::string(dashboard.hit(1050, 685)) == "save_debug_log");
-        assert(std::string(dashboard.hit(320, 394)) == "automatic_updates");
-        assert(std::string(dashboard.hit(1000, 500)) == "check_updates");
+               std::string(dashboard.hit(1050, save_y)) == "save_debug_log");
+        assert(std::string(dashboard.hit(320, automatic_y)) == "automatic_updates");
+        assert(std::string(dashboard.hit(1000, version_y)) == "check_updates");
         dashboard.update->ready = true;
-        assert(std::string(dashboard.hit(1000, 500)) == "apply_update");
+        assert(std::string(dashboard.hit(1000, version_y)) == "apply_update");
         dashboard.update->busy = true;
-        assert(!dashboard.hit(1000, 500));
+        assert(!dashboard.hit(1000, version_y));
         dashboard.update->ready = dashboard.update->busy = false;
         image = dashboard.paint();
         check_layout(image);
@@ -398,12 +866,16 @@ int main() {
         cairo_surface_destroy(image);
         dashboard.hovered = nullptr;
         AlignmentOverlay alignment(dashboard);
+        const auto paint_alignment = [&](double now) {
+            alignment.update(true, now);
+            return alignment.paint(alignment.update(true, now + .26).value(), now + .26);
+        };
         accept_text(
             alignment,
             R"({"op":"tracking_feedback","active":true,"time":10,"state":"palm","message":"Hold the gamepad in front of Frame, buttons up, with its top edge roughly away from you.","progress":null})");
         if (!alignment.visible(10.1) || alignment.visible(10.6) || alignment.visible(9.9))
             throw std::runtime_error("alignment freshness failed");
-        image = alignment.paint();
+        image = paint_alignment(10.01);
         const auto alignment_rc = cairo_surface_write_to_png(image, "build/alignment-check.png");
         cairo_surface_destroy(image);
         accept_text(alignment, R"({"op":"tracking_feedback","active":false})");
@@ -425,8 +897,8 @@ int main() {
         }
         accept_text(
             alignment,
-            R"({"op":"tracking_feedback","active":true,"time":10,"state":"realign","message":"Look ahead and point the gamepad the same way. Hold the gamepad still for a moment.","progress":null})");
-        image = alignment.paint();
+            R"({"op":"tracking_feedback","active":true,"time":11,"state":"realign","message":"Look ahead and point the gamepad the same way. Hold the gamepad still for a moment.","progress":null})");
+        image = paint_alignment(11.01);
         const auto heading_rc =
             cairo_surface_write_to_png(image, "build/alignment-heading-check.png");
         cairo_surface_destroy(image);
@@ -434,8 +906,8 @@ int main() {
             throw std::runtime_error("heading feedback image failed");
         accept_text(
             alignment,
-            R"({"op":"tracking_feedback","active":true,"time":10,"state":"restart","message":"Release View + Menu for heading correction, or keep holding to 5 seconds to restart tracking.","progress":0.5})");
-        image = alignment.paint();
+            R"({"op":"tracking_feedback","active":true,"time":12,"state":"restart","message":"Release View + Menu for heading correction, or keep holding to 5 seconds to restart tracking.","progress":0.5})");
+        image = paint_alignment(12.01);
         const auto restart_rc =
             cairo_surface_write_to_png(image, "build/alignment-restart-check.png");
         cairo_surface_destroy(image);
@@ -443,8 +915,8 @@ int main() {
             throw std::runtime_error("restart feedback image failed");
         accept_text(
             alignment,
-            R"({"op":"tracking_feedback","active":true,"time":10,"state":"ready","message":"Gamepad aligned. Point where you look and hold View + Menu for one second to set heading.","progress":1})");
-        image = alignment.paint();
+            R"({"op":"tracking_feedback","active":true,"time":13,"state":"ready","message":"Gamepad aligned. Point where you look and hold View + Menu for one second to set heading.","progress":1})");
+        image = paint_alignment(13.01);
         const auto ready_rc = cairo_surface_write_to_png(image, "build/alignment-ready-check.png");
         cairo_surface_destroy(image);
         if (ready_rc != CAIRO_STATUS_SUCCESS)

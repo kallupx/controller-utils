@@ -170,7 +170,7 @@ struct Scene {
     double last_origin_attempt = 0;
     Scene(Vr &runtime, ct::ui::EventSink events, const std::filesystem::path &root)
         : vr(runtime), overlays(vr), dashboard(vr.overlay, std::move(events), root),
-          pointer(vr, dashboard), alignment(dashboard) {
+          pointer(vr, dashboard), alignment(dashboard, vr.system) {
         overlays.initialize();
         dashboard.initialize();
         try {
@@ -198,7 +198,8 @@ struct Scene {
         }
         if (const auto op = std::get_if<ct::ui::Operation>(&command)) {
             if (*op == ct::ui::Operation::Hide) {
-                alignment.active = active = false;
+                alignment.hide();
+                active = false;
                 return;
             }
             if (*op == ct::ui::Operation::Quit) {

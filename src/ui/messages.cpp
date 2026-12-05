@@ -89,7 +89,8 @@ std::optional<Command> command(json_object *object) {
                       int(degrees),
                       {},
                       {},
-                      {}};
+                      {},
+                      PopupSettings::from_json(object)};
         for (const auto &entry : {std::pair{"gamepad_connected", &result.gamepad_connected},
                                   std::pair{"status_attention", &result.status_attention}}) {
             json_object *value = nullptr;
@@ -161,6 +162,9 @@ json::Value event_json(const Event &event) {
             } else if constexpr (std::is_same_v<T, PointerAngle>) {
                 add("op", json_object_new_string("pointer_angle"));
                 add("degrees", json_object_new_int(value.degrees));
+            } else if constexpr (std::is_same_v<T, PopupChanged>) {
+                add("op", json_object_new_string("popup_settings"));
+                value.settings.write(result.get());
             } else if constexpr (std::is_same_v<T, KeyboardState>) {
                 add("op", json_object_new_string("keyboard_state"));
                 add("time", json_object_new_double(value.time));
