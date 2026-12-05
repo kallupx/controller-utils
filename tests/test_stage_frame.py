@@ -176,6 +176,7 @@ class FramePackageTest(unittest.TestCase):
         scripts = [
             ROOT / "packaging/bootstrap.py",
             ROOT / "packaging/frame_install.py",
+            ROOT / "packaging/frame_camera_environment.py",
             *(ROOT / "tools" / name for name in stage_frame.OPTICAL_FILES if name.endswith(".py")),
         ]
         for script in scripts:
@@ -199,6 +200,7 @@ class FramePackageTest(unittest.TestCase):
             self.assertEqual(verify(beta), ("beta", stage_frame.STEAMOS_BUILDS["beta"]))
             manifest = json.loads((stable / "frame-package.json").read_bytes())
             self.assertIn("app/optical/frame_camera_hook.so", manifest["files"])
+            self.assertIn("app/frame_camera_environment.py", manifest["files"])
             self.assertIn(
                 "app/native-driver/bin/linuxarm64/driver_controllerutils_native.so",
                 manifest["files"],

@@ -309,13 +309,27 @@ def remove_policies(paths):
 
 def service_files():
     data = BASE / "app-data"
-    camera_env, input_env = data / "camera-hook.env", data / "input-hook.env"
+    camera_env = data / "camera-hook.env"
+    merged_env = data / "camera-hook-merged.env"
+    input_env = data / "input-hook.env"
+    prepare = "controller-utils-camera-environment.service"
+    helper = BASE / "app/frame_camera_environment.py"
     return (
         camera_env,
+        merged_env,
         input_env,
         {
-            UNITS
-            / "steamvr.service.d/90-controller-utils-camera.conf": f"[Service]\nEnvironmentFile=-{camera_env}\n",
+            UNITS / "steamvr.service.d/90-controller-utils-camera.conf": (
+                f"[Unit]\nWants={prepare}\nAfter={prepare}\n"
+                f"[Service]\nEnvironmentFile=-{camera_env}\nEnvironmentFile=-{merged_env}\n"
+            ),
+            UNITS / prepare: (
+                "[Unit]\nDescription=Prepare Controller Utils camera environment\n"
+                "PartOf=steamvr.service\nStartLimitIntervalSec=0\n"
+                "[Service]\nType=oneshot\nUnsetEnvironment=LD_PRELOAD\n"
+                f'ExecStartPre=/usr/bin/rm -f -- "{merged_env}"\n'
+                f'ExecStart=/usr/bin/python3 -I -B "{helper}"\n'
+            ),
             UNITS
             / "steam.service.d/90-controller-utils-input.conf": f"[Service]\nEnvironmentFile=-{input_env}\n",
         },
@@ -368,10 +382,10 @@ def install(
         shutil.copytree(package / "app", stage)
         launcher = BASE / "controller-utils"
         config = data / "camera-calibration.json"
-        camera_env, input_env, drop_ins = service_files()
+        camera_env, merged_env, input_env, drop_ins = service_files()
         receipt = data / "frame-policies.json"
         owned = set(json.loads(receipt.read_text())) if receipt.is_file() else set()
-        managed = {launcher, config, camera_env, input_env, DESKTOP, receipt, *drop_ins}
+        managed = {launcher, config, camera_env, merged_env, input_env, DESKTOP, receipt, *drop_ins}
         old = {}
         for item in managed:
             if item.is_symlink() or (item.exists() and not item.is_file()):
@@ -403,6 +417,7 @@ def install(
                 f"CONTROLLER_UTILS_CAMERA_CALIBRATION={config}\n",
                 0o600,
             )
+            merged_env.unlink(missing_ok=True)
             atomic_text(input_env, f"LD_PRELOAD={optical}/frame_input_hook.so\n", 0o600)
             for path, contents in drop_ins.items():
                 atomic_text(path, contents, 0o644)
@@ -465,7 +480,7 @@ def install(
 def uninstall(package):
     data, app = BASE / "app-data", BASE / "app"
     driver, launcher = BASE / "native-driver", BASE / "controller-utils"
-    camera_env, input_env, drop_ins = service_files()
+    camera_env, merged_env, input_env, drop_ins = service_files()
     with setup_lock(data):
         if (
             not app.is_dir()
@@ -490,7 +505,7 @@ def uninstall(package):
         if paths:
             command("sudo", "-v")
         backup = Path(tempfile.mkdtemp(prefix="removed-frame-", dir=BASE))
-        files = (app, launcher, camera_env, input_env, receipt, *drop_ins)
+        files = (app, launcher, camera_env, merged_env, input_env, receipt, *drop_ins)
         driver_removed = False
         command(app / "controller-utils", "--unregister")
         try:
