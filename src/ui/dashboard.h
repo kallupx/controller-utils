@@ -29,7 +29,7 @@ struct Dashboard {
     static constexpr int angle_row = third_row, angle_start = 856, angle_end = inner_right - 14;
     static constexpr int navigation_heading = angle_row + card_height + padding,
                          shortcuts_row = navigation_heading + section_heading_height,
-                         navigation_row = shortcuts_row + card_height + padding,
+                         navigation_row = shortcuts_row + row_pitch,
                          keyboard_row = navigation_row + row_pitch;
     static constexpr int updates_heading = second_row + card_height + padding,
                          version_row = updates_heading + section_heading_height,
