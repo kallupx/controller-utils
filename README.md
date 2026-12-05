@@ -38,10 +38,6 @@ leave Enable tracking on and follow the headset prompts.
 
 The app starts with SteamVR after its first launch. Change this in App settings.
 
-If you use UmeFrame with its camera tap enabled, the two apps can share the
-cameras. You can install them in either order. Restart SteamVR after enabling
-or disabling the UmeFrame camera tap. Controller Utils does not require UmeFrame.
-
 ## Troubleshooting tracking
 
 If v0.3.0 stays at **Palm + LED** with the LED visible in passthrough, try
