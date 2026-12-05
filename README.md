@@ -38,29 +38,18 @@ leave Enable tracking on and follow the headset prompts.
 
 The app starts with SteamVR after its first launch. Change this in App settings.
 
-## Troubleshooting tracking
+<a name="troubleshooting-tracking"></a>
+<a name="debug-logs"></a>
 
-If v0.3.0 stays at **Palm + LED** with the LED visible in passthrough, try
-**SteamVR Settings → Camera → Anti-Flicker → 50Hz**. The released v0.3.0 misses
-the images it needs to see your hands when Frame uses 60Hz camera timing.
-After installing v0.3.1, you can restore your usual Anti-Flicker setting.
+## Troubleshooting
 
-If tracking shows **Resource temporarily unavailable** or **timed out**, put
-Frame on, wait for its own tracking to wake up and leave the gamepad connected.
-If the error persists while wearing Frame, restart SteamVR. For a bug report,
-include the SteamOS channel, Anti-Flicker setting, and the time the error appeared.
-You can read the SteamVR log for the current boot in Konsole with
-`journalctl --user -b -u steamvr.service --since '10 minutes ago'`.
+1. In Controller Utils, open the **App** tab and turn on **Debug logging**.
+2. Reproduce the issue, then select **Save log**.
+3. Open a [GitHub issue](https://github.com/kallupx/controller-utils/issues/new).
+   Include the steps to reproduce it and what happened. Attach the
+   `controller-utils-debug-*.txt` file from **Downloads**.
 
-If the error appeared in Konsole **during installation**, check the `Setup log`
-path printed by the install command. If another setup is running, let it finish
-before starting one again.
-
-## Debug logs
-
-Turn on **Debug logging** in the **App** tab, reproduce the issue, then turn
-logging off. Attach the `controller-utils-debug-*.txt` file from **Downloads**
-to your bug report.
+You can turn **Debug logging** off after saving the log.
 
 ## Controls
 
