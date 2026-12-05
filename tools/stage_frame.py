@@ -101,6 +101,7 @@ def stage(destination, channel, build_id=None):
     files = {
         "app/controller-utils": "build/controller-utils",
         "app/release.json": "release.json",
+        "app/frame_camera_environment.py": "packaging/frame_camera_environment.py",
         "app/frame_update.py": "packaging/bootstrap.py",
         "app/assets/update-public.pem": "assets/update-public.pem",
         "app/LICENSE": "LICENSE",
