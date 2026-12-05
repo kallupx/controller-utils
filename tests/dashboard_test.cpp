@@ -420,7 +420,7 @@ void dashboard_scroll_and_previews() {
             assert(std::string(click(1050, actions_y)) == "acquire");
         }
         const int last_row = tab == 0   ? Dashboard::popup_position_y
-                             : tab == 1 ? Dashboard::shortcuts_row
+                             : tab == 1 ? Dashboard::keyboard_row
                                         : Dashboard::debug_log_row;
         const int last_control = last_row + Dashboard::card_height / 2;
         const auto offscreen = dashboard.hit(1050, last_control);
@@ -441,8 +441,11 @@ void dashboard_scroll_and_previews() {
         const int visible_control = last_control - offset;
         if (tab == 0)
             assert(dashboard.hit(1050, visible_control) == Dashboard::position_dropdown);
-        if (tab == 1)
-            assert(std::string(click(1100, visible_control)) == "steam_shortcuts");
+        if (tab == 1) {
+            const int toggle_y = Dashboard::shortcuts_row + Dashboard::card_height / 2 - offset;
+            assert(std::string(click(1100, toggle_y)) == "steam_shortcuts");
+            assert(!click(1100, visible_control));
+        }
         if (tab == 2)
             assert(std::string(click(1050, visible_control)) == "save_debug_log");
         dashboard.hovered = nullptr;
@@ -476,7 +479,7 @@ void dashboard_scroll_and_previews() {
                                        Dashboard::row_pitch - dashboard.scroll_offset())) ==
            "save_debug_log");
 }
-void tracking_overlay_events() {
+void dashboard_overlay_events() {
     QueuedOverlay overlay;
     std::vector<std::string> actions;
     Dashboard dashboard(&overlay, [&](ct::ui::Event event) {
@@ -496,6 +499,12 @@ void tracking_overlay_events() {
     };
     click(100, 245);
     assert(dashboard.page == 1);
+    const int first_navigation_control = Dashboard::navigation_heading +
+                                         Dashboard::section_heading_height +
+                                         Dashboard::card_height / 2;
+    click(1100, first_navigation_control);
+    assert((actions == std::vector<std::string>{"steam_shortcuts"}));
+    actions.clear();
     click(100, 170);
     assert(dashboard.page == 0);
     click(1100, Dashboard::second_row + Dashboard::card_height / 2);
@@ -660,7 +669,7 @@ int main() {
         popup_motion();
         popup_side_bounds();
         dashboard_scroll_and_previews();
-        tracking_overlay_events();
+        dashboard_overlay_events();
         Dashboard dashboard(nullptr, discard);
         const int toggle_y = Dashboard::second_row + Dashboard::card_height / 2;
         if (!dashboard.hit(320, toggle_y) ||

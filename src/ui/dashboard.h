@@ -28,9 +28,9 @@ struct Dashboard {
                          popup_position_y = popup_size_y + row_pitch;
     static constexpr int angle_row = third_row, angle_start = 856, angle_end = inner_right - 14;
     static constexpr int navigation_heading = angle_row + card_height + padding,
-                         navigation_row = navigation_heading + section_heading_height,
-                         keyboard_row = navigation_row + row_pitch,
-                         shortcuts_row = keyboard_row + card_height + padding;
+                         shortcuts_row = navigation_heading + section_heading_height,
+                         navigation_row = shortcuts_row + row_pitch,
+                         keyboard_row = navigation_row + row_pitch;
     static constexpr int updates_heading = second_row + card_height + padding,
                          version_row = updates_heading + section_heading_height,
                          automatic_updates_row = version_row + row_pitch,
@@ -283,7 +283,7 @@ struct Dashboard {
     }
     int scroll_limit(int tab) const {
         const int last = tab == 0   ? popup_position_y
-                         : tab == 1 ? shortcuts_row
+                         : tab == 1 ? keyboard_row
                                     : debug_log_row - troubleshooting_shift();
         return std::max(0, last + card_height + card_gap - view_bottom);
     }
@@ -728,6 +728,8 @@ struct Dashboard {
         cairo_arc(c, knob, track_y, 11, 0, 6.283185307);
         cairo_fill(c);
         section_title(c, navigation_heading, "Navigation and typing");
+        row(c, shortcuts_row, "[Steam] shortcuts",
+            "Recenter, take screenshots, and control passthrough.");
         card(c, navigation_row);
         const auto tip = [&](int line, const char *label, const char *description) {
             const int y = navigation_row + 9 + 26 * line;
@@ -741,8 +743,6 @@ struct Dashboard {
         tip(2, "Scroll", "[RightStick] or [LeftPad] to scroll.");
         row(c, keyboard_row, "Keyboard",
             "Press [Steam] + [X]. Look at keys, touch pads to type. Lift both to aim.");
-        row(c, shortcuts_row, "[Steam] shortcuts",
-            "Recenter, take screenshots, and control passthrough.");
     }
     void paint_app(cairo_t *c) const {
         row(c, first_row, "Run at startup", "Start Controller Utils automatically with SteamVR.");

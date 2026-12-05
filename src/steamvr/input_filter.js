@@ -37,12 +37,21 @@
                    ? index
                    : -1;
     };
-    const reviewed = (fn, length, expected) => {
+    // Steam Client public beta 1796257707 rebundled both dispatchers without changing how they
+    // handle input. Check each dispatcher independently since they serve different input paths.
+    const menuDispatchers = [
+        [ 808, 0x1f133423 ], [ 739, 0xb77c4e20 ], [ 739, 0x4b2d0d4f ] // Public beta 1796257707.
+    ];
+    const systemDispatchers = [
+        [ 184, 0x73f93858 ], [ 178, 0x647ca763 ], [ 178, 0x925c4abf ] // Public beta 1796257707.
+    ];
+    const reviewed = (fn, signatures) => {
         const text = Function.prototype.toString.call(fn);
         let hash = 2166136261;
         for (let i = 0; i < text.length; ++i)
             hash = Math.imul(hash ^ text.charCodeAt(i), 16777619) >>> 0;
-        return text.length === length && hash === expected;
+        return signatures.some(([ length, expected ]) =>
+                                   text.length === length && hash === expected);
     };
     if (request.systemOnly) {
         const systemKey = "__controllerutilsSystemInputV1";
@@ -76,7 +85,7 @@
         if (!system?.active) {
             const original = source.OnSystemButtonPress;
             if (Object.hasOwn(source, "OnSystemButtonPress") ||
-                !(reviewed(original, 184, 1945712728) || reviewed(original, 178, 1685890915)))
+                !reviewed(original, systemDispatchers))
                 throw new Error("Unsupported Steam system button dispatcher");
             const priorTap = system?.owner === request.owner ? system.tap : request.tap;
             let timer;
@@ -340,7 +349,7 @@
         if (Object.hasOwn(nav, name) || typeof nav[name] !== "function")
             throw new Error("Unexpected Steam input dispatch owner");
         const original = nav[name];
-        if (!(reviewed(original, 808, 0x1f133423) || reviewed(original, 739, 3078376992)))
+        if (!reviewed(original, menuDispatchers))
             throw new Error("Unsupported Steam input dispatcher version");
         const sources = nav.m_rgGamepadInputSources?.filter(
             s => typeof s.HandleControllerInputMessages === "function" &&

@@ -5,15 +5,22 @@ const path = require("node:path");
 const vm = require("node:vm");
 const filterSource =
     fs.readFileSync(path.join(__dirname, "../src/steamvr/input_filter.js"), "utf8");
-const dispatchSource = require("./fixtures/steam_input_dispatch.json");
-const systemSource = require("./fixtures/steam_system_input.json");
+// A private snapshot of a Steam build can supply its two method sources to run the same suite.
+const fixtureDirectory = process.env.CONTROLLER_UTILS_STEAM_INPUT_FIXTURES;
+const dispatchSource = fixtureDirectory
+                           ? fs.readFileSync(path.join(fixtureDirectory, "menu.js"), "utf8")
+                           : require("./fixtures/steam_input_dispatch.json");
+const systemSource = fixtureDirectory
+                         ? fs.readFileSync(path.join(fixtureDirectory, "system.js"), "utf8")
+                         : require("./fixtures/steam_system_input.json");
 const serial = "TEST000000001", owner = "test-123";
 
-function harness() {
+function harness({menu = dispatchSource, system = systemSource} = {}) {
     let time = 0, id = 0;
     const timers = new Map(), delivered = [], sources = [];
     const keyboard = [];
     const keyboardModes = [], windowStreams = [];
+    const systemSourceTypes = [];
     let keyboardInput, keyboardComponent;
     const controllers = [ {
         nControllerIndex : 2,
@@ -22,6 +29,10 @@ function harness() {
         bBluetooth : true,
         bRemoteDevice : false
     } ];
+    const trace = () => {};
+    const check = value => assert(value);
+    const sourceTypes = {KEYBOARD_SIMULATOR : 3, GAMEPAD : 1};
+    const dispatch = (target, type, event) => delivered.push({type, ...event});
     const context = vm.createContext({
         performance : {now : () => time},
         setTimeout : (fn, delay) => {
@@ -59,20 +70,26 @@ function harness() {
                 };
             }
         },
-        he : () => {},
-        oe : value => assert(value),
-        n: {pR: {}},
-        e: {Vz: {KEYBOARD_SIMULATOR: 3, GAMEPAD: 1}},
-        w: {AE: (target, type, event) => delivered.push({type, ...event})},
-        sourceChanged: (...args) => sources.push(args)
+        he : trace,
+        oe : check,
+        n : {pR : {}},
+        e : {Vz : sourceTypes},
+        w : {AE : dispatch},
+        Uh : trace,
+        $Pe : check,
+        G : {},
+        Ac : sourceTypes,
+        hc : dispatch,
+        sourceTypeChanged : type => systemSourceTypes.push(type),
+        sourceChanged : (...args) => sources.push(args)
     });
     vm.runInContext(`
-        globalThis.originalDispatch = ({${dispatchSource}}).OnButtonActionInternal;
+        globalThis.originalDispatch = ({${menu}}).OnButtonActionInternal;
         globalThis.FocusNavController = Object.assign(Object.create({OnButtonActionInternal: originalDispatch}), {
             m_rgCatchAllGamepadInput: [],
-            m_rgGamepadInputSources: [Object.assign(Object.create({${systemSource}}), {
+            m_rgGamepadInputSources: [Object.assign(Object.create({${system}}), {
                 HandleControllerInputMessages() {}, HandleSystemKeyEvents() {},
-                SetSourceType() {},
+                SetSourceType(type) { sourceTypeChanged(type); },
                 OnButtonDown(button,index) { FocusNavController.OnButtonActionInternal(true,button,1,index,false); },
                 OnButtonUp(button,index) { FocusNavController.OnButtonActionInternal(false,button,1,index,false); },
                 m_rgControllers: new Map([[2, {activeButtons: {}}]])})],
@@ -150,6 +167,7 @@ function harness() {
         controllers,
         delivered,
         sources,
+        systemSourceTypes,
         keyboard,
         keyboardModes,
         windowStreams,
@@ -162,6 +180,38 @@ function harness() {
         },
         activeButtons : nav.m_rgGamepadInputSources[0].m_rgControllers.get(2).activeButtons
     };
+}
+
+{
+    // A changed method of a familiar length must still fail closed. The other path can
+    // acquire its own lease when its dispatcher is known.
+    const unknownMenu = dispatchSource.replace("Suppressing ", "suppressing ");
+    const unknownSystem = systemSource.replace("KEYBOARD_SIMULATOR", "KEYBOARD_simulator");
+    assert.notEqual(unknownMenu, dispatchSource);
+    assert.notEqual(unknownSystem, systemSource);
+    assert.equal(unknownMenu.length, dispatchSource.length);
+    assert.equal(unknownSystem.length, systemSource.length);
+
+    const menu = harness({menu : unknownMenu});
+    assert.throws(() => menu.renew(), /Unsupported Steam input dispatcher version/);
+    assert.equal(Object.hasOwn(menu.nav, "OnButtonActionInternal"), false);
+    assert.equal(menu.renew(true, {systemOnly : true, tap : 0}).active, true);
+
+    const system = harness({system : unknownSystem});
+    const source = system.nav.m_rgGamepadInputSources[0];
+    assert.throws(() => system.renew(true, {systemOnly : true, tap : 0}),
+                  /Unsupported Steam system button dispatcher/);
+    assert.equal(Object.hasOwn(source, "OnSystemButtonPress"), false);
+    assert.equal(system.renew().active, true);
+}
+
+{
+    const h = harness(), source = h.nav.m_rgGamepadInputSources[0];
+    assert.equal(h.renew(true, {systemOnly : true, tap : 0}).active, true);
+    source.OnSystemButtonPress(27); // Steam's keyboard-simulated button still passes through.
+    assert.deepEqual(h.delivered.map(event => event.type),
+                     [ "vgp_onbuttondown", "vgp_onbuttonup" ]);
+    assert.deepEqual(h.systemSourceTypes, [ 3, 1 ]);
 }
 
 {
