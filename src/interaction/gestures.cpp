@@ -1,6 +1,7 @@
 #include "gestures.h"
 #include <algorithm>
 #include <cmath>
+#include <bitset>
 #include <stdexcept>
 
 namespace ct {
@@ -29,8 +30,11 @@ std::optional<uint32_t> BindingCapture::update(std::optional<uint32_t> buttons, 
     }
     if (*buttons && !started)
         started = now;
-    pending |= *buttons;
-    if (pending && (!*buttons || now - *started >= .2))
+    if (pending && !(pending & *buttons))
+        return pending;
+    if (std::bitset<32>(*buttons).count() > std::bitset<32>(pending).count())
+        pending = *buttons;
+    if (pending && now - *started >= .2)
         return pending;
     return {};
 }

@@ -9,7 +9,6 @@
 namespace ct {
 json::Value tracking_feedback(double now, const std::string &state, const std::string &message,
                               std::optional<double> progress = std::nullopt);
-json::Value alignment_hold_feedback(const AlignmentGuide &guide, double now);
 
 struct TrackingInputState {
     std::optional<std::string> error;
@@ -37,6 +36,7 @@ class TrackingSessionView {
     virtual const TrackingInputState &input_state() const = 0;
     virtual void controls(const std::optional<ControllerInput> &input, bool enabled,
                           bool typing = false) = 0;
+    virtual void binding_input(const BindingResult &) {}
     virtual void update_options(const Settings &options) = 0;
     virtual std::optional<BodyPoseMessage> step(const std::vector<ControllerInput> &reports) = 0;
     virtual void acquire() = 0;

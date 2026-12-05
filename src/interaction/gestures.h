@@ -29,9 +29,9 @@ inline constexpr ButtonLabel ButtonLabels[] = {{1, "A"},
                                                {0x20000, "L4"},
                                                {0x40000, "L5"},
                                                {0x80000, "L1"},
-                                               {0x400000, "Right pad"},
+                                               {0x400000, "Right pad press"},
                                                {0x800000, "R2"},
-                                               {0x4000000, "Left pad"},
+                                               {0x4000000, "Left pad press"},
                                                {0x8000000, "L2"}};
 inline constexpr uint32_t ButtonMask = [] {
     uint32_t mask = 0;

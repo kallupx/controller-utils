@@ -72,7 +72,7 @@ std::optional<Command> command(json_object *object) {
         const auto degrees = json_object_object_get_ex(object, "pointer_angle_deg", &angle)
                                  ? json::integer(angle)
                                  : DefaultPointerAngle;
-        if (binding <= 0 || binding > 0x0ccfffff || binding != int(binding) ||
+        if (binding < 0 || binding > 0x0ccfffff || binding != int(binding) ||
             (uint32_t(binding) & ~0x0ccfffffu) || light < 0 || light > 100 || blend < 0 ||
             blend > 150 || !valid_pointer_angle(degrees))
             throw std::runtime_error("invalid control settings");
@@ -90,7 +90,14 @@ std::optional<Command> command(json_object *object) {
                       {},
                       {},
                       {},
-                      PopupSettings::from_json(object)};
+                      PopupSettings::from_json(object),
+                      {},
+                      {}};
+        result.bindings[BindingAction::Toggle][0] = uint32_t(binding);
+        if (auto saved = json::find(object, "bindings"))
+            result.bindings.read(saved);
+        if (json::find(object, "binding_message"))
+            result.binding_message = text(object, "binding_message", 140);
         for (const auto &entry : {std::pair{"gamepad_connected", &result.gamepad_connected},
                                   std::pair{"status_attention", &result.status_attention}}) {
             json_object *value = nullptr;
@@ -171,6 +178,15 @@ json::Value event_json(const Event &event) {
                 add("visible", json_object_new_boolean(value.visible));
                 add("gaze_valid", json_object_new_boolean(value.gaze_valid));
                 add("gaze_on_keyboard", json_object_new_boolean(value.gaze_on_keyboard));
+            } else if constexpr (std::is_same_v<T, BindingEdit>) {
+                add("op", json_object_new_string("binding_edit"));
+                add("kind", json_object_new_string(value.kind.c_str()));
+                add("action",
+                    json_object_new_string(
+                        value.action ? BindingDefinitions[binding_index(*value.action)].key : ""));
+                add("slot", json_object_new_int64(value.slot));
+                if (value.mode)
+                    add("mode", json_object_new_string(binding_mode_key(*value.mode)));
             } else if constexpr (std::is_same_v<T, OriginChanged>) {
                 add("op", json_object_new_string("origin_changed"));
                 auto transform = json_object_new_array();

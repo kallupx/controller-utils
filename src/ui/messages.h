@@ -1,5 +1,6 @@
 #pragma once
 #include "body_pose.h"
+#include "interaction/bindings.h"
 #include "interaction/pointer_angle.h"
 #include "platform/json.h"
 #include "popup_settings.h"
@@ -24,6 +25,8 @@ struct Status {
     std::optional<bool> gamepad_connected, status_attention;
     std::optional<SoftwareUpdate> update;
     PopupSettings popup;
+    Bindings bindings;
+    std::string binding_message;
 };
 struct AppInfo {
     std::string version;
@@ -61,12 +64,18 @@ struct KeyboardState {
     double time;
     bool visible, gaze_valid, gaze_on_keyboard;
 };
+struct BindingEdit {
+    std::string kind;
+    std::optional<BindingAction> action;
+    size_t slot = 0;
+    std::optional<BindingMode> mode = {};
+};
 struct OriginChanged {
     std::array<float, 12> transform;
 };
 struct Quit {};
 using Event = std::variant<Action, PointerEnabled, PointerAngle, PopupChanged, KeyboardState,
-                           OriginChanged, Quit>;
+                           OriginChanged, BindingEdit, Quit>;
 using EventSink = std::function<void(Event)>;
 json::Value event_json(const Event &event);
 } // namespace ct::ui

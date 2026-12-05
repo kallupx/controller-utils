@@ -66,23 +66,32 @@ to your bug report.
 
 | Input | Action |
 | --- | --- |
-| R4 | Toggle UI control, configurable in Controls |
+| R4 | Toggle UI control with the SteamVR dashboard open |
 | Right pad | Move the cursor, release to return to the laser |
-| Right trigger or right pad click | Click |
-| Left trigger | Right-click |
+| Right trigger, right pad press, or R1 | Click |
+| Left trigger, left pad press, or right stick click | Right-click |
+| B | Back |
 | Right stick or left pad | Scroll |
 | View + Menu, hold 1 second then release | Realign heading |
 | View + Menu, hold 5 seconds | Restart tracking |
 | Steam + X | Open the keyboard |
+| Steam, tap | Open or close the dashboard |
 | Steam + R1 | Take a screenshot |
 | Steam + L1 | Switch between the Frame and Arcturus passthrough cameras |
 | Steam, hold 1 second then release | Recenter the view |
 | Steam, double press | Toggle passthrough |
 
-Steam shortcuts are enabled by default. Change this in Controls.
-Camera switching requires an attached Arcturus Vision Camera and Camera Control
-running from the Arcturus Vision Camera app. Choose a different UI control
-binding if you use L1 for it.
+Open **Bindings** to change a shortcut, add an alternate, clear a slot or restore
+defaults. Hold the buttons together to capture a chord. Each shortcut slot can
+use Press, Double tap, or Hold. A new Hold fires when you release after one
+second. Reset restores the original timing, including the five-second tracking
+restart. Click, right-click, and Back keep their normal press and release
+behavior. Custom button shortcuts are active in the dashboard so controller
+buttons stay available to games.
+The Steam Shortcuts switch in **Controls** gates screenshot, camera switching,
+recenter and passthrough. Steam tap and the keyboard shortcut still work with
+the switch off. Camera switching requires an attached Arcturus Vision Camera
+and Camera Control from its app.
 
 With UI control on, look at the keyboard and touch either pad to type. Both pads
 control the typing cursors. Typing stays active while you look away. Release both

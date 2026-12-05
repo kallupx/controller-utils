@@ -22,7 +22,7 @@ void save_settings(const std::filesystem::path &path, const Settings &options) {
 Settings Settings::from_json(json_object *value) {
     if (!value || json_object_get_type(value) != json_type_object)
         throw std::invalid_argument("invalid saved settings");
-    constexpr std::array<const char *, 11> names{"brightness",
+    constexpr std::array<const char *, 12> names{"brightness",
                                                  "smoothing_ms",
                                                  "tracking_enabled",
                                                  "autostart",
@@ -32,7 +32,8 @@ Settings Settings::from_json(json_object *value) {
                                                  "automatic_updates",
                                                  "pointer_angle_deg",
                                                  "popup_size",
-                                                 "popup_position"};
+                                                 "popup_position",
+                                                 "bindings"};
     json_object_object_foreach(value, key, item) {
         (void)item;
         if (std::none_of(names.begin(), names.end(),
@@ -77,13 +78,29 @@ Settings Settings::from_json(json_object *value) {
     json_object *binding = nullptr;
     if (json_object_object_get_ex(value, "pointer_buttons", &binding)) {
         if (!binding || json_object_get_type(binding) != json_type_int ||
-            json_object_get_int64(binding) <= 0 ||
+            json_object_get_int64(binding) < 0 ||
             uint64_t(json_object_get_int64(binding)) > ButtonMask ||
             (uint64_t(json_object_get_int64(binding)) & ~uint64_t(ButtonMask)))
             throw std::invalid_argument("invalid pointer binding");
         result.pointer_buttons = uint32_t(json_object_get_int64(binding));
     }
+    result.bindings[BindingAction::Toggle][0] = result.pointer_buttons;
+    json_object *values = nullptr;
+    if (json_object_object_get_ex(value, "bindings", &values)) {
+        result.bindings.read(values);
+        result.pointer_buttons = result.bindings[BindingAction::Toggle][0];
+    } else if (!result.pointer_buttons)
+        throw std::invalid_argument("invalid pointer binding");
     return result;
+}
+Bindings Settings::effective_bindings() const {
+    auto values = bindings;
+    values[BindingAction::Toggle][0] = pointer_buttons;
+    return values;
+}
+void Settings::set_bindings(const Bindings &values) {
+    bindings = values;
+    pointer_buttons = values[BindingAction::Toggle][0];
 }
 json::Value Settings::to_json() const {
     json::Value result(json_object_new_object());
@@ -102,6 +119,12 @@ json::Value Settings::to_json() const {
                            json_object_new_boolean(steam_shortcuts));
     if (!automatic_updates)
         json_object_object_add(result.get(), "automatic_updates", json_object_new_boolean(false));
+    auto legacy = Bindings{};
+    if (pointer_buttons)
+        legacy[BindingAction::Toggle][0] = pointer_buttons;
+    const auto values = effective_bindings();
+    if (values != legacy)
+        values.write(result.get());
     return result;
 }
 } // namespace ct

@@ -133,6 +133,19 @@ std::optional<std::string> NativeApplicationHost::camera_switch_error(bool enabl
     }
     return "Camera shortcut did not complete. Try again.";
 }
+bool NativeApplicationHost::dashboard_input() {
+    return runtime_.overlay && runtime_.overlay->IsDashboardVisible();
+}
+bool NativeApplicationHost::local_input() {
+    // When the dashboard is closed, let a scene application keep every controller input.
+    // Steam Link presents its streamed scene through SteamVR as well.
+    if (dashboard_input())
+        return true;
+    const auto apps =
+        static_cast<vr::IVRApplications *>(runtime_.interface(vr::IVRApplications_Version));
+    return apps->GetCurrentSceneProcessId() == 0 &&
+           apps->GetSceneApplicationState() == vr::EVRSceneApplicationState_None;
+}
 bool NativeApplicationHost::system_input(bool enabled) {
     const auto controller = reader_.device();
     const auto serial = enabled && controller ? controller->serial() : std::string();

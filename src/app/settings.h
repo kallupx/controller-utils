@@ -1,4 +1,5 @@
 #pragma once
+#include "interaction/bindings.h"
 #include "interaction/pointer_angle.h"
 #include "platform/json.h"
 #include "ui/popup_settings.h"
@@ -11,6 +12,9 @@ struct Settings {
     int pointer_angle_deg = DefaultPointerAngle;
     bool tracking_enabled = true, autostart = true, pinned = true;
     uint32_t pointer_buttons = 0x80;
+    Bindings bindings;
+    Bindings effective_bindings() const;
+    void set_bindings(const Bindings &values);
     bool steam_shortcuts = true, automatic_updates = true;
     ui::PopupSettings popup;
     static Settings from_json(json_object *value);

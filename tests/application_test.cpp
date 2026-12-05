@@ -1,6 +1,7 @@
 #include "app_replay.h"
 #include "controller/reader.h"
 #include "platform/linux/error.h"
+#include "ui/messages.h"
 #include <cassert>
 #include <iostream>
 
@@ -38,6 +39,112 @@ void event_boundary(const std::string &event) {
 }
 } // namespace
 int main() {
+    {
+        class RoutedHost final : public app_replay::Host {
+          public:
+            bool focused_dashboard = false, available = false, requested_system = false;
+            bool dashboard_input() override {
+                return focused_dashboard;
+            }
+            bool local_input() override {
+                return available;
+            }
+            bool system_input(bool enabled) override {
+                requested_system = enabled;
+                return enabled;
+            }
+        } host;
+        auto event = j::parse("{}");
+        host.current = event.get();
+        ct::Settings options;
+        options.steam_shortcuts = false;
+        ct::Application app(
+            host, options, true, [&] { return host.now; }, [&] { return host.now + 1000; });
+        const auto report = [&](uint32_t buttons) {
+            ct::ControllerInput input{};
+            host.now += .05;
+            input.received = host.now;
+            input.report.buttons = buttons;
+            app.step(true, true, {input});
+        };
+        const auto operations = [&](const char *op) {
+            size_t matched = 0;
+            for (size_t i = 0; i < j::array_size(host.trace.get()); ++i) {
+                const auto row = j::item(host.trace.get(), i);
+                if (j::string(j::item(row, 1)) == "send" &&
+                    j::string(j::field(j::item(row, 2), "op")) == op)
+                    ++matched;
+            }
+            return matched;
+        };
+        // A focused VR game retains the physical stream and Steam's system button.
+        report(0);
+        report(0x80);
+        assert(!host.requested_system && operations("input_toggle") == 0);
+        // A flat stream may have no scene, so R4 still needs the local dashboard.
+        host.available = true;
+        report(0);
+        report(0x80);
+        assert(operations("input_toggle") == 0);
+        host.focused_dashboard = true;
+        report(0x80);
+        assert(operations("input_toggle") == 0);
+        report(0);
+        report(0x80);
+        assert(operations("input_toggle") == 1);
+
+        event = j::parse(
+            R"({"events":[{"op":"binding_edit","kind":"capture","action":"ui_control","slot":1}]})");
+        host.current = event.get();
+        report(0x80); // Already held when the UI starts capture.
+        event = j::parse("{}");
+        host.current = event.get();
+        report(0);
+        report(0x100);
+        report(0x20100);
+        report(0x20000);
+        report(0);
+        assert(app.options().effective_bindings()[ct::BindingAction::Toggle][1] == 0x20100);
+        assert(operations("input_toggle") == 1);
+        report(0x20100);
+        assert(operations("input_toggle") == 2);
+
+        // Update the alternate through the same event as the activation picker.
+        j::Value edited(json_object_new_object());
+        auto events = json_object_new_array();
+        json_object_array_add(
+            events, ct::ui::event_json(ct::ui::BindingEdit{"activation", ct::BindingAction::Toggle,
+                                                           1, ct::BindingMode::Hold})
+                        .release());
+        json_object_object_add(edited.get(), "events", events);
+        host.current = edited.get();
+        report(0x20100); // Editing during a press must not leave a pending action.
+        const auto saved = app.options().effective_bindings();
+        assert(saved.activation(ct::BindingAction::Toggle, 0) == ct::Activation::Press);
+        assert(saved.activation(ct::BindingAction::Toggle, 1) == ct::Activation::CustomHold);
+        host.current = event.get();
+        report(0);
+        report(0x20100);
+        report(0);
+        assert(operations("input_toggle") == 2);
+        report(0x20000);
+        for (int i = 0; i < 20; ++i)
+            report(0x20100);
+        assert(operations("input_toggle") == 2);
+        report(0x100);
+        assert(operations("input_toggle") == 3);
+        report(0);
+        report(0x80);
+        assert(operations("input_toggle") == 4);
+        report(0);
+        report(0x10004);
+        assert(count(host, "keyboard_request") == 1);
+        report(0);
+        report(0x10000);
+        report(0);
+        assert(count(host, "shortcut") == 1);
+        app.close();
+    }
     {
         app_replay::Host host;
         auto current = j::parse("{}");
@@ -312,6 +419,8 @@ int main() {
          R"({"op":"keyboard_state","time":1100.021,"visible":true,"gaze_valid":true,"gaze_on_keyboard":true})",
          R"({"op":"keyboard_state","time":1100,"visible":1,"gaze_valid":true,"gaze_on_keyboard":true})",
          R"({"op":"keyboard_state","time":1100,"visible":true,"gaze_valid":true})",
+         R"({"op":"binding_edit","kind":"activation","action":"select","slot":0,"mode":"double_tap"})",
+         R"({"op":"binding_edit","kind":"activation","action":"realign","slot":0,"mode":"invalid"})",
          R"({"op":"origin_changed","transform":[1,0]})"})
         event_boundary(event);
     for (unsigned cycle = 0; cycle < 100; ++cycle) {
