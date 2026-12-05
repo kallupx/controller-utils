@@ -275,12 +275,16 @@ int main() {
                                            children(), steam_ui(log));
             for (const auto name : {"autostart", "pinned", "toggle"})
                 presentation.emit(ct::ui::Action{name});
+            const ct::ui::PopupSettings popup{ct::ui::PopupSize::Medium,
+                                              ct::ui::PopupPosition::Center};
+            presentation.emit(ct::ui::PopupChanged{popup});
             bool status = false, updates = false, show = false;
             std::thread ui([&] {
                 const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
                 while (presentation.running() && std::chrono::steady_clock::now() < deadline) {
                     for (const auto &message : presentation.commands()) {
-                        status |= std::holds_alternative<ct::ui::Status>(message);
+                        if (const auto next = std::get_if<ct::ui::Status>(&message))
+                            status |= !(next->popup != popup);
                         updates |= std::holds_alternative<ct::ui::AppInfo>(message);
                         if (const auto op = std::get_if<ct::ui::Operation>(&message))
                             show |= *op == ct::ui::Operation::ShowSettings;
@@ -300,6 +304,7 @@ int main() {
             assert(poses() >= 1);
             const auto settings = ct::load_settings(data / "settings.json");
             assert(!settings.autostart && !settings.pinned && !settings.tracking_enabled);
+            assert(!(settings.popup != popup));
             assert(status && updates && show);
         }
         assert(shutdowns() == 1 && descriptors() == before);

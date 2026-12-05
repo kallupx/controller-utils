@@ -83,7 +83,7 @@ build/ui_renderer_test: tests/ui_renderer_test.cpp $(OBJECTS) build/native/src/u
 build/sanitize/ui_renderer_test: tests/ui_renderer_test.cpp $(SANITIZE_OBJECTS) build/sanitize/src/ui/renderer.o | build/fake_openvr.so
 	$(CXX) $(CXXFLAGS) $(SANITIZE_FLAGS) $(shell pkg-config --cflags json-c) $^ -o $@ $(LIBS) $(UI_LIBS)
 
-build/dashboard_test: tests/dashboard_test.cpp tests/fake_openvr_interfaces.h src/steamvr/controller_input.h src/ui/messages.cpp src/ui/messages.h src/platform/json.cpp src/ui/dashboard.h src/ui/alignment.h src/ui/pointer.h src/ui/button_glyphs.h src/ui/vr.h src/ui/body_pose.h src/interaction/pointer_angle.h src/interaction/pointer_math.h src/interaction/pose_math.h src/ui/gaze.h third_party/openvr/openvr.h
+build/dashboard_test: tests/dashboard_test.cpp driver/tip_cursor.h tests/fake_openvr_interfaces.h tests/fake_openvr_overlay.h src/steamvr/controller_input.h src/ui/messages.cpp src/ui/messages.h src/ui/popup_settings.h src/platform/json.cpp src/ui/dashboard.h src/ui/alignment.h src/ui/pointer.h src/ui/button_glyphs.h src/ui/vr.h src/ui/body_pose.h src/interaction/pointer_angle.h src/interaction/pointer_math.h src/interaction/pose_math.h src/ui/gaze.h third_party/openvr/openvr.h
 	mkdir -p build
 	$(CXX) $(CXXFLAGS) $(shell pkg-config --cflags gl json-c cairo fontconfig) $(filter %.cpp,$^) -o $@ $(shell pkg-config --libs gl json-c cairo fontconfig) -ldl
 

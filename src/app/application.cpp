@@ -302,6 +302,17 @@ void Application::step(bool awake, bool connected, const std::vector<ControllerI
                     session_->update_options(options_);
                 last_status_ = 0;
             }
+        } else if (name == "popup_settings") {
+            exact_fields(event.get(), {"op", "popup_size", "popup_position"},
+                         "invalid tracking popup settings event");
+            const auto popup = ui::PopupSettings::from_json(event.get());
+            if (popup != options_.popup) {
+                auto next = options_;
+                next.popup = popup;
+                host_.save(next);
+                options_ = next;
+                last_status_ = 0;
+            }
         } else if (name == "origin_changed") {
             if (session_)
                 session_->rebase(json::numbers<12>(json::field(event.get(), "transform")));

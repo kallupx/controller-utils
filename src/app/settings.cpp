@@ -15,15 +15,24 @@ Settings load_settings(const std::filesystem::path &path) {
 }
 void save_settings(const std::filesystem::path &path, const Settings &options) {
     auto value = options.to_json();
+    options.popup.write(value.get());
     Settings::from_json(value.get());
     atomic_write(path, json::encode(value.get()));
 }
 Settings Settings::from_json(json_object *value) {
     if (!value || json_object_get_type(value) != json_type_object)
         throw std::invalid_argument("invalid saved settings");
-    constexpr std::array<const char *, 9> names{
-        "brightness",      "smoothing_ms",    "tracking_enabled",  "autostart",        "pinned",
-        "pointer_buttons", "steam_shortcuts", "automatic_updates", "pointer_angle_deg"};
+    constexpr std::array<const char *, 11> names{"brightness",
+                                                 "smoothing_ms",
+                                                 "tracking_enabled",
+                                                 "autostart",
+                                                 "pinned",
+                                                 "pointer_buttons",
+                                                 "steam_shortcuts",
+                                                 "automatic_updates",
+                                                 "pointer_angle_deg",
+                                                 "popup_size",
+                                                 "popup_position"};
     json_object_object_foreach(value, key, item) {
         (void)item;
         if (std::none_of(names.begin(), names.end(),
@@ -35,6 +44,7 @@ Settings Settings::from_json(json_object *value) {
         !json_object_object_get_ex(value, "smoothing_ms", &required))
         throw std::invalid_argument("invalid saved settings");
     Settings result;
+    result.popup = ui::PopupSettings::from_json(value);
     auto integer = [&](const char *name, int maximum) {
         auto field = json::find(value, name);
         if (!field || json_object_get_type(field) != json_type_int ||
@@ -81,6 +91,8 @@ json::Value Settings::to_json() const {
     json_object_object_add(result.get(), "smoothing_ms", json_object_new_int(smoothing_ms));
     json_object_object_add(result.get(), "pointer_angle_deg",
                            json_object_new_int(pointer_angle_deg));
+    if (popup != ui::PopupSettings{})
+        popup.write(result.get());
     json_object_object_add(result.get(), "tracking_enabled",
                            json_object_new_boolean(tracking_enabled));
     json_object_object_add(result.get(), "autostart", json_object_new_boolean(autostart));

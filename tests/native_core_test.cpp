@@ -156,6 +156,25 @@ int main() {
     auto settings = Settings::from_json(old_settings.get());
     assert(settings.pointer_angle_deg == -12 && settings.brightness == 90 &&
            settings.smoothing_ms == 25);
+    assert(settings.popup.size == ui::PopupSize::Minimal &&
+           settings.popup.position == ui::PopupPosition::Right);
+    assert(!(settings.popup != Settings{}.popup));
+    for (const auto size : {ui::PopupSize::Off, ui::PopupSize::Minimal, ui::PopupSize::Medium,
+                            ui::PopupSize::Large}) {
+        for (const auto position :
+             {ui::PopupPosition::Center, ui::PopupPosition::Left, ui::PopupPosition::Right}) {
+            settings.popup = {size, position};
+            assert(!(Settings::from_json(settings.to_json().get()).popup != settings.popup));
+        }
+    }
+    auto size_only = json::parse(R"({"brightness":90,"smoothing_ms":25,"popup_size":0})");
+    auto position_only = json::parse(R"({"brightness":90,"smoothing_ms":25,"popup_position":0})");
+    const auto size_setting = Settings::from_json(size_only.get()).popup;
+    const auto position_setting = Settings::from_json(position_only.get()).popup;
+    assert(size_setting.size == ui::PopupSize::Off &&
+           size_setting.position == ui::PopupPosition::Right);
+    assert(position_setting.position == ui::PopupPosition::Center &&
+           position_setting.size == ui::PopupSize::Minimal);
     for (const int degrees : {MinPointerAngle, 0, MaxPointerAngle}) {
         settings.pointer_angle_deg = degrees;
         assert(Settings::from_json(settings.to_json().get()).pointer_angle_deg == degrees);
