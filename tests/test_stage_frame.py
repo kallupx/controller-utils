@@ -94,9 +94,9 @@ class FramePackageTest(unittest.TestCase):
             with setup_lock(data):
                 pass
 
-    def test_preflight_accepts_a_new_build_on_the_same_channel(self):
+    def test_preflight_reports_only_a_build_mismatch_on_the_same_channel(self):
         main = runpy.run_path(str(ROOT / "packaging/frame_install.py"))["main"]
-        output = io.StringIO()
+        tested = stage_frame.STEAMOS_BUILDS["stable"]
 
         def command(*args, **kwargs):
             return subprocess.CompletedProcess(
@@ -105,27 +105,33 @@ class FramePackageTest(unittest.TestCase):
                 stdout={"tracked-branch": "stable", "tracked-variant": "vr"}.get(args[-1], ""),
             )
 
-        with (
-            patch.dict(
-                main.__globals__,
-                {
-                    "verify_package": lambda _: ("stable", "20261022.6150929"),
-                    "command": command,
-                    "LEGACY": (),
-                    "calibration": lambda *args: "{}",
-                },
-            ),
-            patch.object(sys, "argv", ["install.py", "--check"]),
-            patch("os.geteuid", return_value=1000),
-            patch("platform.machine", return_value="aarch64"),
-            patch.object(Path, "read_text", return_value="BUILD_ID=20261029.6150930\n"),
-            patch("subprocess.run") as palm,
-            contextlib.redirect_stdout(output),
-        ):
-            main()
-        palm.assert_called_once()
-        self.assertIn("Running 20261029.6150930", output.getvalue())
-        self.assertIn("Frame stable package preflight passed", output.getvalue())
+        for running in (tested, "20261029.6150930"):
+            output = io.StringIO()
+            with (
+                self.subTest(running=running),
+                patch.dict(
+                    main.__globals__,
+                    {
+                        "verify_package": lambda _: ("stable", tested),
+                        "command": command,
+                        "LEGACY": (),
+                        "calibration": lambda *args: "{}",
+                    },
+                ),
+                patch.object(sys, "argv", ["install.py", "--check"]),
+                patch("os.geteuid", return_value=1000),
+                patch("platform.machine", return_value="aarch64"),
+                patch.object(Path, "read_text", return_value=f"BUILD_ID={running}\n"),
+                patch("subprocess.run") as palm,
+                contextlib.redirect_stdout(output),
+            ):
+                main()
+            palm.assert_called_once()
+            notice = f"Package tested on SteamOS {tested}. Running {running}.\n"
+            self.assertEqual(
+                output.getvalue(),
+                (notice if tested != running else "") + "Frame stable package preflight passed\n",
+            )
 
     def test_setup_only_requires_the_supported_native_sockets(self):
         main = runpy.run_path(str(ROOT / "packaging/frame_install.py"))["main"]
