@@ -12,16 +12,4 @@ json::Value tracking_feedback(double now, const std::string &state, const std::s
     json_object_object_add(result.get(), "progress", json::value(progress));
     return result;
 }
-json::Value alignment_hold_feedback(const AlignmentGuide &guide, double now) {
-    const auto hold = guide.progress(now);
-    if (!hold)
-        return {};
-    if (guide.hold_fired)
-        return tracking_feedback(now, "restart",
-                                 "Release View + Menu for heading correction, or keep holding "
-                                 "to 5 seconds to restart tracking.",
-                                 hold);
-    return tracking_feedback(
-        now, "realign", "Point the gamepad where you are looking. Keep holding View + Menu.", hold);
-}
 } // namespace ct

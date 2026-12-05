@@ -161,7 +161,7 @@ void pointer_angle_slider() {
     assert(dashboard.angle_drag);
     dashboard.render(false);
     assert(!dashboard.angle_drag && applied == ct::MaxPointerAngle);
-    const std::array app_tab{100.f, 315.f};
+    const std::array app_tab{100.f, 387.f};
     mouse(vr::VREvent_MouseMove, sources[1], app_tab);
     mouse(vr::VREvent_MouseButtonDown, sources[1], app_tab);
     mouse(vr::VREvent_MouseButtonUp, sources[1], app_tab);
@@ -430,7 +430,7 @@ void dashboard_scroll_and_previews() {
                CAIRO_STATUS_SUCCESS);
 
         wheel(tab == 1 ? vr::VREvent_ScrollSmooth : vr::VREvent_ScrollDiscrete,
-              tab == 1 ? -.5f : -1.f);
+              tab == 1 ? -.1f : -1.f);
         assert(dashboard.scroll_offset() > 0 &&
                dashboard.scroll_offset() < dashboard.scroll_limit(tab));
         for (int y = dashboard.scroll_offset(); y < dashboard.scroll_limit(tab);
@@ -524,6 +524,164 @@ void dashboard_overlay_events() {
     click(1000, button);
     assert((actions == std::vector<std::string>{"toggle", "smoothing_up", "recenter", "acquire"}));
 }
+void bindings_overlay_events() {
+    QueuedOverlay overlay;
+    std::vector<ct::ui::BindingEdit> edits;
+    Dashboard dashboard(&overlay, [&](ct::ui::Event event) {
+        edits.push_back(std::get<ct::ui::BindingEdit>(event));
+    });
+    dashboard.gamepad_connected = true;
+    std::ifstream release("release.json");
+    const std::string source{std::istreambuf_iterator<char>(release), {}};
+    const auto metadata = ct::json::parse(source);
+    dashboard.app_version = ct::json::string(ct::json::field(metadata.get(), "version"));
+    const auto click = [&](float x, float y) {
+        vr::VREvent_t event{};
+        event.data.mouse.x = x;
+        event.data.mouse.y = y;
+        event.data.mouse.button = vr::VRMouseButton_Left;
+        for (const auto type :
+             {vr::VREvent_MouseMove, vr::VREvent_MouseButtonDown, vr::VREvent_MouseButtonUp}) {
+            event.eventType = type;
+            overlay.queue.push_back(event);
+        }
+        dashboard.events();
+    };
+    const auto render = [&](const char *name) {
+        auto image = dashboard.paint();
+        auto path = std::filesystem::path("build/settings-groups-previews") / name;
+        assert(cairo_surface_write_to_png(image, path.c_str()) == CAIRO_STATUS_SUCCESS);
+        cairo_surface_destroy(image);
+    };
+    click(100, 316);
+    assert(dashboard.page == Dashboard::bindings_tab);
+    assert(!dashboard.hit(1050, Dashboard::view_bottom + 5));
+    render("Bindings - Tracking.png");
+    for (const auto group : {3, 7}) {
+        const int offset = Dashboard::bindings_row(group) - Dashboard::section_heading_height -
+                           Dashboard::view_top;
+        dashboard.scroll_by(offset - dashboard.scroll_offset());
+        dashboard.hovered = nullptr;
+        render(group == 3 ? "Bindings - Navigation.png" : "Bindings - Steam Shortcuts.png");
+    }
+    const auto reset_row = Dashboard::bindings_row(ct::BindingCount);
+    dashboard.scroll_by(dashboard.scroll_limit(dashboard.page));
+    dashboard.hovered = nullptr;
+    render("Bindings - Reset.png");
+    const auto recenter = Dashboard::bindings_row(ct::binding_index(ct::BindingAction::Recenter)) +
+                          Dashboard::card_height / 2 - dashboard.scroll_offset();
+    assert(dashboard.hit(1050, recenter) ==
+           ct::BindingDefinitions[ct::binding_index(ct::BindingAction::Recenter)].key);
+    const int reset_y = reset_row + Dashboard::card_height / 2 - dashboard.scroll_offset();
+    click(1050, reset_y);
+    assert(edits.empty() && dashboard.confirm_binding_reset);
+    click(1050, reset_y);
+    assert(edits.size() == 1 && edits.back().kind == "reset_all");
+    const size_t screenshot = ct::binding_index(ct::BindingAction::Screenshot);
+    const int edit_y = Dashboard::bindings_row(screenshot) + Dashboard::card_height / 2 -
+                       dashboard.scroll_offset();
+    click(1050, edit_y);
+    assert(dashboard.editing_binding == ct::BindingAction::Screenshot);
+    assert(dashboard.scroll_offset() == 0);
+    const int list_scroll = dashboard.bindings_scroll;
+    assert(dashboard.hit(Dashboard::back_binding_x + 12, Dashboard::back_binding_y + 20) ==
+           Dashboard::close_binding);
+    assert(!dashboard.hit(Dashboard::back_binding_x - 1, Dashboard::back_binding_y + 20));
+    const auto apply_settings = [&](const ct::Bindings &bindings) {
+        auto status = ct::json::parse(R"({"op":"status","message":"Tracking","pointer_label":"R4",
+            "enabled":true,"binding_capture":false,"steam_shortcuts":true,"autostart":true,
+            "pinned":true,"brightness":100,"smoothing_ms":20,"pointer_buttons":128})");
+        bindings.write(status.get());
+        const auto command = ct::ui::command(status.get());
+        assert(command && dashboard.accept(*command));
+    };
+    const auto select_mode = [&](size_t slot, ct::BindingMode mode) {
+        const auto id = Dashboard::activation_dropdowns[slot];
+        const int center =
+            dashboard.dropdown_y(id) + Dashboard::card_height / 2 - dashboard.scroll_offset();
+        click(1050, center);
+        assert(dashboard.open_dropdown == id);
+        const int option = dashboard.dropdown_top() - dashboard.scroll_offset() +
+                           (int(mode) - 1) * Dashboard::popup_item_h + Dashboard::popup_item_h / 2;
+        click(1050, option);
+        assert(edits.back().kind == "activation" && edits.back().mode == mode &&
+               edits.back().slot == slot);
+        assert(!dashboard.open_dropdown);
+    };
+    select_mode(0, ct::BindingMode::Hold);
+    auto values = dashboard.bindings;
+    assert(values.set_mode(ct::BindingAction::Screenshot, 0, *edits.back().mode));
+    values[ct::BindingAction::Screenshot][1] = 0x80 | 0x100;
+    apply_settings(values);
+    select_mode(1, ct::BindingMode::DoubleTap);
+    assert(values.set_mode(ct::BindingAction::Screenshot, 1, *edits.back().mode));
+    apply_settings(values);
+    dashboard.hovered = nullptr;
+    render("Bindings - Activation editor.png");
+    {
+        auto image = dashboard.paint();
+        auto c = cairo_create(image);
+        cairo_select_font_face(c, "Motiva Sans", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
+        const auto text = ButtonGlyphs::instance().layout(c, "Back to Bindings", 24);
+        assert(text.width < Dashboard::back_binding_w - 2 * Dashboard::padding);
+        cairo_destroy(c);
+        cairo_surface_destroy(image);
+    }
+    const auto primary = Dashboard::activation_dropdowns[0];
+    click(1050, dashboard.dropdown_y(primary) + Dashboard::card_height / 2);
+    assert(dashboard.open_dropdown == primary);
+    dashboard.hovered = nullptr;
+    render("Bindings - Activation picker.png");
+    click(1050, dashboard.dropdown_y(primary) + Dashboard::card_height / 2);
+    assert(!dashboard.open_dropdown);
+    const int slot_y = dashboard.binding_edit_row(1) + Dashboard::card_height / 2;
+    click(1050, slot_y);
+    assert(edits.back().kind == "capture" && edits.back().slot == 1);
+    vr::VREvent_t leave{};
+    leave.eventType = vr::VREvent_OverlayHidden;
+    overlay.queue.push_back(leave);
+    dashboard.events();
+    assert(edits.back().kind == "cancel" && !dashboard.capture_pending);
+    click(830, dashboard.binding_edit_row(0) + Dashboard::card_height / 2);
+    assert(edits.back().kind == "clear" && edits.back().slot == 0);
+    dashboard.scroll_by(dashboard.scroll_limit(dashboard.page));
+    const int last_y =
+        dashboard.bindings_last_row() + Dashboard::card_height / 2 - dashboard.scroll_offset();
+    click(1050, last_y);
+    assert(edits.back().kind == "reset");
+    assert(dashboard.hit(Dashboard::back_binding_x + 12, Dashboard::back_binding_y + 20) ==
+           Dashboard::close_binding);
+    const int alternate_y =
+        dashboard.binding_edit_row(2) + Dashboard::card_height / 2 - dashboard.scroll_offset();
+    click(1050, alternate_y);
+    assert(edits.back().kind == "capture" && edits.back().slot == 2);
+    click(Dashboard::back_binding_x + 120, Dashboard::back_binding_y + 26);
+    assert(!dashboard.editing_binding && !dashboard.capture_pending &&
+           edits.back().kind == "cancel");
+    assert(dashboard.scroll_offset() == list_scroll);
+
+    values[ct::BindingAction::Realign] = {0x4040, 0x80 | 0x20000, 0};
+    values[ct::BindingAction::Restart] = {0x40000, 0, 0};
+    assert(values.set_mode(ct::BindingAction::Realign, 1, ct::BindingMode::DoubleTap));
+    assert(values.set_mode(ct::BindingAction::Restart, 0, ct::BindingMode::Press));
+    apply_settings(values);
+    click(100, 169);
+    assert(dashboard.page == 0);
+    const auto realign = dashboard.binding_text(ct::BindingAction::Realign, true);
+    assert(realign.find("then release") != std::string::npos &&
+           realign.find("tap twice") != std::string::npos);
+    assert(dashboard.binding_text(ct::BindingAction::Restart, true).find("(press)") !=
+           std::string::npos);
+    assert(dashboard.recovery_extra_height() == Dashboard::recovery_hint_pitch);
+    const int extra = dashboard.recovery_extra_height();
+    assert(dashboard.hit(1120, Dashboard::smoothing_row + extra + Dashboard::card_height / 2) ==
+           std::string_view("smoothing_up"));
+    render("Tracking - Live activation hints.png");
+    dashboard.scroll_by(dashboard.scroll_limit(0));
+    const auto position_y = dashboard.dropdown_y(Dashboard::position_dropdown) +
+                            Dashboard::card_height / 2 - dashboard.scroll_offset();
+    assert(dashboard.hit(1050, position_y) == Dashboard::position_dropdown);
+}
 struct PointerSystem : ct_test::System {
     bool connected = true;
     vr::ETrackedDeviceClass device_class = vr::TrackedDeviceClass_Controller;
@@ -584,7 +742,6 @@ void pointer_handoff() {
     });
     ControllerPointer pointer(runtime, dashboard);
     pointer.input_time = 100;
-    pointer.toggle(100, 0x80);
     const auto poll = [&] { pointer.grips(runtime.controller_input.grips(system)); };
     for (uint32_t device : {1u, 3u}) {
         pointer.set_enabled(true);
@@ -595,9 +752,8 @@ void pointer_handoff() {
         poll();
         poll();
         assert(!pointer.enabled && !dashboard.input_enabled && events == std::vector<bool>{false});
-        pointer.buttons = 0x80;
-        pointer.input_time += .01;
-        assert(pointer.toggle(pointer.input_time, 0x80));
+        assert(pointer.accept(ct::ui::Operation::InputToggle));
+        assert(pointer.enabled);
         assert(events == (std::vector<bool>{false, true}));
         poll();
         poll();
@@ -605,9 +761,6 @@ void pointer_handoff() {
         GripInput::down = 0;
         poll();
         assert(pointer.enabled);
-        pointer.buttons = 0;
-        pointer.input_time += .01;
-        pointer.toggle(pointer.input_time, 0x80);
     }
     const auto rejected = [&] {
         GripInput::down = 1ull << 1;
@@ -670,6 +823,7 @@ int main() {
         popup_side_bounds();
         dashboard_scroll_and_previews();
         dashboard_overlay_events();
+        bindings_overlay_events();
         Dashboard dashboard(nullptr, discard);
         const int toggle_y = Dashboard::second_row + Dashboard::card_height / 2;
         if (!dashboard.hit(320, toggle_y) ||
@@ -762,20 +916,11 @@ int main() {
                                  ",\"triggers\":[0,0],\"left_pad\":[0,0,0],\"right_pad\":[0,0,"
                                  "0],\"left_stick\":[0,0],\"right_stick\":[0,0]}");
             };
-            input(100, 0);
-            if (pointer.toggle(100, 0x80))
-                throw std::runtime_error("pointer enabled without a button press");
-            input(100.01, 0x80);
-            if (!pointer.toggle(100.01, 0x80) || !pointer.toggle(100.01, 0x80))
-                throw std::runtime_error("pointer toggle did not latch");
-            input(100.02, 0x80);
-            if (!pointer.toggle(100.02, 0x80))
-                throw std::runtime_error("held pointer button toggled twice");
-            input(100.03, 0);
-            pointer.toggle(100.03, 0x80);
-            input(100.04, 0x80);
-            if (pointer.toggle(100.04, 0x80) || pointer.toggle(100.3, 0x80))
-                throw std::runtime_error("pointer disable or stale-input guard failed");
+            assert(input(100, 0));
+            assert(!pointer.enabled);
+            assert(pointer.accept(ct::ui::Operation::InputToggle) && pointer.enabled);
+            assert(input(100.01, 0x80) && pointer.enabled);
+            assert(pointer.accept(ct::ui::Operation::InputToggle) && !pointer.enabled);
             bool rejected = false;
             try {
                 accept_text(pointer, "{\"op\":\"controls\",\"time\":101,\"buttons\":1e100}");

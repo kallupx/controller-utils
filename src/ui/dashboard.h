@@ -1,6 +1,7 @@
 #pragma once
 #include <cairo/cairo.h>
 #include <cstdlib>
+#include <cctype>
 #include <fontconfig/fontconfig.h>
 #include "button_glyphs.h"
 #include "ui/messages.h"
@@ -20,13 +21,13 @@ struct Dashboard {
     static constexpr int section_heading_height = 34;
     static constexpr int recovery_row = third_row, recovery_button_y = recovery_row + padding,
                          recovery_hint_y = recovery_button_y + control_height + card_gap,
-                         recovery_hint_height = 26,
+                         recovery_hint_height = 26, recovery_hint_pitch = 23,
                          recovery_bottom = recovery_hint_y + recovery_hint_height + padding;
     static constexpr int settings_heading = recovery_bottom + padding;
     static constexpr int smoothing_row = settings_heading + section_heading_height,
                          popup_size_y = smoothing_row + row_pitch,
                          popup_position_y = popup_size_y + row_pitch;
-    static constexpr int angle_row = third_row, angle_start = 856, angle_end = inner_right - 14;
+    static constexpr int angle_row = second_row, angle_start = 856, angle_end = inner_right - 14;
     static constexpr int navigation_heading = angle_row + card_height + padding,
                          shortcuts_row = navigation_heading + section_heading_height,
                          navigation_row = shortcuts_row + row_pitch,
@@ -78,7 +79,13 @@ struct Dashboard {
     std::optional<MouseSource> mouse_source;
     std::optional<AngleDrag> angle_drag;
     std::optional<int> pending_pointer_angle;
-    std::array<double, 3> scroll{};
+    std::array<double, 4> scroll{};
+    ct::Bindings bindings;
+    std::optional<ct::BindingAction> editing_binding;
+    std::string binding_message;
+    double bindings_scroll = 0;
+    bool confirm_binding_reset = false, capture_pending = false;
+    size_t active_slot = 0;
     cairo_surface_t *artwork = nullptr;
     const char *hovered = nullptr;
     const char *pressed = nullptr;
@@ -101,8 +108,6 @@ struct Dashboard {
         {inner_right - control_height, smoothing_row + control_top, control_height, control_height,
          0, Step, "smoothing_up", "+"},
         {content_x, first_row, content_width, card_height, 1, Switch, "input_toggle", ""},
-        {popup_x, second_row + control_top, picker_width, control_height, 1, Action,
-         "pointer_binding", "R4"},
         {content_x, shortcuts_row, content_width, card_height, 1, Switch, "steam_shortcuts", ""},
         {content_x, first_row, content_width, card_height, 2, Switch, "autostart", ""},
         {content_x, second_row, content_width, card_height, 2, Switch, "pinned", ""},
@@ -117,7 +122,8 @@ struct Dashboard {
          "save_debug_log", "Save log"},
         {16, 140, 224, 64, -1, Navigation, "tracking_tab", "Tracking"},
         {16, 212, 224, 64, -1, Navigation, "controls_tab", "Controls"},
-        {16, 284, 224, 64, -1, Navigation, "app_tab", "App"},
+        {16, 284, 224, 64, -1, Navigation, "bindings_tab", "Bindings"},
+        {16, 356, 224, 64, -1, Navigation, "app_tab", "App"},
         {976, 740, 200, 44, -1, Action, "quit", "Exit app"}};
     explicit Dashboard(vr::IVROverlay *overlay, ct::ui::EventSink events,
                        const std::filesystem::path &root = {})
@@ -236,6 +242,21 @@ struct Dashboard {
         dirty |= pointer_label != next->pointer_label || capturing != next->binding_capture;
         pointer_label = next->pointer_label;
         capturing = next->binding_capture;
+        if (capturing || !gamepad_connected || !next->binding_message.empty() ||
+            bindings != next->bindings)
+            capture_pending = false;
+        dirty |= bindings != next->bindings || binding_message != next->binding_message;
+        const auto old_recovery_height = recovery_extra_height();
+        bindings = next->bindings;
+        if (old_recovery_height != recovery_extra_height()) {
+            scroll[0] = std::min(scroll[0], double(scroll_limit(0)));
+            if (page == 0) {
+                pressed = nullptr;
+                open_dropdown = nullptr;
+                hovered = hit(mouse_x, mouse_y);
+            }
+        }
+        binding_message = next->binding_message;
         dirty |= steam_shortcuts != next->steam_shortcuts;
         steam_shortcuts = next->steam_shortcuts;
         dirty |=
@@ -266,9 +287,14 @@ struct Dashboard {
         return status_attention || tracking_instruction.empty() ? status : tracking_instruction;
     }
     int dropdown_y(const char *dropdown) const {
-        return dropdown == size_dropdown ? popup_size_y : popup_position_y;
+        if (const auto slot = activation_slot(dropdown))
+            return binding_edit_row(*slot) + row_pitch;
+        return (dropdown == size_dropdown ? popup_size_y : popup_position_y) +
+               recovery_extra_height();
     }
     int dropdown_count(const char *dropdown) const {
+        if (activation_slot(dropdown))
+            return ct::binding_mode_labels.size();
         return dropdown == size_dropdown ? ct::ui::popup_size_labels.size()
                                          : ct::ui::popup_position_labels.size();
     }
@@ -281,10 +307,147 @@ struct Dashboard {
             return above;
         return std::min(button_top + control_height + card_gap, view_bottom + offset - menu_height);
     }
+    static constexpr int bindings_tab = 3;
+    static constexpr std::array binding_group_start{0, 2, 3, 7};
+    static constexpr std::array binding_group_label{"Tracking", "UI Control",
+                                                    "Navigation and Typing", "Steam Shortcuts"};
+    static constexpr std::array<const char *, ct::BindingSlots> slot_labels{"Primary", "Alternate",
+                                                                            "Second alternate"};
+    static constexpr char close_binding[] = "binding_close", reset_binding[] = "binding_reset",
+                          reset_bindings[] = "bindings_reset",
+                          confirm_reset[] = "bindings_confirm_reset",
+                          cancel_reset[] = "bindings_cancel_reset";
+    static constexpr std::array<const char *, ct::BindingSlots> capture_slot{
+        "binding_capture_0", "binding_capture_1", "binding_capture_2"};
+    static constexpr std::array<const char *, ct::BindingSlots> clear_slot{
+        "binding_clear_0", "binding_clear_1", "binding_clear_2"};
+    static constexpr std::array<const char *, ct::BindingSlots> activation_dropdowns{
+        "binding_activation_0", "binding_activation_1", "binding_activation_2"};
+    static constexpr int back_binding_x = content_x, back_binding_y = 38, back_binding_w = 264;
+    bool editable_activation() const {
+        return editing_binding && bindings.configurable(*editing_binding);
+    }
+    static std::optional<size_t> activation_slot(const char *action) {
+        const auto it = std::find(activation_dropdowns.begin(), activation_dropdowns.end(), action);
+        if (it != activation_dropdowns.end())
+            return size_t(it - activation_dropdowns.begin());
+        return {};
+    }
+    int binding_edit_row(size_t slot) const {
+        return second_row + int(slot) * row_pitch * (editable_activation() ? 2 : 1);
+    }
+    static constexpr int bindings_row(size_t index) {
+        int y = first_row + int(index) * row_pitch;
+        for (auto section : binding_group_start) {
+            if (index < size_t(section))
+                break;
+            y += section_heading_height + (section ? card_gap : 0);
+        }
+        return y;
+    }
+    int bindings_last_row() const {
+        return editing_binding ? binding_edit_row(ct::BindingSlots)
+                               : bindings_row(ct::BindingCount);
+    }
+    template <class Render> void binding_buttons(Render render) const {
+        const auto control = [&](int x, int w, int row, const char *action, const char *label) {
+            render(Button{x, row + control_top, w, control_height, bindings_tab, Action, action,
+                          label});
+        };
+        if (editing_binding) {
+            for (size_t slot = 0; slot < ct::BindingSlots; ++slot) {
+                const int y = binding_edit_row(slot);
+                control(popup_x - card_gap - 120, 120, y, clear_slot[slot], "Clear");
+                control(popup_x, picker_width, y, capture_slot[slot], "Set binding");
+            }
+            control(popup_x, picker_width, bindings_last_row(), reset_binding, "Reset action");
+            render(Button{back_binding_x, back_binding_y, back_binding_w, control_height, -1,
+                          Action, close_binding, "Back to Bindings"});
+        } else {
+            for (size_t i = 0; i < ct::BindingCount; ++i)
+                control(popup_x, picker_width, bindings_row(i), ct::BindingDefinitions[i].key,
+                        "Edit binding");
+            if (confirm_binding_reset) {
+                control(popup_x - card_gap - 120, 120, bindings_last_row(), cancel_reset, "Cancel");
+                control(popup_x, picker_width, bindings_last_row(), confirm_reset, "Reset all");
+            } else
+                control(popup_x, picker_width, bindings_last_row(), reset_bindings, "Reset all");
+        }
+    }
+    void cancel_binding_capture() {
+        if (capturing || capture_pending) {
+            emit(ct::ui::BindingEdit{"cancel", editing_binding});
+            capturing = capture_pending = false;
+            dirty = true;
+        }
+    }
+    void close_binding_editor() {
+        cancel_binding_capture();
+        open_dropdown = nullptr;
+        if (editing_binding) {
+            editing_binding.reset();
+            scroll[bindings_tab] = bindings_scroll;
+        }
+        confirm_binding_reset = false;
+        dirty = true;
+    }
+    bool binding_action(const char *action) {
+        if (page != bindings_tab)
+            return false;
+        if (action == close_binding) {
+            close_binding_editor();
+        } else if (action == reset_bindings) {
+            confirm_binding_reset = true;
+        } else if (action == cancel_reset || action == confirm_reset) {
+            if (action == confirm_reset)
+                emit(ct::ui::BindingEdit{"reset_all", {}});
+            confirm_binding_reset = false;
+        } else if (editing_binding) {
+            if (action == reset_binding) {
+                emit(ct::ui::BindingEdit{"reset", editing_binding});
+            } else {
+                const auto set = std::find(capture_slot.begin(), capture_slot.end(), action);
+                const auto clear = std::find(clear_slot.begin(), clear_slot.end(), action);
+                if (set != capture_slot.end()) {
+                    if (capturing || capture_pending)
+                        cancel_binding_capture();
+                    else {
+                        capture_pending = true;
+                        active_slot = size_t(set - capture_slot.begin());
+                        emit(ct::ui::BindingEdit{"capture", editing_binding, active_slot});
+                    }
+                } else if (clear != clear_slot.end()) {
+                    cancel_binding_capture();
+                    emit(ct::ui::BindingEdit{"clear", editing_binding,
+                                             size_t(clear - clear_slot.begin())});
+                } else
+                    return false;
+            }
+        } else if (auto target = ct::binding_action(action)) {
+            editing_binding = *target;
+            bindings_scroll = scroll[bindings_tab];
+            scroll[bindings_tab] = 0;
+            binding_message.clear();
+        } else
+            return false;
+        hovered = nullptr;
+        dirty = true;
+        return true;
+    }
+    int recovery_extra_height() const {
+        const auto lines = [&](ct::BindingAction action) {
+            const auto &slots = bindings[action];
+            return std::count_if(slots.begin(), slots.end(), [](auto mask) { return mask != 0; });
+        };
+        return recovery_hint_pitch * std::max(0, int(std::max(lines(ct::BindingAction::Realign),
+                                                              lines(ct::BindingAction::Restart))) -
+                                                     1);
+    }
     int scroll_limit(int tab) const {
-        const int last = tab == 0   ? popup_position_y
-                         : tab == 1 ? keyboard_row
-                                    : debug_log_row - troubleshooting_shift();
+        const int last = tab == 0              ? popup_position_y + recovery_extra_height()
+                         : tab == 1            ? keyboard_row
+                         : tab == bindings_tab ? bindings_last_row()
+                                               : debug_log_row - troubleshooting_shift();
         return std::max(0, last + card_height + card_gap - view_bottom);
     }
     int scroll_offset() const {
@@ -294,6 +457,8 @@ struct Dashboard {
         return update ? 0 : row_pitch;
     }
     int button_y(const Button &button) const {
+        if (button.page == 0 && button.y >= smoothing_row)
+            return button.y + recovery_extra_height();
         return button.page == 2 && button.y >= debug_logging_row
                    ? button.y - troubleshooting_shift()
                    : button.y;
@@ -311,21 +476,31 @@ struct Dashboard {
             return nullptr;
         const bool in_view = y >= view_top && y < view_bottom && x >= content_x;
         const float content_y = y + scroll_offset();
-        if (page == 0) {
-            if (in_view && x >= popup_x && x < popup_x + popup_w) {
-                if (open_dropdown && content_y >= dropdown_top() &&
-                    content_y < dropdown_top() + dropdown_count(open_dropdown) * popup_item_h)
-                    return popup_items[int(content_y - dropdown_top()) / popup_item_h];
-                if (content_y >= popup_size_y + control_top &&
-                    content_y < popup_size_y + control_top + control_height)
-                    return size_dropdown;
-                if (content_y >= popup_position_y + control_top &&
-                    content_y < popup_position_y + control_top + control_height)
-                    return position_dropdown;
+        if (page == bindings_tab && editing_binding && x >= back_binding_x &&
+            x < back_binding_x + back_binding_w && y >= back_binding_y &&
+            y < back_binding_y + control_height)
+            return close_binding;
+        const bool in_dropdown_column = in_view && x >= popup_x && x < popup_x + popup_w;
+        if (open_dropdown && in_dropdown_column && content_y >= dropdown_top() &&
+            content_y < dropdown_top() + dropdown_count(open_dropdown) * popup_item_h)
+            return popup_items[int(content_y - dropdown_top()) / popup_item_h];
+        if (in_dropdown_column) {
+            const auto hits = [&](const char *id) {
+                const int top = dropdown_y(id) + control_top;
+                return content_y >= top && content_y < top + control_height;
+            };
+            if (page == 0) {
+                for (auto id : {size_dropdown, position_dropdown})
+                    if (hits(id))
+                        return id;
             }
-            if (open_dropdown)
-                return popup_dismiss;
+            if (page == bindings_tab && editable_activation() && !capturing && !capture_pending)
+                for (auto id : activation_dropdowns)
+                    if (hits(id))
+                        return id;
         }
+        if (open_dropdown)
+            return popup_dismiss;
         if (in_view && x >= content_right && scroll_limit(page)) {
             if (scroll_offset() > 0 && y < view_top + scroll_button_height)
                 return scroll_up;
@@ -335,6 +510,17 @@ struct Dashboard {
         if (in_view && page == 1 && x >= angle_start - 14 && x <= angle_end + 14 &&
             content_y >= angle_row && content_y < angle_row + card_height)
             return angle_slider;
+        if (page == bindings_tab) {
+            const char *result = nullptr;
+            binding_buttons([&](const Button &b) {
+                const float by = b.page == -1 ? y : content_y;
+                if ((b.page == -1 || in_view) && available(b) && x >= b.x && x < b.x + b.w &&
+                    by >= b.y && by < b.y + b.h)
+                    result = b.action;
+            });
+            if (result)
+                return result;
+        }
         for (const auto &b : buttons) {
             const float by = b.page == -1 ? y : content_y;
             const int top = button_y(b);
@@ -348,6 +534,18 @@ struct Dashboard {
         if (!button_visible(button))
             return false;
         const std::string_view action = button.action;
+        if (button.page == bindings_tab) {
+            if (!editing_binding)
+                return true;
+            const bool busy = capturing || capture_pending;
+            for (size_t slot = 0; slot < ct::BindingSlots; ++slot) {
+                if (button.action == capture_slot[slot])
+                    return busy ? slot == active_slot : gamepad_connected;
+                if (button.action == clear_slot[slot])
+                    return !busy && bindings[*editing_binding][slot];
+            }
+            return !busy;
+        }
         if (action == "recenter" || action == "acquire")
             return enabled && gamepad_connected;
         if (action == "smoothing_down")
@@ -391,23 +589,30 @@ struct Dashboard {
         mouse_source.reset();
     }
     bool select_popup(const char *action) {
-        if (action == size_dropdown || action == position_dropdown) {
+        if (action == close_binding)
+            return false;
+        if (action == size_dropdown || action == position_dropdown || activation_slot(action)) {
             open_dropdown = open_dropdown == action ? nullptr : action;
         } else if (open_dropdown) {
-            auto next = popup;
             const auto item = std::find(popup_items.begin(), popup_items.end(), action);
-            if (item != popup_items.end()) {
-                const auto index = item - popup_items.begin();
-                if (open_dropdown == size_dropdown)
-                    next.size = ct::ui::PopupSize(index);
-                else
-                    next.position = ct::ui::PopupPosition(index);
+            const auto index = item - popup_items.begin();
+            if (item != popup_items.end() && index < dropdown_count(open_dropdown)) {
+                if (auto slot = activation_slot(open_dropdown)) {
+                    const auto mode = ct::BindingMode(index + 1);
+                    emit(ct::ui::BindingEdit{"activation", editing_binding, *slot, mode});
+                } else {
+                    auto next = popup;
+                    if (open_dropdown == size_dropdown)
+                        next.size = ct::ui::PopupSize(index);
+                    else
+                        next.position = ct::ui::PopupPosition(index);
+                    if (next != popup) {
+                        popup = next;
+                        emit(ct::ui::PopupChanged{popup});
+                    }
+                }
             }
             open_dropdown = nullptr;
-            if (next != popup) {
-                popup = next;
-                emit(ct::ui::PopupChanged{popup});
-            }
         } else
             return false;
         hovered = nullptr;
@@ -429,6 +634,7 @@ struct Dashboard {
         const auto type = event.eventType;
         if (type == vr::VREvent_FocusLeave || type == vr::VREvent_Modal_Cancel ||
             type == vr::VREvent_OverlayHidden || type == vr::VREvent_DashboardDeactivated) {
+            cancel_binding_capture();
             if (type != vr::VREvent_FocusLeave || !angle_drag ||
                 event.trackedDeviceIndex == vr::k_unTrackedDeviceIndexInvalid ||
                 event.trackedDeviceIndex == angle_drag->source.first)
@@ -489,14 +695,18 @@ struct Dashboard {
         for (int count = 0; count < 64 && api->PollNextOverlayEvent(panel, &event, sizeof(event));
              ++count) {
             if (const auto action = pointer(event)) {
-                if (std::string(action) == "tracking_tab" ||
-                    std::string(action) == "controls_tab" || std::string(action) == "app_tab") {
-                    page = std::string(action) == "tracking_tab"
-                               ? 0
-                               : (std::string(action) == "controls_tab" ? 1 : 2);
+                const std::string_view selected(action);
+                if (selected == "tracking_tab" || selected == "controls_tab" ||
+                    selected == "bindings_tab" || selected == "app_tab") {
+                    if (page == bindings_tab)
+                        close_binding_editor();
+                    page = selected == "tracking_tab"   ? 0
+                           : selected == "controls_tab" ? 1
+                           : selected == "app_tab"      ? 2
+                                                        : bindings_tab;
                     cancel_pointer();
                     dirty = true;
-                } else
+                } else if (!binding_action(action))
                     emit(ct::ui::Action{action});
             }
         }
@@ -638,10 +848,10 @@ struct Dashboard {
                                   vr::TextureType_OpenGL, vr::ColorSpace_Auto};
         check(api->SetOverlayTexture(handle, &value), "settings GPU texture");
     }
-    void paint_dropdown(cairo_t *c, const char *dropdown, const char *title,
-                        const char *value) const {
+    void paint_dropdown(cairo_t *c, const char *dropdown, const char *title, const char *value,
+                        const std::string &description = {}) const {
         const int y = dropdown_y(dropdown);
-        row(c, y, title, "", popup_x - inner_x - padding);
+        row(c, y, title, description, popup_x - inner_x - padding);
         const bool focus = hovered == dropdown;
         rectangle(c, popup_x, y + control_top, popup_w, control_height,
                   focus ? 0xffffff : (open_dropdown == dropdown ? 0x516071 : 0x3d4450));
@@ -659,13 +869,19 @@ struct Dashboard {
     }
     void paint_popup_menu(cairo_t *c) const {
         const bool size = open_dropdown == size_dropdown;
+        const auto activation = activation_slot(open_dropdown);
         const auto top = dropdown_top();
         const auto count = dropdown_count(open_dropdown);
         cairo_save(c);
         rounded_path(c, popup_x, top, popup_w, count * popup_item_h, 8);
         cairo_clip(c);
         for (int i = 0; i < count; ++i) {
-            const bool selected = size ? i == int(popup.size) : i == int(popup.position);
+            const int current =
+                activation
+                    ? int(ct::displayed_mode(bindings.activation(*editing_binding, *activation))) -
+                          1
+                    : (size ? int(popup.size) : int(popup.position));
+            const bool selected = i == current;
             const bool focus = hovered == popup_items[i];
             const int y = top + i * popup_item_h;
             rectangle(c, popup_x, y, popup_w, popup_item_h,
@@ -673,8 +889,10 @@ struct Dashboard {
             if (selected && !focus)
                 rectangle(c, popup_x, y, 4, popup_item_h, 0x1a9fff);
             centered(c, popup_x + padding, y, popup_w - 2 * padding, popup_item_h,
-                     size ? ct::ui::popup_size_labels[i] : ct::ui::popup_position_labels[i], 23,
-                     focus ? 0x0e141b : 0xdcdedf, true);
+                     activation
+                         ? ct::binding_mode_labels[i]
+                         : (size ? ct::ui::popup_size_labels[i] : ct::ui::popup_position_labels[i]),
+                     23, focus ? 0x0e141b : 0xdcdedf, true);
         }
         cairo_restore(c);
     }
@@ -686,17 +904,45 @@ struct Dashboard {
              status_attention ? "Needs attention" : "Tracking status", tracking_status(), 25, 18,
              status_attention ? 0xe9b04c : 0xdcdedf, 0xb8bcbf, 8, 3, 3);
         row(c, second_row, "Enable tracking", "");
-        rectangle(c, content_x, recovery_row, content_width, recovery_bottom - recovery_row,
+        const int extra = recovery_extra_height();
+        rectangle(c, content_x, recovery_row, content_width, recovery_bottom - recovery_row + extra,
                   0x23262e);
-        centered(c, inner_x, recovery_hint_y, alignment_w, recovery_hint_height,
-                 "Hold [View] + [Menu] for 1 second.", 19, 0x8b929a);
-        centered(c, restart_x, recovery_hint_y, alignment_w, recovery_hint_height,
-                 "Hold [View] + [Menu] for 5 seconds.", 19, 0x8b929a);
+        const auto hint = [&](int x, ct::BindingAction action) {
+            int line = 0;
+            const int size = extra ? 17 : 19;
+            for (size_t slot = 0; slot < ct::BindingSlots; ++slot) {
+                const auto mask = bindings[action][slot];
+                if (!mask)
+                    continue;
+                auto keys = ButtonGlyphs::binding(ct::binding_label(mask));
+                const auto method =
+                    " (" + std::string(ct::activation_hint(bindings.activation(action, slot))) +
+                    ")";
+                std::string ellipsis;
+                while (
+                    ButtonGlyphs::instance().layout(c, keys + ellipsis + method, size).x_advance >
+                    alignment_w) {
+                    const auto separator = keys.rfind(" + ");
+                    if (separator == std::string::npos)
+                        break;
+                    keys.resize(separator);
+                    ellipsis = " + ...";
+                }
+                centered(c, x, recovery_hint_y + recovery_hint_pitch * line++, alignment_w,
+                         recovery_hint_height, keys + ellipsis + method, size, 0x8b929a);
+            }
+            if (!line)
+                centered(c, x, recovery_hint_y, alignment_w, recovery_hint_height, "Unbound", size,
+                         0x8b929a);
+        };
+        hint(inner_x, ct::BindingAction::Realign);
+        hint(restart_x, ct::BindingAction::Restart);
 
-        section_title(c, settings_heading, "Settings");
-        row(c, smoothing_row, "Motion smoothing",
+        section_title(c, settings_heading + extra, "Settings");
+        row(c, smoothing_row + extra, "Motion smoothing",
             "Softens position corrections when the LED returns.", 614);
-        centered(c, 1000, smoothing_row, 94, card_height, std::to_string(smoothing) + " ms", 22);
+        centered(c, 1000, smoothing_row + extra, 94, card_height, std::to_string(smoothing) + " ms",
+                 22);
         paint_dropdown(c, size_dropdown, "Popup size", ct::ui::popup_size_labels[int(popup.size)]);
         paint_dropdown(c, position_dropdown, "Popup position",
                        ct::ui::popup_position_labels[int(popup.position)]);
@@ -705,13 +951,11 @@ struct Dashboard {
         text(c, content_x, y + 22, label, 25, 0xb8bcbf);
     }
     void paint_controls(cairo_t *c) const {
+        const auto toggle = binding_text(ct::BindingAction::Toggle, true);
         row(c, first_row, "Control Steam UI",
-            input_enabled ? input_state
-                          : "Press " + ButtonGlyphs::binding(pointer_label) +
-                                " or use this switch to turn on.");
-        row(c, second_row, "Toggle shortcut",
-            "Press once to turn both aiming and the pad cursor on or off.",
-            popup_x - inner_x - padding);
+            input_enabled         ? input_state
+            : toggle == "Unbound" ? "Use this switch to turn on."
+                                  : "Use " + toggle + " or this switch to turn on.");
         row(c, angle_row, "Pointer angle", "Adjusts the aim for the laser and pad cursor.", 528);
         const double knob = angle_start + (angle_end - angle_start) *
                                               double(pointer_angle_deg - ct::MinPointerAngle) /
@@ -739,10 +983,67 @@ struct Dashboard {
         };
         tip(0, "Point or swipe",
             "Aim the controller. Swipe [RightPad] for a cursor. Lift to aim again.");
-        tip(1, "Click", "[R2] or [RightPadClick] to click. [L2] to right-click.");
+        tip(1, "Click", "Click, right-click, and Back can be changed in Bindings.");
         tip(2, "Scroll", "[RightStick] or [LeftPad] to scroll.");
         row(c, keyboard_row, "Keyboard",
-            "Press [Steam] + [X]. Look at keys, touch pads to type. Lift both to aim.");
+            "Look at the keys and touch the pads to type. Lift both pads to aim.");
+    }
+    std::string binding_text(ct::BindingAction action, bool include_activation = false) const {
+        std::string text;
+        for (size_t slot = 0; slot < ct::BindingSlots; ++slot) {
+            const auto mask = bindings[action][slot];
+            if (!mask)
+                continue;
+            if (!text.empty())
+                text += " / ";
+            text += ButtonGlyphs::binding(ct::binding_label(mask));
+            if (include_activation && bindings.configurable(action))
+                text += " (" + std::string(ct::activation_hint(bindings.activation(action, slot))) +
+                        ")";
+        }
+        return text.empty() ? "Unbound" : text;
+    }
+    void paint_bindings(cairo_t *c) const {
+        if (editing_binding) {
+            const auto &definition = ct::BindingDefinitions[ct::binding_index(*editing_binding)];
+            const auto hint =
+                !binding_message.empty()       ? binding_message
+                : capturing || capture_pending ? "Release buttons, then press one or hold a chord."
+                : !gamepad_connected           ? "Connect a Steam Controller to capture a binding."
+                : editable_activation()        ? "Choose buttons and activation for each slot."
+                                               : definition.hint;
+            row(c, first_row, definition.label, hint);
+            for (size_t slot = 0; slot < ct::BindingSlots; ++slot) {
+                const auto mask = bindings[*editing_binding][slot];
+                row(c, binding_edit_row(slot), slot_labels[slot],
+                    mask ? ButtonGlyphs::binding(ct::binding_label(mask)) : "Unbound",
+                    popup_x - card_gap - 120 - inner_x - padding);
+                if (editable_activation()) {
+                    const auto mode = bindings.activation(*editing_binding, slot);
+                    std::string help = ct::activation_hint(mode);
+                    if (mode == ct::Activation::Hold ||
+                        (mode == ct::Activation::CustomHold && (mask & ct::SteamButton)))
+                        help = "release after 1 second and before 4";
+                    help[0] = char(std::toupper(static_cast<unsigned char>(help[0])));
+                    paint_dropdown(c, activation_dropdowns[slot], "Activation",
+                                   ct::binding_mode_labels[size_t(ct::displayed_mode(mode)) - 1],
+                                   help + ".");
+                }
+            }
+            row(c, bindings_last_row(), "Restore default",
+                "Restore just this action's original bindings.", popup_x - inner_x - padding);
+            return;
+        }
+        for (size_t group = 0; group < binding_group_start.size(); ++group)
+            section_title(c, bindings_row(binding_group_start[group]) - section_heading_height,
+                          binding_group_label[group]);
+        for (size_t i = 0; i < ct::BindingCount; ++i)
+            row(c, bindings_row(i), ct::BindingDefinitions[i].label,
+                binding_text(ct::BindingAction(i), true), popup_x - inner_x - padding);
+        row(c, bindings_last_row(), "Restore all defaults",
+            confirm_binding_reset ? "Replace all custom bindings?"
+                                  : "Reset every action to its original bindings.",
+            popup_x - card_gap - 120 - inner_x - padding);
     }
     void paint_app(cairo_t *c) const {
         row(c, first_row, "Run at startup", "Start Controller Utils automatically with SteamVR.");
@@ -787,6 +1088,7 @@ struct Dashboard {
         }
         const bool selected = (action == "tracking_tab" && page == 0) ||
                               (action == "controls_tab" && page == 1) ||
+                              (action == "bindings_tab" && page == bindings_tab) ||
                               (action == "app_tab" && page == 2);
         rectangle(c, b.x, y, b.w, b.h,
                   focus ? (pressed == b.action ? 0xb8bcbf : 0xffffff)
@@ -794,8 +1096,9 @@ struct Dashboard {
         if (selected && !focus)
             rectangle(c, b.x, y, 4, b.h, 0x1a9fff);
         std::string label = b.label;
-        if (action == "pointer_binding")
-            label = capturing ? "Press a button..." : ButtonGlyphs::binding(pointer_label);
+        if (page == bindings_tab && (capturing || capture_pending) &&
+            b.action == capture_slot[active_slot])
+            label = "Cancel capture";
         const double size = b.kind == Step ? 30 : action == "quit" ? 21 : 24;
         const int inset = b.kind == Navigation ? padding : card_gap;
         centered(c, b.x + inset, y, b.w - 2 * inset, b.h, label, size,
@@ -834,12 +1137,24 @@ struct Dashboard {
         cairo_select_font_face(c, "Motiva Sans", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_NORMAL);
         draw_icon(c, padding, 38, 48);
         pair(c, 88, 26, 144, 72, "Controller", "Utils", 25, 25, 0xdcdedf, 0xdcdedf, 6);
-        text(c, content_x, 66, page == 0 ? "Tracking" : (page == 1 ? "Controls" : "App"), 40);
-        text(c, content_x, 101,
-             page == 0 ? "Automatically track your connected Steam Controller"
-                       : (page == 1 ? "Navigate Steam and your desktop"
-                                    : "Startup, updates and troubleshooting"),
-             21, 0x8b929a);
+        if (page == bindings_tab && editing_binding) {
+            const int title_x = back_binding_x + back_binding_w + padding;
+            text(c, title_x, 66, "Edit binding", 40);
+            text(c, title_x, 101, "Steam Controller shortcuts", 21, 0x8b929a);
+        } else {
+            text(c, content_x, 66,
+                 page == 0              ? "Tracking"
+                 : page == 1            ? "Controls"
+                 : page == bindings_tab ? "Bindings"
+                                        : "App",
+                 40);
+            text(c, content_x, 101,
+                 page == 0 ? "Automatically track your connected Steam Controller"
+                           : (page == 1              ? "Navigate Steam and your desktop"
+                              : page == bindings_tab ? "Customize Steam Controller shortcuts"
+                                                     : "Startup, updates and troubleshooting"),
+                 21, 0x8b929a);
+        }
 
         cairo_save(c);
         cairo_rectangle(c, content_x, view_top, content_width, view_height);
@@ -849,12 +1164,18 @@ struct Dashboard {
             paint_tracking(c);
         else if (page == 1)
             paint_controls(c);
-        else
+        else if (page == bindings_tab) {
+            paint_bindings(c);
+            binding_buttons([&](const Button &b) {
+                if (b.page == bindings_tab)
+                    paint_button(c, b);
+            });
+        } else
             paint_app(c);
         for (const auto &b : buttons)
             if (b.page == page)
                 paint_button(c, b);
-        if (page == 0 && open_dropdown)
+        if (open_dropdown)
             paint_popup_menu(c);
         cairo_restore(c);
         paint_scrollbar(c);
@@ -866,10 +1187,18 @@ struct Dashboard {
         for (const auto &b : buttons)
             if (b.page == -1)
                 paint_button(c, b);
+        if (page == bindings_tab && editing_binding)
+            binding_buttons([&](const Button &b) {
+                if (b.page == -1)
+                    paint_button(c, b);
+            });
         cairo_destroy(c);
         return image;
     }
     void render(bool head_valid) {
+        if ((capturing || capture_pending) &&
+            (!head_valid || !api->IsDashboardVisible() || !api->IsActiveDashboardOverlay(panel)))
+            cancel_binding_capture();
         if (angle_drag &&
             (!head_valid || !api->IsDashboardVisible() || !api->IsActiveDashboardOverlay(panel)))
             cancel_pointer();

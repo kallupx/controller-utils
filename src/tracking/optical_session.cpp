@@ -132,7 +132,6 @@ void OpticalSession::controls(const std::optional<ControllerInput> &report, bool
         input.input = controls;
         input.buttons = report->report.buttons;
         input.received = report->received;
-        input.raw_received = report->received + raw_time() - monotonic_time();
     }
 }
 bool OpticalSession::confirm_input_gate(int index, double now) {
@@ -509,11 +508,13 @@ std::optional<BodyPoseMessage> OpticalSession::step(const std::vector<Controller
             imu_retry = now + .5;
         }
     }
-    const auto action = guide.update(input.buttons, input.raw_received, now);
-    if (action == AlignmentAction::Restart)
-        acquire();
-    else if (action == AlignmentAction::Heading)
-        recenter();
+    if (bound_input) {
+        const auto actions = std::exchange(bound_input->fired, {});
+        if (actions[binding_index(BindingAction::Restart)])
+            acquire();
+        else if (actions[binding_index(BindingAction::Realign)])
+            recenter();
+    }
     std::optional<BodyPoseMessage> result;
     if (alignment && imu.orientation && imu.orientation_time &&
         wire::fresh_input_time(*imu.orientation_time, now) && fix &&
@@ -610,6 +611,24 @@ std::optional<BodyPoseMessage> OpticalSession::step(const std::vector<Controller
     if (now - sent >= .009) {
         auto controls = input.input.value_or(InputControls{});
         controls.activate = !input.activation_confirmed;
+        if (bound_input) {
+            // Both the native gate and Bluetooth menu transport feed this same virtual
+            // pointer. Leave axes and pad contacts intact, remap only the digital actions.
+            const auto click = bound_input->held[binding_index(BindingAction::Select)];
+            const auto secondary = bound_input->held[binding_index(BindingAction::Secondary)];
+            const auto select = settings.effective_bindings()[BindingAction::Select];
+            const bool trigger_binding =
+                std::find(select.begin(), select.end(), 0x800000) != select.end();
+            controls.trigger =
+                click ? (bound_input->click & 0x800000 ? std::max(.5, controls.trigger) : 1.)
+                      : (trigger_binding && controls.trigger < .45 ? controls.trigger : 0.);
+            controls.grip =
+                secondary ? (bound_input->secondary & 0x8000000 ? std::max(.5, controls.grip) : 1.)
+                          : 0.;
+            controls.back = bound_input->held[binding_index(BindingAction::Back)];
+            controls.bumper = controls.stick_click = controls.pad_click = controls.scroll_click =
+                false;
+        }
         auto driver_pose = result;
         if (driver_pose)
             driver_pose->time = driver_pose->orientation_time;
@@ -659,8 +678,16 @@ json::Value OpticalSession::presentation() {
     if (now - last_presentation < .05)
         return {};
     last_presentation = now;
-    if (auto hold = alignment_hold_feedback(guide, now))
-        return hold;
+    if (bound_input && bound_input->restart)
+        return tracking_feedback(now, "restart",
+                                 bound_input->restart_on_release
+                                     ? "Hold, then release to restart tracking."
+                                     : "Keep holding to restart tracking.",
+                                 bound_input->restart);
+    if (bound_input && bound_input->realign)
+        return tracking_feedback(now, "realign",
+                                 "Point the gamepad where you are looking. Hold, then release.",
+                                 bound_input->realign);
     if (lit && guide.started)
         return tracking_feedback(now, "palm",
                                  "Restarting tracking. Hold the gamepad normally where the "

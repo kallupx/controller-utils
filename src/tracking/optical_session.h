@@ -17,6 +17,7 @@ class OpticalSession final : public TrackingSessionView {
     StationaryGyroBias gyro_calibration;
     bool restart_anchor = false;
     Settings settings;
+    std::optional<BindingResult> bound_input;
     OrientationFilter imu;
     InertialPosition position;
     PoseHistory heads;
@@ -27,7 +28,7 @@ class OpticalSession final : public TrackingSessionView {
     double resume_seen = 0, resume_still_since = 0, resume_motion_since = 0;
     struct InputState : TrackingInputState {
         std::optional<InputControls> input;
-        std::optional<double> received, raw_received, filter_confirmed;
+        std::optional<double> received, filter_confirmed;
         std::optional<int> filter_index;
         uint32_t buttons = 0;
         bool enabled = false, typing = false, native_active = false, activation_confirmed = false;
@@ -71,6 +72,9 @@ class OpticalSession final : public TrackingSessionView {
         return input;
     }
     void controls(const std::optional<ControllerInput> &report, bool enabled, bool typing) override;
+    void binding_input(const BindingResult &value) override {
+        bound_input = value;
+    }
     void update_options(const Settings &options) override;
     std::optional<BodyPoseMessage> step(const std::vector<ControllerInput> &reports) override;
     void acquire() override;

@@ -3,12 +3,12 @@
 struct ControllerPointer {
     Vr &vr;
     Dashboard &dashboard;
-    double input_time = 0, processed_time = 0, keyboard_time = 0;
+    double input_time = 0, keyboard_time = 0;
     double grip_time = 0;
     uint64_t grip_known = 0, grip_down = 0;
-    uint32_t buttons = 0, previous_binding = 0;
+    uint32_t buttons = 0;
     float triggers[2]{}, left[3]{}, right[3]{}, stick[2]{}, left_stick[2]{};
-    bool enabled = false, binding_down = false, keyboard_typing = false;
+    bool enabled = false, keyboard_typing = false;
     explicit ControllerPointer(Vr &runtime, Dashboard &panel) : vr(runtime), dashboard(panel) {}
     bool accept(const ct::ui::Command &command) {
         if (const auto op = std::get_if<ct::ui::Operation>(&command)) {
@@ -59,24 +59,6 @@ struct ControllerPointer {
         if (enabled && pressed)
             set_enabled(false);
     }
-    bool toggle(double now, uint32_t binding) {
-        if (now - input_time > .1 || now - input_time < -.02) {
-            set_enabled(false);
-            binding_down = true;
-            return false;
-        }
-        if (processed_time != input_time) {
-            const bool down = (buttons & binding) == binding;
-            if (previous_binding != binding)
-                binding_down = down;
-            if (down && !binding_down)
-                set_enabled(!enabled);
-            binding_down = down;
-            previous_binding = binding;
-            processed_time = input_time;
-        }
-        return enabled;
-    }
     void show_input_state(const std::string &value) {
         dashboard.dirty |= dashboard.input_state != value;
         dashboard.input_state = value;
@@ -116,10 +98,8 @@ struct ControllerPointer {
     }
     void update(const std::optional<ct::Matrix> &head) {
         const auto now = native_time();
-        if (!head || dashboard.capturing)
+        if (!head || now - input_time > .1 || now - input_time < -.02)
             set_enabled(false);
-        else
-            toggle(now, dashboard.pointer_buttons);
         if (enabled && now - grip_time >= .02) {
             grip_time = now;
             grips(vr.controller_input.grips(*vr.system));

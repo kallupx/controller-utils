@@ -179,6 +179,18 @@ int main() {
     assert(step() && step() && packet.input.trigger > .5);
     report.report.triggers[1] = 0;
     assert(step() && step() && packet.input.trigger == 0);
+    ct::BindingResult remapped;
+    remapped.held.set(ct::binding_index(ct::BindingAction::Select));
+    remapped.click = 0x80 | 0x100;
+    session.binding_input(remapped);
+    report.report.buttons = remapped.click;
+    report.report.right_stick[0] = .4;
+    assert(step() && step() && packet.input.trigger == 1 && packet.input.stick_x > .39 &&
+           hid->bluetooth_menu_active);
+    session.binding_input({});
+    report.report.buttons = 0;
+    report.report.right_stick[0] = 0;
+    assert(step() && step() && packet.input.trigger == 0);
     report.report.buttons = 0x10;
     assert(step() && step() && !hid->bluetooth_menu_active && !(packet.input.flags & 1));
     report.report.buttons = 0;
@@ -221,14 +233,29 @@ int main() {
     assert((packet.input.flags & 3) == 3 && (packet.input.buttons & 16u));
     const auto pressure = [&](double force) {
         report.report.right_pad[2] = force;
+        ct::BindingResult actions;
+        if (force >= (packet.input.trigger > .5 ? .075 : .12)) {
+            actions.held.set(ct::binding_index(ct::BindingAction::Select));
+            actions.click = 0x400000;
+        }
+        session.binding_input(actions);
         for (int i = 0; i < 3; ++i)
             assert(step());
-        return bool(packet.input.buttons & 32u);
+        return packet.input.trigger > .5;
     };
     assert(!pressure(.09));
     assert(pressure(.14));
     assert(pressure(.09));
     assert(!pressure(.06));
+    remapped = {};
+    remapped.held.set(ct::binding_index(ct::BindingAction::Secondary));
+    remapped.held.set(ct::binding_index(ct::BindingAction::Back));
+    remapped.secondary = 0x20;
+    session.binding_input(remapped);
+    report.report.buttons = 0x20 | 2;
+    assert(step() && step() && packet.input.grip == 1 && (packet.input.buttons & 1) &&
+           (packet.input.flags & 1));
+    session.binding_input({});
     report.report.buttons = 0;
     assert(step());
     assert(recv(beam_fd[1], &target, sizeof(target), 0) == 0);
@@ -333,39 +360,51 @@ int main() {
     assert(step() && step());
     assert(!(packet.input.flags & 1));
 
+    ct::Bindings recovery_bindings;
+    ct::BindingActions recovery_actions;
+    recovery_actions.set(ct::binding_index(ct::BindingAction::Realign));
+    recovery_actions.set(ct::binding_index(ct::BindingAction::Restart));
+    ct::BindingRouter recovery_router;
+    const auto recovery_step = [&] {
+        const auto actions = recovery_router.update(recovery_bindings, recovery_actions,
+                                                    report.report.buttons, ct::raw_time(), true);
+        session.binding_input(actions);
+        return step();
+    };
     runtime.head = ct::rigid_pose({std::cos(.27), 0, std::sin(.27), 0}, {0, 1.6, 0});
     report.report.angular_velocity = {};
-    const auto before_heading = step();
+    const auto before_heading = recovery_step();
     report.report.buttons = 0x4040;
     for (int i = 0; i < 240; ++i)
-        assert(step());
+        assert(recovery_step());
     const auto ready = session.presentation();
     assert(ct::json::string(ct::json::field(ready.get(), "state")) == "restart");
     assert(before_heading && camera->restarts == 0);
     report.report.buttons = 0;
-    const auto aligned = step();
+    const auto aligned = recovery_step();
     assert(aligned && aligned->time == before_heading->time && camera->restarts == 0);
     const auto back = ct::rotate(aligned->orientation, {0, 0, 1});
     assert(std::abs(std::atan2(back[0], back[2]) - .54) < 1e-6);
 
     report.report.buttons = 0x4040;
     for (int i = 0; i < 1000; ++i)
-        assert(step());
+        assert(recovery_step());
     const auto old_seed = ct::raw_time() - .02;
-    assert(step() && camera->restarts == 1 && session.guide.started && !session.acquired());
+    assert(recovery_step() && camera->restarts == 1 && session.guide.started &&
+           !session.acquired());
     camera->emit("seed", old_seed);
     for (int i = 0; i < 40; ++i)
-        assert(step());
+        assert(recovery_step());
     assert(camera->restarts == 1 && session.guide.started);
     report.report.buttons = 0;
     const double fresh_led = ct::raw_time() - .03;
     camera->emit("led", fresh_led);
-    const auto during_restart = step();
+    const auto during_restart = recovery_step();
     assert(during_restart && during_restart->time == fresh_led && session.guide.started);
     camera->emit("seed", ct::raw_time() - .12);
-    assert(step() && !session.acquired());
+    assert(recovery_step() && !session.acquired());
     camera->emit("led", ct::raw_time() - .01);
-    assert(step() && session.acquired() && camera->restarts == 1);
+    assert(recovery_step() && session.acquired() && camera->restarts == 1);
 
     const auto previous = step();
     runtime.head[3] += 2.5;

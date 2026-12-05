@@ -51,6 +51,8 @@ class NativeApplicationHost final : public ApplicationHost {
     track(const Settings &options, const std::optional<TrackingResume> &resume) override;
     void shortcut(const std::string &action) override;
     std::optional<std::string> camera_switch_error(bool enabled) override;
+    bool local_input() override;
+    bool dashboard_input() override;
     bool system_input(bool enabled) override;
     void shortcut_progress(std::optional<double> amount) override;
     void request_keyboard() override;

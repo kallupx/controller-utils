@@ -22,6 +22,12 @@ class ApplicationHost {
     virtual std::optional<std::string> camera_switch_error(bool) {
         return {};
     }
+    virtual bool local_input() {
+        return true;
+    }
+    virtual bool dashboard_input() {
+        return true;
+    }
     virtual bool system_input(bool enabled) = 0;
     virtual void shortcut_progress(std::optional<double> amount) = 0;
     virtual void request_keyboard() = 0;
@@ -42,9 +48,15 @@ class Application {
     std::function<double()> monotonic_, raw_;
     std::unique_ptr<TrackingSessionView> session_;
     std::optional<TrackingResume> tracking_resume_;
-    SteamShortcuts gestures_;
+    BindingRouter bindings_;
+    uint32_t analog_buttons_ = 0, latest_buttons_ = 0;
+    bool previous_local_input_ = false;
+    BindingResult routed_;
     KeyboardMode keyboard_;
     std::optional<BindingCapture> capture_;
+    BindingAction capture_action_ = BindingAction::Toggle;
+    size_t capture_slot_ = 0;
+    std::string binding_message_;
     std::optional<ControllerInput> latest_input_;
     std::optional<std::string> input_status_, tracking_problem_;
     std::optional<std::string> shortcut_status_, camera_status_, animation_status_,
@@ -55,6 +67,10 @@ class Application {
     bool shortcut_animation_error_ = false;
     double retry_ = 0, last_status_ = 0, last_keyboard_log_ = 0;
     bool action(json_object *event);
+    void edit_binding(json_object *event);
+    void save_bindings(const Bindings &values);
+    void apply_binding(uint32_t buttons);
+    uint32_t input_buttons(const ControllerReport &report);
     void send_op(const char *op);
     void close_session();
 
