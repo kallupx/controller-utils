@@ -10,7 +10,7 @@ import tarfile
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 UPDATER = runpy.run_path(str(ROOT / "packaging/bootstrap.py"))
@@ -62,11 +62,14 @@ class FrameUpdateTest(unittest.TestCase):
         self.assertIn("already running", stderr.getvalue())
         self.assertEqual(status.read_bytes(), before)
 
-    def sign(self, channel, mode="--unattended"):
+    def sign(self, channel, mode="--unattended", *, untested_prompt=False):
         filename = UPDATER["artifact"](channel, self.release["version"])
         package = self.work / filename.removesuffix("-linuxarm64.tar.gz")
         (package / "app").mkdir(parents=True)
         (package / "app/release.json").write_text(json.dumps(self.release))
+        (package / "frame-package.json").write_text(
+            json.dumps(dict(channel=channel, untested_channel_prompt=untested_prompt))
+        )
         (package / "install.py").write_text(
             "import sys\nfrom pathlib import Path\n"
             f"assert sys.argv[1:] == {[mode] if mode else []!r}\n"
@@ -178,7 +181,11 @@ class FrameUpdateTest(unittest.TestCase):
             return subprocess.run(command, check=True).returncode
 
         key = (self.root / "assets/update-public.pem").read_text()
-        for channel, arguments in (("stable", []), ("beta", ["--uninstall"])):
+        for channel, arguments in (
+            ("stable", []),
+            ("beta", ["--uninstall"]),
+            ("main", ["--uninstall"]),
+        ):
             with (
                 self.subTest(channel=channel),
                 patch.object(Path, "home", return_value=self.work),
@@ -200,6 +207,119 @@ class FrameUpdateTest(unittest.TestCase):
                 self.assertEqual(UPDATER["bootstrap"](arguments), 0)
                 self.assertTrue(self.marker.is_file())
                 self.marker.unlink()
+
+    def test_untested_channel_bootstrap_routes_only_a_signed_beta_package_to_the_prompt(self):
+        bootstrap = UPDATER["bootstrap"]
+        key = (self.root / "assets/update-public.pem").read_text()
+        setup = Mock(return_value=0)
+        terminal = Mock(return_value="/dev/pts/1")
+        branch = "main"
+
+        def download(url, path, maximum):
+            if url == UPDATER["API"]:
+                path.write_text(
+                    json.dumps(
+                        [
+                            {
+                                "tag_name": "v0.3.0",
+                                "draft": False,
+                                "assets": [{"name": name} for name in UPDATER["paths"]("beta")],
+                            }
+                        ]
+                    )
+                )
+            else:
+                self.assertIn("/download/v0.3.0/", url)
+                self.assertIn("-beta", path.name)
+                path.write_bytes((self.feed / path.name).read_bytes())
+
+        archive = self.sign("beta", untested_prompt=True)
+        with (
+            patch.object(Path, "home", return_value=self.work),
+            patch("os.geteuid", return_value=1000),
+            patch("platform.machine", return_value="aarch64"),
+            patch.dict(os.environ),
+            patch.dict(
+                bootstrap.__globals__,
+                PUBLIC_KEY=key,
+                download=download,
+                frame_setting=lambda name: branch if name == "tracked-branch" else "vr",
+                terminal_setup=setup,
+                setup_terminal=terminal,
+            ),
+        ):
+            for branch in ("main", "preview", "canary-next"):
+                with self.subTest(branch=branch):
+                    setup.reset_mock()
+                    self.assertEqual(bootstrap([]), 0)
+                    setup.assert_called_once()
+                    self.assertEqual(setup.call_args.kwargs, {"expect_branch": branch})
+                    self.assertIn("-beta-", setup.call_args.args[1].name)
+            setup.reset_mock()
+            signature = self.feed / UPDATER["paths"]("beta")[1]
+            saved = signature.read_bytes()
+            signature.write_bytes(bytes(64))
+            with self.assertRaises(subprocess.CalledProcessError):
+                bootstrap([])
+            signature.write_bytes(saved)
+            original = archive.read_bytes()
+            archive.write_bytes(bytes(len(original)))
+            with self.assertRaisesRegex(ValueError, "checksum"):
+                bootstrap([])
+            archive.write_bytes(original)
+            terminal.side_effect = ValueError("requires a terminal")
+            with patch.dict(bootstrap.__globals__, download=Mock()) as globals_:
+                with self.assertRaisesRegex(ValueError, "requires a terminal"):
+                    bootstrap([])
+                globals_["download"].assert_not_called()
+            setup.assert_not_called()
+
+    def test_old_signed_beta_package_is_unavailable_for_untested_install(self):
+        self.sign("beta")
+        bootstrap = UPDATER["bootstrap"]
+        setup = Mock()
+        with (
+            patch("os.geteuid", return_value=1000),
+            patch("platform.machine", return_value="aarch64"),
+            patch.dict(os.environ),
+            patch.dict(
+                bootstrap.__globals__,
+                PUBLIC_KEY=(self.root / "assets/update-public.pem").read_text(),
+                frame_setting={"tracked-variant": "vr", "tracked-branch": "main"}.__getitem__,
+                download=lambda url, path, maximum: path.write_bytes(
+                    (self.feed / path.name).read_bytes()
+                ),
+                choose_release=lambda *args: "v0.3.0",
+                terminal_setup=setup,
+                setup_terminal=lambda: "/dev/pts/1",
+            ),
+            self.assertRaisesRegex(ValueError, "newer signed SteamOS Beta package"),
+        ):
+            bootstrap([])
+        setup.assert_not_called()
+
+    def test_untested_updater_has_no_feed_or_migration_and_names_the_actual_branch(self):
+        (self.root / "release.json").write_text(json.dumps(self.release))
+        main = UPDATER["main"]
+        for branch in ("main", "preview", "testing"):
+            for mode in ("check", "apply", "migrate"):
+                operations = {key: Mock() for key in ("check", "apply", "migrate")}
+                with (
+                    self.subTest(branch=branch, mode=mode),
+                    patch.dict(
+                        main.__globals__,
+                        **operations,
+                        __file__=str(self.root / "frame_update.py"),
+                        frame_setting=lambda _: branch,
+                    ),
+                    patch("sys.argv", ["frame_update.py", mode, str(self.root)]),
+                ):
+                    self.assertEqual(main(), int(mode == "migrate"))
+                for operation in operations.values():
+                    operation.assert_not_called()
+                status = json.loads((self.data / "frame-update.json").read_text())
+                self.assertEqual(status["channel"], branch)
+                self.assertIn("terminal installer", status["message"])
 
     def test_signature_and_archive_are_checked_before_install(self):
         archive = self.sign("stable")

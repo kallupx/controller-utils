@@ -21,6 +21,7 @@ API = f"https://api.github.com/repos/{REPO}/releases?per_page=30"
 LIMIT = 128 * 1024 * 1024
 DEBUG = None
 VERSION = r"[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}"
+TESTED_CHANNELS = ("stable", "beta")
 PUBLIC_KEY = """-----BEGIN PUBLIC KEY-----
 MCowBQYDK2VwAyEAgOeA07dV3lAIKraJnLObYbJJTd7F/n6YTLvCmnq4Xfo=
 -----END PUBLIC KEY-----
@@ -263,12 +264,12 @@ def frame_setting(name):
 
 def frame_channel():
     channel = frame_setting("tracked-branch")
-    if channel not in ("stable", "beta"):
-        raise ValueError("Controller Utils requires SteamOS stable or beta")
+    if not re.fullmatch(r"[a-z][a-z0-9._-]{0,63}", channel):
+        raise ValueError("Could not identify the SteamOS channel")
     return channel
 
 
-def terminal_setup(data, package, uninstall):
+def setup_terminal():
     terminal_path = next(
         (
             os.ttyname(stream.fileno())
@@ -279,10 +280,19 @@ def terminal_setup(data, package, uninstall):
     )
     if terminal_path is None:
         raise ValueError("Open a terminal on Frame or connect using ssh -t before running setup")
-    with open(terminal_path, "r+b", buffering=0) as terminal:
-        terminal.write(b"Steam and SteamVR will restart. Continue? [y/N] ")
-        if terminal.readline().strip().lower() not in (b"y", b"yes"):
-            return 0
+    return terminal_path
+
+
+def terminal_setup(data, package, uninstall, *, expect_branch=None):
+    install_args = ["--uninstall"] if uninstall else []
+    with open(setup_terminal(), "r+b", buffering=0) as terminal:
+        if expect_branch is None:
+            terminal.write(b"Steam and SteamVR will restart. Continue? [y/N] ")
+            if terminal.readline().strip().lower() not in (b"y", b"yes"):
+                return 0
+        else:
+            # The signed installer confirms the OS branch and prompts in tmux.
+            install_args = ["--expect-branch", expect_branch]
         data.mkdir(parents=True, exist_ok=True, mode=0o700)
         job = Path(tempfile.mkdtemp(prefix="setup-", dir=data))
         staged = job / "package"
@@ -320,7 +330,7 @@ def terminal_setup(data, package, uninstall):
                     sys.executable,
                     "-B",
                     staged / "install.py",
-                    *(["--uninstall"] if uninstall else []),
+                    *install_args,
                 ],
                 env=env,
                 check=True,
@@ -367,7 +377,12 @@ def bootstrap(arguments):
         raise ValueError("Run setup as the Steam Frame user")
     os.environ["XDG_RUNTIME_DIR"] = f"/run/user/{os.getuid()}"
     os.environ.pop("DBUS_SESSION_BUS_ADDRESS", None)
-    channel = frame_channel()
+    branch = frame_channel()
+    untested = branch not in TESTED_CHANNELS
+    channel = "beta" if untested else branch
+    expect_branch = branch if untested and not args.uninstall else None
+    if expect_branch is not None:
+        setup_terminal()
     base = Path.home() / ".local/share/controller-utils"
     tag = None
     if args.uninstall:
@@ -386,13 +401,27 @@ def bootstrap(arguments):
         tag = tag or choose_release(work, channel)
         if tag is None:
             raise ValueError(f"No Controller Utils release is available for SteamOS {channel}")
-        print(f"Downloading Controller Utils {tag} for SteamOS {channel}...", flush=True)
+        target = f"SteamOS {branch}"
+        if untested:
+            target += " (SteamOS Beta package)"
+        print(f"Downloading Controller Utils {tag} for {target}...", flush=True)
         key = work / "public.pem"
         key.write_text(PUBLIC_KEY)
         value = fetch_manifest(work, key, channel, tag)
         if args.uninstall and any(value[field] != current[field] for field in current):
             raise ValueError("Use the package matching the installed Controller Utils build")
         package = unpack_package(work, value, fetch_bundle(work, value))
+        if expect_branch is not None:
+            record = json.loads((package / "frame-package.json").read_bytes())
+            if (
+                record.get("channel") != channel
+                or record.get("untested_channel_prompt") is not True
+            ):
+                raise ValueError(
+                    f"SteamOS {branch.capitalize()} is untested and unsupported. "
+                    "Installing here requires a newer signed SteamOS Beta package."
+                )
+            return terminal_setup(base / "app-data", package, False, expect_branch=expect_branch)
         return terminal_setup(base / "app-data", package, args.uninstall)
 
 
@@ -441,6 +470,14 @@ def main():
                     DEBUG["failure"]("Updater " + mode + " lock", error, data)
                 print("A Controller Utils update is already running.", file=sys.stderr)
                 return 1
+            if channel not in TESTED_CHANNELS:
+                save_status(
+                    data,
+                    channel,
+                    "idle",
+                    f"SteamOS {channel.capitalize()} requires the terminal installer for updates.",
+                )
+                return int(mode == "migrate")
             operation(root, data, channel, current)
     except (
         OSError,

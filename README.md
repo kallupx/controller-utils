@@ -33,6 +33,11 @@ it and installs the app.
 Installation asks for confirmation and may ask for your password, then briefly
 restarts Steam and SteamVR. Set a password with `passwd` first if you haven't already.
 
+Stable and Beta are tested. On other SteamOS channels, including Main and
+Preview, the terminal installer offers the signed Beta package and asks you to
+accept that Controller Utils may not work. Use the terminal installer for
+updates on those channels.
+
 Open Controller Utils from Frame's app drawer (+). Pair your gamepad with Frame,
 leave Enable tracking on and follow the headset prompts.
 
