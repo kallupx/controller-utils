@@ -543,6 +543,17 @@ def uninstall(package):
     print(f"Controller Utils was removed. Settings and calibration remain in {data}.")
 
 
+def confirm_untested_channel(branch, check):
+    if not sys.stdin.isatty():
+        raise ValueError("Setup on an untested SteamOS channel requires an interactive terminal")
+    warning = f"SteamOS {branch.capitalize()} is untested and unsupported. Controller Utils may not work.\n"
+    if not check:
+        warning += "Steam and SteamVR will restart.\n"
+    with open("/dev/tty", "r+b", buffering=0) as terminal:
+        terminal.write((warning + "Continue? [y/N] ").encode())
+        return terminal.readline().strip().lower() in (b"y", b"yes")
+
+
 def main():
     global DEBUG
     parser = argparse.ArgumentParser(description=__doc__)
@@ -552,6 +563,7 @@ def main():
     action.add_argument("--uninstall", action="store_true", help="Remove Controller Utils")
     action.add_argument("--unattended", action="store_true", help=argparse.SUPPRESS)
     action.add_argument("--legacy-migration", action="store_true", help=argparse.SUPPRESS)
+    action.add_argument("--expect-branch", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if os.geteuid() == 0:
         raise ValueError("Run this installer as the Steam Frame user")
@@ -563,17 +575,32 @@ def main():
         DEBUG["record"](f"Setup {mode} started package_channel={channel} package_build={build_id}")
     branch = command("atomupd-manager", "tracked-branch", capture=True).stdout.strip()
     variant = command("atomupd-manager", "tracked-variant", capture=True).stdout.strip()
-    if (
-        platform.machine() != "aarch64"
-        or variant != "vr"
-        or (branch != channel and not args.uninstall)
-    ):
+    if platform.machine() != "aarch64" or variant != "vr":
         raise ValueError(f"This package requires Steam Frame's {channel} channel")
+    if args.expect_branch is not None and (
+        args.expect_branch != branch or branch in ("stable", "beta")
+    ):
+        raise ValueError("The SteamOS channel changed during setup. Run the installer again.")
     if args.uninstall:
         uninstall(package)
         if DEBUG:
             DEBUG["record"]("Uninstall finished")
         return
+    if not re.fullmatch(r"[a-z][a-z0-9._-]{0,63}", branch):
+        raise ValueError("Could not identify the SteamOS channel")
+    if branch in ("stable", "beta"):
+        if branch != channel:
+            raise ValueError(f"This package requires Steam Frame's {channel} channel")
+    else:
+        if channel != "beta":
+            raise ValueError(
+                "Setup on an untested SteamOS channel requires the SteamOS Beta package"
+            )
+        if args.unattended or args.legacy_migration:
+            raise ValueError("Setup on an untested SteamOS channel requires interactive consent")
+        if not confirm_untested_channel(branch, args.check):
+            print("Setup cancelled.")
+            return
     installed = {
         key: value.strip('"')
         for key, _, value in (
@@ -605,7 +632,7 @@ def main():
     if DEBUG:
         DEBUG["record"]("Setup loaded CPU palm model")
     if args.check:
-        print(f"Frame {channel} package preflight passed")
+        print(f"Frame {branch} package preflight passed")
     else:
         install(
             package,

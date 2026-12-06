@@ -178,6 +178,100 @@ class FramePackageTest(unittest.TestCase):
                     install.assert_not_called()
                     palm.assert_not_called()
 
+    def test_untested_channel_requires_interactive_consent_before_any_preflight(self):
+        main = runpy.run_path(str(ROOT / "packaging/frame_install.py"))["main"]
+        tested = stage_frame.STEAMOS_BUILDS["beta"]
+        for branch, bundle, args, reply, tty, expected_error in (
+            ("main", "beta", [], b"yes\n", True, None),
+            ("preview", "beta", ["--expect-branch", "preview"], b"y\n", True, None),
+            ("canary", "beta", [], b"no\n", True, None),
+            ("main", "beta", [], b"\n", True, None),
+            ("main", "beta", [], b"", True, None),
+            ("main", "beta", [], b"yes\n", False, "interactive terminal"),
+            ("main", "beta", ["--unattended"], b"yes\n", True, "interactive consent"),
+            ("preview", "beta", ["--legacy-migration"], b"yes\n", True, "interactive consent"),
+            ("beta", "beta", ["--expect-branch", "main"], b"yes\n", True, "channel changed"),
+            ("preview", "stable", [], b"yes\n", True, "requires the SteamOS Beta package"),
+            ("", "beta", [], b"yes\n", True, "Could not identify"),
+            ("bad branch", "beta", [], b"yes\n", True, "Could not identify"),
+        ):
+            install, calibrate, tty_open = Mock(), Mock(return_value="calibration"), Mock()
+            terminal = tty_open.return_value.__enter__ = Mock()
+            tty_open.return_value.__exit__ = Mock(return_value=False)
+            terminal.return_value.readline.return_value = reply
+
+            def command(*args, **kwargs):
+                setting = {"tracked-branch": branch, "tracked-variant": "vr"}.get(args[-1])
+                return subprocess.CompletedProcess(args, 0, stdout=setting)
+
+            with (
+                self.subTest(branch=branch, args=args, reply=reply, tty=tty),
+                patch.dict(
+                    main.__globals__,
+                    verify_package=lambda _: (bundle, tested),
+                    calibration=calibrate,
+                    command=command,
+                    install=install,
+                    open=tty_open,
+                ),
+                patch.object(sys, "argv", ["install.py", *args]),
+                patch.object(sys.stdin, "isatty", return_value=tty),
+                patch("os.geteuid", return_value=1000),
+                patch("platform.machine", return_value="aarch64"),
+                patch.object(Path, "read_text", return_value="BUILD_ID=20261201.6121205\n"),
+                patch("subprocess.run") as palm,
+                contextlib.redirect_stdout(io.StringIO()) as notice,
+            ):
+                if expected_error is not None:
+                    with self.assertRaisesRegex(ValueError, expected_error):
+                        main()
+                    tty_open.assert_not_called()
+                else:
+                    main()
+                    tty_open.assert_called_once_with("/dev/tty", "r+b", buffering=0)
+                    message = terminal.return_value.write.call_args.args[0].decode()
+                    self.assertIn(
+                        f"SteamOS {branch.capitalize()} is untested and unsupported.", message
+                    )
+                    self.assertIn("Controller Utils may not work.", message)
+                    self.assertIn("[y/N]", message)
+                if expected_error is None and reply.strip() in (b"y", b"yes"):
+                    self.assertIn(f"Package tested on SteamOS {tested}. Running", notice.getvalue())
+                    calibrate.assert_called_once()
+                    palm.assert_called_once()
+                    self.assertEqual(
+                        install.call_args.args[1:], ("calibration", False, False, ("input", "beam"))
+                    )
+                else:
+                    calibrate.assert_not_called()
+                    install.assert_not_called()
+                    palm.assert_not_called()
+
+    def test_uninstall_after_switch_to_untested_channel_does_not_prompt_for_install(self):
+        main = runpy.run_path(str(ROOT / "packaging/frame_install.py"))["main"]
+        remove, prompt = Mock(), Mock()
+
+        def command(*args, **kwargs):
+            return subprocess.CompletedProcess(
+                args, 0, stdout={"tracked-branch": "main", "tracked-variant": "vr"}[args[-1]]
+            )
+
+        with (
+            patch.dict(
+                main.__globals__,
+                verify_package=lambda _: ("stable", stage_frame.STEAMOS_BUILDS["stable"]),
+                command=command,
+                uninstall=remove,
+                confirm_untested_channel=prompt,
+            ),
+            patch.object(sys, "argv", ["install.py", "--uninstall"]),
+            patch("os.geteuid", return_value=1000),
+            patch("platform.machine", return_value="aarch64"),
+        ):
+            main()
+        remove.assert_called_once()
+        prompt.assert_not_called()
+
     def test_installer_and_worker_support_stable_python(self):
         scripts = [
             ROOT / "packaging/bootstrap.py",
@@ -205,6 +299,9 @@ class FramePackageTest(unittest.TestCase):
             self.assertEqual(verify(stable), ("stable", stage_frame.STEAMOS_BUILDS["stable"]))
             self.assertEqual(verify(beta), ("beta", stage_frame.STEAMOS_BUILDS["beta"]))
             manifest = json.loads((stable / "frame-package.json").read_bytes())
+            self.assertNotIn("untested_channel_prompt", manifest)
+            beta_manifest = json.loads((beta / "frame-package.json").read_bytes())
+            self.assertIs(beta_manifest["untested_channel_prompt"], True)
             self.assertIn("app/optical/frame_camera_hook.so", manifest["files"])
             self.assertIn("app/frame_camera_environment.py", manifest["files"])
             self.assertIn(

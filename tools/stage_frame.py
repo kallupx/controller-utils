@@ -142,6 +142,8 @@ def stage(destination, channel, build_id=None):
         "steamos_build": build_id,
         "files": {name: hashlib.sha256(data).hexdigest() for name, data in payload.items()},
     }
+    if channel == "beta":
+        manifest["untested_channel_prompt"] = True
     (destination / "frame-package.json").write_text(json.dumps(manifest, indent=2) + "\n")
 
 
