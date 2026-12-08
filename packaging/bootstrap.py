@@ -14,10 +14,12 @@ import sys
 import tarfile
 import tempfile
 from pathlib import Path, PurePosixPath
+from urllib.parse import urlsplit
 
 REPO = "kallupx/controller-utils"
 RELEASES = f"https://github.com/{REPO}/releases"
 API = f"https://api.github.com/repos/{REPO}/releases?per_page=30"
+API_PAGE_LIMIT = 10
 LIMIT = 128 * 1024 * 1024
 DEBUG = None
 VERSION = r"[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}"
@@ -28,8 +30,12 @@ MCowBQYDK2VwAyEAgOeA07dV3lAIKraJnLObYbJJTd7F/n6YTLvCmnq4Xfo=
 """
 
 
-def download(url, path, maximum):
-    subprocess.run(
+class ReleaseUnavailable(ValueError):
+    pass
+
+
+def download(url, path, maximum, *, headers=None):
+    result = subprocess.run(
         [
             "/usr/bin/curl",
             "--fail",
@@ -48,12 +54,21 @@ def download(url, path, maximum):
             str(maximum),
             "--output",
             path,
+            "--write-out",
+            "%{http_code}",
+            *(("--dump-header", headers) if headers is not None else ()),
             url,
         ],
-        check=True,
+        capture_output=True,
+        text=True,
         stdin=subprocess.DEVNULL,
         timeout=95,
     )
+    if result.returncode == 22 and result.stdout == "404":
+        raise ReleaseUnavailable(f"Release asset not found: {url}")
+    if result.returncode and result.stderr:
+        print(result.stderr.rstrip(), file=sys.stderr)
+    result.check_returncode()
     if path.stat().st_size > maximum:
         raise ValueError("Update download is too large")
 
@@ -90,9 +105,10 @@ def manifest(directory, key, channel):
         timeout=10,
     )
     value = json.loads(metadata.read_bytes())
+    if value.get("channel") != channel:
+        raise ReleaseUnavailable("Invalid update metadata channel")
     if (
         value.get("schema") != 1
-        or value.get("channel") != channel
         or value.get("platform") != "linuxarm64"
         or not re.fullmatch(VERSION, value["version"])
         or type(value["sequence"]) is not int
@@ -142,18 +158,36 @@ def extract(path, directory):
             archive.extract(member, directory, filter="data")
 
 
-def choose_release(directory, channel):
-    index = directory / "releases.json"
-    download(API, index, 2 * 1024 * 1024)
+def choose_release(directory, key, channel):
+    try:
+        return fetch_manifest(directory, key, channel)
+    except ReleaseUnavailable:
+        pass
+    index, headers = directory / "releases.json", directory / "release-headers"
     names = set(paths(channel))
-    tags = [
-        release["tag_name"]
-        for release in json.loads(index.read_bytes())
-        if not release["draft"]
-        and re.fullmatch("v" + VERSION, release["tag_name"])
-        and names <= {asset["name"] for asset in release["assets"]}
-    ]
-    return max(tags, key=lambda tag: tuple(map(int, tag[1:].split("."))), default=None)
+    url = API
+    for _ in range(API_PAGE_LIMIT):
+        download(url, index, 2 * 1024 * 1024, headers=headers)
+        tags = [
+            release["tag_name"]
+            for release in json.loads(index.read_bytes())
+            if not release["draft"]
+            and re.fullmatch("v" + VERSION, release["tag_name"])
+            and names <= {asset["name"] for asset in release["assets"]}
+        ]
+        if tags:
+            tag = max(tags, key=lambda tag: tuple(map(int, tag[1:].split("."))))
+            return fetch_manifest(directory, key, channel, tag)
+        final_headers = headers.read_text().strip().split("\n\n")[-1]
+        links = re.findall(r"^link:[ \t]*(.*)$", final_headers, re.I | re.M)
+        next_page = re.search(r'<([^<>]+)>;\s*rel="next"', ",".join(links))
+        if not next_page:
+            break
+        url = next_page[1]
+        parsed = urlsplit(url)
+        if parsed.scheme != "https" or parsed.netloc != "api.github.com":
+            raise ValueError("Invalid next release page")
+    return None
 
 
 def save_status(data, channel, state, message):
@@ -169,12 +203,12 @@ def save_status(data, channel, state, message):
             path.unlink(missing_ok=True)
 
 
-def fetch_manifest(work, key, channel, tag):
-    base = f"{RELEASES}/download/{tag}"
+def fetch_manifest(work, key, channel, tag=None):
+    base = f"{RELEASES}/download/{tag}" if tag else f"{RELEASES}/latest/download"
     for name, maximum in zip(paths(channel), (65536, 64)):
         download(f"{base}/{name}", work / name, maximum)
     value = manifest(work, key, channel)
-    if tag != "v" + value["version"]:
+    if tag is not None and tag != "v" + value["version"]:
         raise ValueError("Update metadata does not match its release")
     return value
 
@@ -192,11 +226,10 @@ def check(root, data, channel, current):
     save_status(data, channel, "busy", "Checking for updates…")
     with tempfile.TemporaryDirectory(prefix="frame-download-", dir=data) as temp:
         work = Path(temp)
-        tag = choose_release(work, channel)
-        if tag is None:
+        value = choose_release(work, key, channel)
+        if value is None:
             save_status(data, channel, "idle", "No updates have been published for this channel.")
             return
-        value = fetch_manifest(work, key, channel, tag)
         if not newer(value, current):
             save_status(data, channel, "idle", "You’re up to date.")
             return
@@ -241,19 +274,6 @@ def apply(root, data, channel, current):
         save_status(data, channel, "idle", "You’re up to date.")
         return
     install_bundle(data, channel, value, pending / value["artifact"], "--unattended")
-
-
-def migrate(root, data, channel, current):
-    version = current["version"]
-    if version != "0.3.0" or current["sequence"] != 15:
-        raise ValueError("Unexpected legacy migration release")
-    save_status(data, channel, "busy", f"Downloading version {version}…")
-    with tempfile.TemporaryDirectory(prefix="frame-migration-", dir=data) as temp:
-        work = Path(temp)
-        value = fetch_manifest(work, root / "assets/update-public.pem", channel, f"v{version}")
-        if value["sequence"] != current["sequence"]:
-            raise ValueError("The migration package does not match the installed release")
-        install_bundle(data, channel, value, fetch_bundle(work, value), "--legacy-migration")
 
 
 def frame_setting(name):
@@ -367,6 +387,7 @@ def terminal_setup(data, package, uninstall, *, expect_branch=None):
 
 def bootstrap(arguments):
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--channel", choices=TESTED_CHANNELS)
     parser.add_argument("--uninstall", action="store_true", help="Remove Controller Utils")
     args = parser.parse_args(arguments)
     if (
@@ -380,6 +401,8 @@ def bootstrap(arguments):
     branch = frame_channel()
     untested = branch not in TESTED_CHANNELS
     channel = "beta" if untested else branch
+    if args.channel is not None and args.channel != channel:
+        raise ValueError(f"SteamOS {branch} requires the {channel} package")
     expect_branch = branch if untested and not args.uninstall else None
     if expect_branch is not None:
         setup_terminal()
@@ -398,16 +421,17 @@ def bootstrap(arguments):
         tag = f"v{version}"
     with tempfile.TemporaryDirectory(prefix="controller-utils-") as temp:
         work = Path(temp)
-        tag = tag or choose_release(work, channel)
-        if tag is None:
+        key = work / "public.pem"
+        key.write_text(PUBLIC_KEY)
+        value = (
+            fetch_manifest(work, key, channel, tag) if tag else choose_release(work, key, channel)
+        )
+        if value is None:
             raise ValueError(f"No Controller Utils release is available for SteamOS {channel}")
         target = f"SteamOS {branch}"
         if untested:
             target += " (SteamOS Beta package)"
-        print(f"Downloading Controller Utils {tag} for {target}...", flush=True)
-        key = work / "public.pem"
-        key.write_text(PUBLIC_KEY)
-        value = fetch_manifest(work, key, channel, tag)
+        print(f"Downloading Controller Utils v{value['version']} for {target}...", flush=True)
         if args.uninstall and any(value[field] != current[field] for field in current):
             raise ValueError("Use the package matching the installed Controller Utils build")
         package = unpack_package(work, value, fetch_bundle(work, value))
@@ -425,19 +449,20 @@ def bootstrap(arguments):
         return terminal_setup(base / "app-data", package, args.uninstall)
 
 
-def main():
+def main(arguments=None):
     global DEBUG
+    arguments = sys.argv[1:] if arguments is None else arguments
     base = Path.home() / ".local/share/controller-utils"
     if os.geteuid() != 0 and (base / "app-data/debug-capture.json").is_file():
         try:
             DEBUG = runpy.run_path(str(base / "app/optical/frame_debug.py"))
         except OSError:
             pass  # The standalone installer also supports older installations.
-    if len(sys.argv) < 2 or sys.argv[1] not in ("check", "apply", "migrate"):
+    if not arguments or arguments[0] not in ("check", "apply"):
         try:
             if DEBUG:
                 DEBUG["record"]("Terminal setup started")
-            result = bootstrap(sys.argv[1:])
+            result = bootstrap(arguments)
             if DEBUG:
                 DEBUG["record"](f"Terminal setup exit={result}")
             return result
@@ -454,14 +479,14 @@ def main():
                 DEBUG["failure"]("Terminal setup", error)
             print(f"Controller Utils: {error}", file=sys.stderr)
             return 1
-    mode = sys.argv[1]
-    root = Path(sys.argv[2]).resolve() if mode == "migrate" else Path(__file__).resolve().parent
+    mode = arguments[0]
+    root = Path(__file__).resolve().parent
     data = root.parent / "app-data"
     channel = ""
     try:
         channel = frame_channel()
         current = json.loads((root / "release.json").read_bytes())
-        operation = {"check": check, "apply": apply, "migrate": migrate}[mode]
+        operation = check if mode == "check" else apply
         with (data / "frame-update.lock").open("a") as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -477,7 +502,7 @@ def main():
                     "idle",
                     f"SteamOS {channel.capitalize()} requires the terminal installer for updates.",
                 )
-                return int(mode == "migrate")
+                return 0
             operation(root, data, channel, current)
     except (
         OSError,
@@ -491,7 +516,7 @@ def main():
             DEBUG["failure"]("Updater " + mode, error, data)
         print(f"Controller Utils update: {error}", file=sys.stderr)
         message = "Couldn’t install the update. Check for updates to retry."
-        if sys.argv[1] == "check":
+        if mode == "check":
             message = "Couldn’t check for updates. Try again later."
         save_status(data, channel, "error", message)
         return 1

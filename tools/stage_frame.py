@@ -2,6 +2,7 @@
 """Stage a standalone shared-camera package for one SteamOS channel."""
 
 import argparse
+import gzip
 import hashlib
 import json
 import os
@@ -10,6 +11,8 @@ import stat
 import subprocess
 import tarfile
 from pathlib import Path
+
+from frame_release import BUILD_ID_RE, CHANNELS, is_arm64
 
 ROOT = Path(__file__).resolve().parents[1]
 MAX_CONTENTS = 256 * 1024 * 1024
@@ -93,14 +96,15 @@ def check_stable_abi(binary):
 
 
 def stage(destination, channel, build_id=None):
-    if channel not in STEAMOS_BUILDS:
+    if channel not in CHANNELS:
         raise ValueError("Select stable or beta")
     build_id = build_id or STEAMOS_BUILDS[channel]
-    if not re.fullmatch(r"[0-9]{8}\.[0-9]+", build_id):
+    if not BUILD_ID_RE.fullmatch(build_id):
         raise ValueError("Invalid SteamOS build ID")
     files = {
         "app/controller-utils": "build/controller-utils",
         "app/release.json": "release.json",
+        "app/frame_common.py": "packaging/frame_common.py",
         "app/frame_camera_environment.py": "packaging/frame_camera_environment.py",
         "app/frame_update.py": "packaging/bootstrap.py",
         "app/assets/update-public.pem": "assets/update-public.pem",
@@ -111,6 +115,7 @@ def stage(destination, channel, build_id=None):
         **{"app/optical/" + name: "build/optical/" + name for name in OPTICAL_FILES},
         "controller-utils": "build/frame-launcher",
         "frame-compatibility": "build/frame-compatibility",
+        "frame_common.py": "packaging/frame_common.py",
         "install.py": "packaging/frame_install.py",
         "70-controller-utils.rules": "packaging/70-controller-utils.rules",
         "controller-utils-frame.conf": "packaging/controller-utils-frame.conf",
@@ -125,7 +130,7 @@ def stage(destination, channel, build_id=None):
     payload = {}
     for name, source in files.items():
         data = read_source(ROOT / source)
-        if name in binaries and (data[:6] != b"\x7fELF\x02\x01" or data[18:20] != b"\xb7\x00"):
+        if name in binaries and not is_arm64(data):
             raise ValueError(f"{source} is not Linux ARM64")
         payload[name] = data
     destination.mkdir(parents=True, exist_ok=False)
@@ -147,14 +152,28 @@ def stage(destination, channel, build_id=None):
     (destination / "frame-package.json").write_text(json.dumps(manifest, indent=2) + "\n")
 
 
+def write_archive(directory, destination):
+    def normalize(member):
+        member.uid = member.gid = member.mtime = 0
+        member.uname = member.gname = ""
+        member.mode = 0o755 if member.isdir() or member.mode & 0o111 else 0o644
+        return member
+
+    with (
+        destination.open("xb") as output,
+        gzip.GzipFile(filename="", fileobj=output, mode="wb", mtime=0) as compressed,
+        tarfile.open(name=destination, fileobj=compressed, mode="w") as archive,
+    ):
+        archive.add(directory, arcname=directory.name, filter=normalize)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--channel", choices=("stable", "beta"), required=True)
+    parser.add_argument("--channel", choices=CHANNELS, required=True)
     parser.add_argument("--build-id", help="Override the SteamOS build for the selected channel")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--archive", type=Path)
     args = parser.parse_args()
     stage(args.output, args.channel, args.build_id)
     if args.archive:
-        with tarfile.open(args.archive, "x:gz") as archive:
-            archive.add(args.output, arcname=args.output.name)
+        write_archive(args.output, args.archive)

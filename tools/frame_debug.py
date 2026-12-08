@@ -8,12 +8,29 @@ import re
 import socket
 import subprocess
 import sys
-import tempfile
 import traceback
 from datetime import UTC, datetime
 from pathlib import Path
 
-DATA = Path.home() / ".local/share/controller-utils/app-data"
+app = Path(__file__).resolve().parent.parent
+common = next(
+    folder
+    for folder in (app, app / "packaging", app.parent / "packaging")
+    if (folder / "frame_common.py").is_file()
+)
+sys.path.insert(0, str(common))
+
+from frame_common import (  # noqa: E402
+    BASE,
+    CHANNELS,
+    atomic_write,
+    os_release,
+    socket_paths,
+    steamos_branch,
+    unix_listeners,
+)
+
+DATA = BASE / "app-data"
 LIMIT = 1500
 
 
@@ -143,20 +160,12 @@ def xr_events(path):
 
 
 def snapshot(data):
+    os_info = os_release()
     try:
-        os_info = platform.freedesktop_os_release()
-    except OSError:
-        os_info = {}
-    try:
-        channel = subprocess.check_output(
-            ["/usr/bin/atomupd-manager", "tracked-branch"],
-            text=True,
-            stderr=subprocess.DEVNULL,
-            timeout=3,
-        ).strip()
-    except (OSError, subprocess.SubprocessError):
+        channel = steamos_branch(timeout=3)
+    except (OSError, ValueError, subprocess.SubprocessError):
         channel = ""
-    if channel not in ("beta", "stable", "main", "preview"):
+    if channel not in (*CHANNELS, "main", "preview"):
         channel = "unknown"
     try:
         version = json.loads((data.parent / "app/release.json").read_bytes())["version"]
@@ -188,16 +197,9 @@ def snapshot(data):
         )
     except (OSError, ValueError, TypeError, AttributeError):
         pass
-    uid = os.getuid()
-    runtime = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{uid}"))
     try:
-        paths = {
-            f[7]
-            for line in Path("/proc/net/unix").read_text().splitlines()
-            if len(f := line.split(maxsplit=7)) == 8 and f[3] == "00010000"
-        }
-        endpoints = {k: f"@controller-utils.{k}.v1.{uid}" for k in ("optical", "input", "beam")}
-        endpoints["camera"] = str(runtime / "controller-utils-camera.sock")
+        paths = unix_listeners()
+        endpoints = socket_paths()
         result.append(
             "Listening sockets " + " ".join(f"{k}={v in paths}" for k, v in endpoints.items())
         )
@@ -317,16 +319,7 @@ def export(data, token, stopped, downloads):
     )
     if not complete and target.exists():
         raise OSError(f"Journal unavailable. Previous report kept in Downloads: {target.name}")
-    with tempfile.NamedTemporaryFile(
-        mode="w", encoding="utf-8", dir=downloads, delete=False
-    ) as report:
-        temp = Path(report.name)
-        try:
-            report.write("\n".join(sections) + "\n")
-            report.flush()
-            os.replace(temp, target)
-        finally:
-            temp.unlink(missing_ok=True)
+    atomic_write(target, "\n".join(sections) + "\n", 0o600)
     return target, complete
 
 
