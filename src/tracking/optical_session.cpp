@@ -36,9 +36,7 @@ OpticalSession::OpticalSession(RuntimeView &r, std::shared_ptr<ControllerDevice>
             !optical::same_user(driver.get()))
             throw std::runtime_error(
                 "Controller Utils optical driver is unavailable. Restart SteamVR.");
-        camera =
-            children({"/usr/bin/python3", "-B", (root / "optical/frame_camera_runtime.py").string(),
-                      cal.headset_serial});
+        camera = children({(root / "optical/frame_optical_worker").string(), cal.headset_serial});
         input.open(ui);
     } catch (...) {
         close();

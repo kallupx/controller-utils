@@ -8,7 +8,6 @@ import json
 import os
 import platform
 import re
-import runpy
 import shutil
 import signal
 import stat
@@ -30,6 +29,7 @@ from frame_common import (  # noqa: E402
     GATES,
     HOOK_NAMES,
     atomic_write,
+    camera_device_warning,
     file_lock,
     load_debug,
     os_release,
@@ -213,8 +213,7 @@ def stop_services(*, check=True):
 def ready(required_gates):
     sockets = socket_paths()
     expected = {sockets[name] for name in ("optical", *required_gates)}
-    camera_runtime = runpy.run_path(str(BASE / "app/optical/frame_camera_runtime.py"))
-    if warning := camera_runtime["camera_device_warning"]():
+    if warning := camera_device_warning():
         # XRService can abort before creating its socket when the kernel has no camera devices.
         print(warning, file=sys.stderr, flush=True)
         if DEBUG:
@@ -266,13 +265,11 @@ def retire_legacy(sources, receipt, required_gates):
     ready(required_gates)
 
 
-def validate_calibration(package, data, camera_config):
+def validate_calibration(package, camera_config):
     command(
-        sys.executable,
-        "-B",
-        package / "app/optical/frame_camera_runtime.py",
-        "--validate-calibration",
-        data,
+        package / "app/optical/frame_optical_worker",
+        "--check-calibration",
+        "-",
         input=camera_config,
     )
 
@@ -394,7 +391,7 @@ def install(package, camera_config, unattended=False, required_gates=GATES):
     data, app = BASE / "app-data", BASE / "app"
     data.mkdir(parents=True, exist_ok=True, mode=0o700)
     with setup_lock(data):
-        validate_calibration(package, data, camera_config)
+        validate_calibration(package, camera_config)
         sources = policy_sources(package)
         legacy = legacy_installation()
         missing = [path for path, source in sources.items() if not policy_present(path, source)]
@@ -641,6 +638,8 @@ def main():
     camera_config = calibration(args.calibration, package)
     if DEBUG:
         DEBUG["record"]("Setup loaded camera calibration")
+    if args.check:
+        validate_calibration(package, camera_config)
     compatibility = command(package / "frame-compatibility", check=False)
     gates = {0: GATES, 3: ("beam",), 4: ("input",), 5: ()}.get(compatibility.returncode)
     if gates is None:

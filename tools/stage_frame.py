@@ -42,12 +42,8 @@ OPTICAL_FILES = (
     "frame_camera_hook.so",
     "frame_input_hook.so",
     "frame_palm_inference",
-    "frame_camera_runtime.py",
-    "frame_camera_worker.py",
+    "frame_optical_worker",
     "frame_debug.py",
-    "frame_raw_camera.py",
-    "frame_led_tracking.py",
-    "frame_palm_bootstrap.py",
     "frame_camera_calibration.py",
 )
 STEAMOS_BUILDS = {"stable": "20261201.6121205", "beta": "20261125.6090751"}
@@ -123,6 +119,7 @@ def stage(destination, channel, build_id=None):
     executable = {
         "app/controller-utils",
         "app/optical/frame_palm_inference",
+        "app/optical/frame_optical_worker",
         "controller-utils",
         "frame-compatibility",
     }

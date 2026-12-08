@@ -3,7 +3,7 @@ CXXFLAGS := -std=c++17 -O2 -Wall -Wextra -Werror -isystem third_party/openvr -Is
 ARCH := $(if $(filter aarch64,$(shell uname -m)),linuxarm64,linux64)
 RUFF ?= ruff
 CLANG_FORMAT ?= clang-format
-FORMAT_SOURCES := $(wildcard driver/*.cpp driver/*.h tools/*.cpp src/*/*.js tests/*.cpp tests/*.h tests/*.js src/*/*.cpp src/*/*.h src/*/*/*.cpp src/*/*/*.h)
+FORMAT_SOURCES := $(wildcard driver/*.cpp driver/*.h tools/*.cpp tools/*.h src/*/*.js tests/*.cpp tests/*.h tests/*.js src/*/*.cpp src/*/*.h src/*/*/*.cpp src/*/*/*.h)
 UI_CPP := $(filter-out src/ui/messages.cpp src/ui/mesh.cpp,$(wildcard src/ui/*.cpp))
 CORE := $(filter-out src/app/main.cpp src/app/launch_main.cpp $(UI_CPP),$(wildcard src/*/*.cpp src/platform/linux/*.cpp))
 UI_TESTS := button_glyphs dashboard touchpad_glow ui_renderer
@@ -11,9 +11,11 @@ UI_SOURCES := $(UI_CPP) $(addprefix tests/,$(addsuffix _test.cpp,$(UI_TESTS)))
 UNIT_SOURCES := $(filter-out $(UI_SOURCES),$(wildcard tests/*_test.cpp))
 TEST_MAIN := tests/test_main.cpp
 HOOK_CORE := src/steamvr/ui_gate.cpp src/platform/linux/files.cpp src/platform/linux/process.cpp src/platform/linux/resource.cpp
-FRAME_SOURCES := driver/optical_driver.cpp tools/frame_camera_hook.cpp tools/frame_input_hook.cpp tools/frame_compatibility.cpp tools/frame_palm_inference.cpp
+OPTICAL_CORE := tools/frame_optical_core.cpp
+OPTICAL_SOURCES := $(OPTICAL_CORE) tools/frame_optical_worker.cpp src/platform/json.cpp src/platform/linux/resource.cpp src/platform/linux/files.cpp
+FRAME_SOURCES := $(OPTICAL_CORE) tools/frame_optical_worker.cpp driver/optical_driver.cpp tools/frame_camera_hook.cpp tools/frame_input_hook.cpp tools/frame_compatibility.cpp tools/frame_palm_inference.cpp
 NATIVE_OBJECTS := $(addprefix build/native/,$(CORE:.cpp=.o) $(UI_SOURCES:.cpp=.o) $(UNIT_SOURCES:.cpp=.o) $(FRAME_SOURCES:.cpp=.o) $(TEST_MAIN:.cpp=.o) tests/fake_openvr_library.o src/app/main.o src/app/launch_main.o)
-SANITIZE_OBJECTS := $(addprefix build/sanitize/,$(CORE:.cpp=.o) $(UI_SOURCES:.cpp=.o) $(UNIT_SOURCES:.cpp=.o) $(TEST_MAIN:.cpp=.o) tests/fake_openvr_library.o)
+SANITIZE_OBJECTS := $(addprefix build/sanitize/,tools/frame_optical_worker.o $(OPTICAL_CORE:.cpp=.o) $(CORE:.cpp=.o) $(UI_SOURCES:.cpp=.o) $(UNIT_SOURCES:.cpp=.o) $(TEST_MAIN:.cpp=.o) tests/fake_openvr_library.o)
 
 ifneq ($(strip $(filter-out format check-format clean check-js,$(or $(MAKECMDGOALS),all))),)
 CORE_PACKAGES := libcrypto libsystemd
@@ -32,7 +34,7 @@ WRAP := -Wl,--wrap=connect,--wrap=clock_gettime
 
 .DELETE_ON_ERROR:
 .PHONY: all check check-unit check-ui check-python check-js check-sanitize driver native-driver format check-format frame-optical clean
-all: assets/controller.buttons native-driver build/controller-utils build/frame-launcher build/optical/frame_camera_hook.so build/optical/frame_input_hook.so
+all: assets/controller.buttons native-driver build/controller-utils build/frame-launcher build/optical/frame_camera_hook.so build/optical/frame_input_hook.so build/optical/frame_optical_worker
 
 check: check-unit check-ui check-python check-js
 
@@ -73,6 +75,7 @@ build/sanitize/%.o: %.cpp Makefile
 	@mkdir -p $(@D)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(CORE_CFLAGS) $(EXTRA_CXXFLAGS) -pthread -MMD -MP -c $< -o $@
 
+$(addprefix build/native/,$(OPTICAL_CORE:.cpp=.o)) $(addprefix build/sanitize/,$(OPTICAL_CORE:.cpp=.o)): private EXTRA_CXXFLAGS += -ffp-contract=off
 $(SANITIZE_OBJECTS): private EXTRA_CXXFLAGS += $(SANITIZE_FLAGS)
 $(addprefix build/native/,$(UI_SOURCES:.cpp=.o)) $(addprefix build/sanitize/,$(UI_SOURCES:.cpp=.o)): private EXTRA_CXXFLAGS += $(UI_CFLAGS)
 $(addprefix build/native/,$(HOOK_CORE:.cpp=.o) driver/optical_driver.o tools/frame_camera_hook.o tools/frame_input_hook.o): private EXTRA_CXXFLAGS += -fPIC -fvisibility=hidden
@@ -100,8 +103,8 @@ build/sanitize/fake_openvr.so: build/sanitize/tests/fake_openvr_library.o
 build/fake_openvr.so build/sanitize/fake_openvr.so:
 	$(CXX) $(LDFLAGS) $(LINK_FLAGS) -shared $^ -o $@
 
-build/unit_tests: $(addprefix build/native/,$(TEST_MAIN:.cpp=.o) $(UNIT_SOURCES:.cpp=.o)) build/native/libcontroller_utils.a | build/fake_openvr.so
-build/sanitize/unit_tests: $(addprefix build/sanitize/,$(TEST_MAIN:.cpp=.o) $(UNIT_SOURCES:.cpp=.o)) build/sanitize/libcontroller_utils.a | build/sanitize/fake_openvr.so
+build/unit_tests: $(addprefix build/native/,$(TEST_MAIN:.cpp=.o) $(UNIT_SOURCES:.cpp=.o) $(OPTICAL_CORE:.cpp=.o)) build/native/libcontroller_utils.a | build/fake_openvr.so build/optical/frame_optical_worker
+build/sanitize/unit_tests: $(addprefix build/sanitize/,$(TEST_MAIN:.cpp=.o) $(UNIT_SOURCES:.cpp=.o) $(OPTICAL_CORE:.cpp=.o)) build/sanitize/libcontroller_utils.a | build/sanitize/fake_openvr.so build/sanitize/optical/frame_optical_worker
 build/unit_tests build/sanitize/unit_tests:
 	$(CXX) $(LDFLAGS) $(LINK_FLAGS) $(WRAP) $^ -o $@ $(CORE_LIBS)
 
@@ -110,7 +113,7 @@ build/sanitize/ui_tests: $(addprefix build/sanitize/,$(TEST_MAIN:.cpp=.o) $(UI_S
 build/ui_tests build/sanitize/ui_tests:
 	$(CXX) $(LDFLAGS) $(LINK_FLAGS) $^ -o $@ $(CORE_LIBS) $(UI_LIBS)
 
-build/sanitize/unit_tests build/sanitize/ui_tests build/sanitize/fake_openvr.so: private LINK_FLAGS := $(SANITIZE_FLAGS) -Wl,--compress-debug-sections=zlib
+build/sanitize/unit_tests build/sanitize/ui_tests build/sanitize/fake_openvr.so build/sanitize/optical/frame_optical_worker: private LINK_FLAGS := $(SANITIZE_FLAGS) -Wl,--compress-debug-sections=zlib
 
 assets/controller.buttons: tools/prepare_buttons.py assets/controller.stl assets/controller.surface.json
 	python3 tools/prepare_buttons.py
@@ -147,6 +150,12 @@ build/frame-sdk: tools/frame_sdk.py
 build/native/tools/frame_palm_inference.o: private EXTRA_CXXFLAGS += -Ibuild/frame-sdk
 build/native/tools/frame_palm_inference.o: build/frame-sdk
 
+build/optical/frame_optical_worker: $(addprefix build/native/,$(OPTICAL_SOURCES:.cpp=.o))
+build/sanitize/optical/frame_optical_worker: $(addprefix build/sanitize/,$(OPTICAL_SOURCES:.cpp=.o))
+build/optical/frame_optical_worker build/sanitize/optical/frame_optical_worker:
+	@mkdir -p $(@D)
+	$(CXX) $(LDFLAGS) $(LINK_FLAGS) $^ $(JSON_LIBS) -lcrypto -pthread -o $@
+
 build/optical/frame_palm_inference: build/native/tools/frame_palm_inference.o
 	mkdir -p $(@D)
 	$(CXX) $(LDFLAGS) $^ -ldl -o $@
@@ -162,7 +171,7 @@ build/optical/frame_input_hook.so: build/native/tools/frame_input_hook.o $(addpr
 build/optical/%.py: tools/%.py
 	install -Dm644 $< $@
 
-frame-optical: all build/frame-compatibility build/optical/frame_palm_inference $(addprefix build/optical/,frame_raw_camera.py frame_camera_runtime.py frame_camera_worker.py frame_led_tracking.py frame_palm_bootstrap.py frame_camera_calibration.py frame_debug.py)
+frame-optical: all build/frame-compatibility build/optical/frame_palm_inference $(addprefix build/optical/,frame_camera_calibration.py frame_debug.py)
 
 build/frame-compatibility: build/native/tools/frame_compatibility.o $(addprefix build/native/,$(HOOK_CORE:.cpp=.o))
 	$(CXX) $(LDFLAGS) $^ -o $@ -lcrypto

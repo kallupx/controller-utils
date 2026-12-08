@@ -142,10 +142,21 @@ static_assert(UpperLeft.format("msm_vfe2_video0") == V4L2_PIX_FMT_GREY &&
               UpperRight.format("msm_vfe3_video0") == V4L2_PIX_FMT_GREY &&
               !UpperLeft.format("msm_vfe3_video0") && !UpperRight.format("msm_vfe4_video0"));
 
-struct Metadata {
-    std::atomic<int> fd{-1};
+struct Identity {
     ino_t inode = 0;
     dev_t device = 0;
+
+    static Identity of(const struct stat &entry) {
+        return {entry.st_ino, entry.st_dev};
+    }
+    bool matches(const struct stat &entry) const {
+        return inode == entry.st_ino && device == entry.st_dev;
+    }
+};
+
+struct Metadata {
+    std::atomic<int> fd{-1};
+    Identity identity;
     void *bytes = MAP_FAILED;
 
     void reset() {
@@ -178,29 +189,24 @@ struct Camera {
 
 struct Backing {
     std::shared_ptr<FileDescriptor> file;
-    ino_t inode;
-    dev_t device;
-    ino_t file_inode;
-    dev_t file_device;
+    Identity dma, source;
     uint64_t offset;
 };
 
 struct BufferKey {
-    dev_t device = 0;
-    ino_t inode = 0;
+    Identity source;
     uint64_t offset = 0;
     size_t size = 0;
     bool operator==(const BufferKey &other) const {
-        return device == other.device && inode == other.inode && offset == other.offset &&
-               size == other.size;
+        return source.device == other.source.device && source.inode == other.source.inode &&
+               offset == other.offset && size == other.size;
     }
 };
 
 struct View {
     std::shared_ptr<FileDescriptor> file;
     FileDescriptor dma;
-    ino_t inode = 0;
-    dev_t dma_device = 0;
+    Identity identity;
     BufferKey key;
     uint32_t stride = 0;
     double sof = 0, time = 0;
@@ -245,15 +251,13 @@ double sof_time(Camera &camera, const v4l2_plane &metadata) {
             entry = camera.metadata.begin() + camera.next_metadata++ % camera.metadata.size();
     }
     if (entry->bytes != MAP_FAILED &&
-        (entry->fd.load(std::memory_order_relaxed) != fd || entry->inode != identity.st_ino ||
-         entry->device != identity.st_dev))
+        (entry->fd.load(std::memory_order_relaxed) != fd || !entry->identity.matches(identity)))
         entry->reset();
     if (entry->bytes == MAP_FAILED) {
         entry->bytes = mmap(nullptr, MetadataSize, PROT_READ, MAP_SHARED, fd, 0);
         if (entry->bytes == MAP_FAILED)
             return 0;
-        entry->inode = identity.st_ino;
-        entry->device = identity.st_dev;
+        entry->identity = Identity::of(identity);
         entry->fd.store(fd, std::memory_order_relaxed);
     }
     if (!sync_read(fd, DMA_BUF_SYNC_START))
@@ -329,6 +333,11 @@ class CameraHook {
     std::array<Registration, CacheSize> registered{};
     bool want_scene = true, cache_enabled = false;
     double next_accept = 0;
+
+    [[nodiscard]] auto lock_streams() {
+        return std::scoped_lock(cameras[0].stream, cameras[1].stream, cameras[2].stream,
+                                cameras[3].stream);
+    }
 
     bool camera_fd(int fd) const {
         return fd >= 0 && std::any_of(cameras.begin(), cameras.end(), [fd](const auto &camera) {
@@ -436,7 +445,7 @@ class CameraHook {
 
     void service_reader(Requeues &requeues) {
         const bool connected = bool(reader);
-        if (reader) {
+        if (connected) {
             char data[64];
             const ssize_t size = recv(reader.get(), data, sizeof(data), MSG_DONTWAIT | MSG_TRUNC);
             if (size > 0 ? (size > static_cast<ssize_t>(sizeof(data)) ||
@@ -451,43 +460,40 @@ class CameraHook {
                 clear(leased, requeues);
             }
         }
-        if (!reader) {
-            if (connected) {
-                registered = {};
-                for (auto &group : pending)
-                    clear(group, requeues);
-            }
-            if (leased.seq)
-                return;
-            const double now = clock_seconds(CLOCK_MONOTONIC_COARSE);
-            if (now < next_accept)
-                return;
-            next_accept = now + .050;
-            pidfd.reset();
-            reader.reset(accept4(listener.get(), nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC));
-            if (!reader)
-                return;
-            ucred peer{};
-            socklen_t size = sizeof(peer);
-            int process = -1;
-            if (getsockopt(reader.get(), SOL_SOCKET, SO_PEERCRED, &peer, &size) ||
-                peer.uid != geteuid()) {
-                reader.reset();
-                return;
-            }
-            size = sizeof(process);
-            if (getsockopt(reader.get(), SOL_SOCKET, SO_PEERPIDFD, &process, &size) < 0 ||
-                send(reader.get(), calibration.data(), calibration.size(), MSG_NOSIGNAL) !=
-                    static_cast<ssize_t>(calibration.size())) {
-                FileDescriptor failed(process);
-                reader.reset();
-                return;
-            }
-            pidfd.reset(process);
-            last_published = {};
-            want_scene = true;
-            cache_enabled = false;
+        if (reader)
+            return;
+        if (connected) {
+            registered = {};
+            for (auto &group : pending)
+                clear(group, requeues);
         }
+        if (leased.seq)
+            return;
+        const double now = clock_seconds(CLOCK_MONOTONIC_COARSE);
+        if (now < next_accept)
+            return;
+        next_accept = now + .050;
+        pidfd.reset();
+        FileDescriptor client(
+            accept4(listener.get(), nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC));
+        ucred peer{};
+        socklen_t cred_size = sizeof(peer);
+        if (!client || getsockopt(client.get(), SOL_SOCKET, SO_PEERCRED, &peer, &cred_size) ||
+            peer.uid != geteuid())
+            return;
+        int process = -1;
+        socklen_t pid_size = sizeof(process);
+        if (getsockopt(client.get(), SOL_SOCKET, SO_PEERPIDFD, &process, &pid_size) < 0)
+            return;
+        FileDescriptor process_fd(process);
+        if (send(client.get(), calibration.data(), calibration.size(), MSG_NOSIGNAL) !=
+            static_cast<ssize_t>(calibration.size()))
+            return;
+        reader = std::move(client);
+        pidfd = std::move(process_fd);
+        last_published = {};
+        want_scene = true;
+        cache_enabled = false;
     }
 
     void publish(bool ir, unsigned required, Requeues &requeues) {
@@ -506,33 +512,30 @@ class CameraHook {
         const double time = (group.views[0].time + group.views[1].time) / FrontViews;
         char header[1024];
         size_t used = 0;
-        auto append = [&](int written) {
+        const auto append = [&](const char *format, auto... args) {
+            const int written = snprintf(header + used, sizeof(header) - used, format, args...);
             if (written < 0 || static_cast<size_t>(written) >= sizeof(header) - used)
                 return false;
             used += static_cast<size_t>(written);
             return true;
         };
-        bool overflow =
-            !append(snprintf(header, sizeof(header),
-                             "{\"seq\":%llu,\"time\":%.6f,\"exposure\":\"%s\","
-                             "\"storage\":\"udmabuf\",%s\"views\":[",
-                             static_cast<unsigned long long>(seq), time, ir ? "ir" : "scene",
-                             cache_enabled ? "" : "\"scene_control\":1,"));
+        bool valid = append("{\"seq\":%llu,\"time\":%.6f,\"exposure\":\"%s\","
+                            "\"storage\":\"udmabuf\",%s\"views\":[",
+                            static_cast<unsigned long long>(seq), time, ir ? "ir" : "scene",
+                            cache_enabled ? "" : "\"scene_control\":1,");
         std::array<std::pair<Registration *, Registration>, ViewCount> changes;
         size_t changed = 0;
         bool first = true;
-        for (size_t i = 0; i < ViewCount && !overflow; ++i) {
+        for (size_t i = 0; i < ViewCount && valid; ++i) {
             if (!(selected & (1U << i)))
                 continue;
             const auto &view = group.views[i];
-            const char *separator = first ? "" : ",";
-            first = false;
+            const char *separator = std::exchange(first, false) ? "" : ",";
+            const auto offset = static_cast<unsigned long long>(view.key.offset);
+            const auto *serial = cameras[i].serial.c_str();
             if (!cache_enabled) {
                 descriptors[count++] = view.file->get();
-                overflow =
-                    !append(snprintf(header + used, sizeof(header) - used, "%s[\"%s\",%u,%llu]",
-                                     separator, cameras[i].serial.c_str(), view.stride,
-                                     static_cast<unsigned long long>(view.key.offset)));
+                valid = append("%s[\"%s\",%u,%llu]", separator, serial, view.stride, offset);
                 continue;
             }
             auto *slot = &registered.front();
@@ -551,24 +554,12 @@ class CameraHook {
                 *slot = {view.key, stamp, stamp};
                 fd_index = static_cast<int>(count);
                 descriptors[count++] = view.file->get();
-            } else {
-                slot->used = stamp;
             }
-            overflow =
-                !append(snprintf(header + used, sizeof(header) - used, "%s[\"%s\",%u,%llu,%llu,%d]",
-                                 separator, cameras[i].serial.c_str(), view.stride,
-                                 static_cast<unsigned long long>(view.key.offset),
-                                 static_cast<unsigned long long>(slot->id), fd_index));
+            slot->used = stamp;
+            valid = append("%s[\"%s\",%u,%llu,%llu,%d]", separator, serial, view.stride, offset,
+                           static_cast<unsigned long long>(slot->id), fd_index);
         }
-        overflow |= !append(snprintf(header + used, sizeof(header) - used, "]}"));
-        if (overflow) {
-            while (changed) {
-                const auto &[slot, original] = changes[--changed];
-                *slot = original;
-            }
-            clear(group, requeues);
-            return;
-        }
+        valid = valid && append("%s", "]}");
         alignas(cmsghdr) char control[CMSG_SPACE(ViewCount * sizeof(int))]{};
         iovec body{header, used};
         msghdr packet{};
@@ -583,7 +574,7 @@ class CameraHook {
             rights->cmsg_len = CMSG_LEN(count * sizeof(int));
             memcpy(CMSG_DATA(rights), descriptors.data(), count * sizeof(int));
         }
-        if (sendmsg(reader.get(), &packet, MSG_NOSIGNAL) == static_cast<ssize_t>(used)) {
+        if (valid && sendmsg(reader.get(), &packet, MSG_NOSIGNAL) == static_cast<ssize_t>(used)) {
             sequence = leased.seq = seq;
             last_published[ir] = std::max(sof[0], sof[1]);
             for (size_t i = 0; i < ViewCount; ++i)
@@ -615,10 +606,8 @@ class CameraHook {
         const bool front = index < FrontViews;
         if (!ir && (!want_scene || !front || !scene_gap(gap)))
             return;
-        if (sof <= last_published[ir] + Tolerance)
-            return;
         auto &view = pending[ir].views[index];
-        if (sof <= view.sof + Tolerance)
+        if (sof <= std::max(last_published[ir], view.sof) + Tolerance)
             return;
         const double time = capture_time(buffer, sof);
         if (!time)
@@ -628,7 +617,7 @@ class CameraHook {
         struct stat dma{};
         if (source == backing.end() || pixels.data_offset ||
             pixels.bytesused < camera.stride * camera.height || fstat(pixels.m.fd, &dma) < 0 ||
-            dma.st_ino != source->second.inode || dma.st_dev != source->second.device)
+            !source->second.dma.matches(dma))
             return;
         FileDescriptor lease(fcntl(pixels.m.fd, F_DUPFD_CLOEXEC, 3));
         if (!lease || !sync_read(lease.get(), DMA_BUF_SYNC_START))
@@ -639,16 +628,15 @@ class CameraHook {
                 publish(true, 1U << index, requeues);
             clear(index, view, requeues);
         }
-        view.sof = sof;
-        view.file = source->second.file;
-        view.dma = std::move(lease);
-        view.inode = dma.st_ino;
-        view.dma_device = dma.st_dev;
-        view.key = {source->second.file_device, source->second.file_inode, source->second.offset,
-                    static_cast<size_t>(camera.stride) * camera.height};
-        view.stride = camera.stride;
-        view.time = time - (ir ? 0 : .00836);
-        view.device = camera.device.load();
+        view = {
+            source->second.file,
+            std::move(lease),
+            Identity::of(dma),
+            {source->second.source, source->second.offset, size_t(camera.stride) * camera.height},
+            camera.stride,
+            sof,
+            time - (ir ? 0 : .00836),
+            camera.device.load()};
         publish(ir, ir ? AllMask : FrontMask, requeues);
     }
 
@@ -688,6 +676,8 @@ class CameraHook {
         sockaddr_un address{};
         if (path.size() >= sizeof(address.sun_path))
             return;
+        address.sun_family = AF_UNIX;
+        memcpy(address.sun_path, path.c_str(), path.size() + 1);
         lock.reset(open((path + ".lock").c_str(), O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_RDWR, 0600));
         if (!lock || flock(lock.get(), LOCK_EX | LOCK_NB) < 0)
             return;
@@ -695,8 +685,6 @@ class CameraHook {
             if (!S_ISSOCK(info.st_mode) || info.st_uid != uid)
                 return;
             FileDescriptor probe(socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
-            address.sun_family = AF_UNIX;
-            memcpy(address.sun_path, path.c_str(), path.size() + 1);
             if (!probe ||
                 connect(probe.get(), reinterpret_cast<sockaddr *>(&address), sizeof(address)) ==
                     0 ||
@@ -705,8 +693,6 @@ class CameraHook {
             if (unlink(path.c_str()) < 0)
                 return;
         }
-        address.sun_family = AF_UNIX;
-        memcpy(address.sun_path, path.c_str(), path.size() + 1);
         listener.reset(socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
         if (!listener ||
             bind(listener.get(), reinterpret_cast<sockaddr *>(&address), sizeof(address)) < 0 ||
@@ -738,16 +724,15 @@ class CameraHook {
         std::lock_guard guard(mutex);
         for (auto entry = backing.begin(); entry != backing.end();) {
             struct stat current{};
-            if (fstat(entry->first, &current) < 0 || current.st_ino != entry->second.inode ||
-                current.st_dev != entry->second.device)
+            if (fstat(entry->first, &current) < 0 || !entry->second.dma.matches(current))
                 entry = backing.erase(entry);
             else
                 ++entry;
         }
         if (backing.size() < 256)
             backing.insert_or_assign(
-                fd, Backing{std::make_shared<FileDescriptor>(std::move(source)), dma.st_ino,
-                            dma.st_dev, file.st_ino, file.st_dev, request.offset});
+                fd, Backing{std::make_shared<FileDescriptor>(std::move(source)), Identity::of(dma),
+                            Identity::of(file), request.offset});
     }
 
     int close_fd(int fd) {
@@ -757,8 +742,7 @@ class CameraHook {
             return close(fd);
         Requeues requeues;
         if (camera_fd(fd)) {
-            const std::scoped_lock streams(cameras[0].stream, cameras[1].stream, cameras[2].stream,
-                                           cameras[3].stream);
+            const auto streams = lock_streams();
             const std::lock_guard guard(mutex);
             for (size_t i = 0; i < ViewCount; ++i) {
                 if (cameras[i].device.load() == fd) {
@@ -770,27 +754,29 @@ class CameraHook {
         const auto same_fd = [fd](const auto &entry) {
             return entry.fd.load(std::memory_order_relaxed) == fd;
         };
-        if (std::any_of(cameras.begin(), cameras.end(), [&](const auto &camera) {
-                return std::any_of(camera.metadata.begin(), camera.metadata.end(), same_fd);
-            })) {
-            int result, error;
-            {
-                const std::lock_guard guard(mutex);
+        const bool metadata_fd = std::any_of(cameras.begin(), cameras.end(), [&](const auto &c) {
+            return std::any_of(c.metadata.begin(), c.metadata.end(), same_fd);
+        });
+        int result, error;
+        {
+            std::unique_lock lock(mutex, std::defer_lock);
+            if (metadata_fd) {
+                lock.lock();
                 for (auto &camera : cameras)
                     for (auto &entry : camera.metadata)
                         if (same_fd(entry))
                             entry.reset();
-                errno = previous;
-                result = close(fd);
-                error = errno;
+            } else {
+                requeue(requeues);
             }
-            requeue(requeues);
-            errno = error;
-            return result;
+            errno = previous;
+            result = close(fd);
+            error = errno;
         }
-        requeue(requeues);
-        errno = previous;
-        return close(fd);
+        if (metadata_fd)
+            requeue(requeues);
+        errno = error;
+        return result;
     }
 
     int configure(int fd, unsigned long request, void *arg) {
@@ -830,8 +816,7 @@ class CameraHook {
         Requeues requeues;
         int result, error;
         {
-            const std::scoped_lock streams(cameras[0].stream, cameras[1].stream, cameras[2].stream,
-                                           cameras[3].stream);
+            const auto streams = lock_streams();
             result = next(fd, request, arg);
             error = errno;
             const auto &buffers = *static_cast<v4l2_requestbuffers *>(arg);
@@ -886,29 +871,24 @@ class CameraHook {
 
         const auto index = static_cast<size_t>(camera - cameras.begin());
         Requeues requeues;
-        if (request == VIDIOC_DQBUF) {
-            const int result = next(fd, request, arg);
-            const int error = errno;
-            const auto &buffer = *static_cast<v4l2_buffer *>(arg);
-            if (!result && buffer.type == Capture && buffer.m.planes) {
-                const std::lock_guard guard(mutex);
-                if (camera->device.load() == fd)
-                    dequeue(index, buffer, requeues);
-            }
-            requeue(requeues);
-            errno = error;
-            return result;
-        }
-        if (request == VIDIOC_STREAMOFF) {
+        if (request == VIDIOC_DQBUF || request == VIDIOC_STREAMOFF) {
             int result, error;
             {
-                const std::lock_guard stream(camera->stream);
+                std::unique_lock stream(camera->stream, std::defer_lock);
+                if (request == VIDIOC_STREAMOFF)
+                    stream.lock();
                 result = next(fd, request, arg);
                 error = errno;
-                if (!result) {
+                const auto *buffer =
+                    request == VIDIOC_DQBUF ? static_cast<v4l2_buffer *>(arg) : nullptr;
+                if (!result && (!buffer || (buffer->type == Capture && buffer->m.planes))) {
                     const std::lock_guard guard(mutex);
-                    if (camera->device.load() == fd)
-                        reset_camera(index, requeues);
+                    if (camera->device.load() == fd) {
+                        if (buffer)
+                            dequeue(index, *buffer, requeues);
+                        else
+                            reset_camera(index, requeues);
+                    }
                 }
             }
             requeue(requeues);
@@ -930,8 +910,7 @@ class CameraHook {
                                 [](auto *view) { return bool(view->file); }) &&
                     !fstat(buffer.m.planes[0].m.fd, &dma)) {
                     for (auto *view : views) {
-                        if (view->file && dma.st_ino == view->inode &&
-                            dma.st_dev == view->dma_device) {
+                        if (view->file && view->identity.matches(dma)) {
                             // The remaining buffers continue streaming even if the reader is
                             // suspended.
                             view->device = fd;

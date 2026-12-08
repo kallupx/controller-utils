@@ -19,7 +19,6 @@ import frame_release
 import sign_frame_release
 import stage_frame
 from frame_camera_calibration import factory
-from frame_camera_runtime import NUMPY, numpy_python
 
 
 def frame_source(path):
@@ -34,6 +33,11 @@ class FramePackageTest(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
 
+    def invoke(self, args, **options):
+        return subprocess.run(
+            args, cwd=self.root, capture_output=True, text=True, timeout=5, **options
+        )
+
     def test_channels_contain_verified_independent_packages(self):
         stable, beta = self.root / "stable", self.root / "beta"
         with (
@@ -42,6 +46,7 @@ class FramePackageTest(unittest.TestCase):
         ):
             stage_frame.stage(stable, "stable")
             stable_checks = check_abi.call_count
+            check_abi.assert_any_call(stable / "app/optical/frame_optical_worker")
             stage_frame.stage(beta, "beta")
         self.assertGreater(stable_checks, 0)
         self.assertEqual(check_abi.call_count, stable_checks)
@@ -51,6 +56,9 @@ class FramePackageTest(unittest.TestCase):
                 (channel, stage_frame.STEAMOS_BUILDS[channel]),
             )
             manifest = json.loads((package / "frame-package.json").read_bytes())
+            self.assertEqual(
+                (package / "app/optical/frame_optical_worker").stat().st_mode & 0o777, 0o755
+            )
             if channel == "beta":
                 self.assertIs(manifest["untested_channel_prompt"], True)
             else:
@@ -60,6 +68,7 @@ class FramePackageTest(unittest.TestCase):
                     "frame_common.py",
                     "app/frame_common.py",
                     "app/optical/frame_camera_hook.so",
+                    "app/optical/frame_optical_worker",
                     "app/frame_camera_environment.py",
                     "app/native-driver/bin/linuxarm64/driver_controllerutils_native.so",
                 },
@@ -82,21 +91,9 @@ class FramePackageTest(unittest.TestCase):
 
     def check_staged_imports(self, package):
         python = [sys.executable, "-IB"]
-        subprocess.run(
-            [sys.executable, "-I", package / "install.py", "--help"],
-            cwd=self.root,
-            capture_output=True,
-            check=True,
-            timeout=5,
-        )
+        self.invoke([sys.executable, "-I", package / "install.py", "--help"], check=True)
         frame_install.verify_package(package)
-        debug = subprocess.run(
-            [*python, package / "app/optical/frame_debug.py", "save", self.root],
-            cwd=self.root,
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
+        debug = self.invoke([*python, package / "app/optical/frame_debug.py", "save", self.root])
         self.assertEqual(debug.returncode, 1)
         self.assertIn("Enable Debug logging", json.loads(debug.stdout)["message"])
         helper = package / "app/frame_camera_environment.py"
@@ -105,7 +102,7 @@ class FramePackageTest(unittest.TestCase):
         external = self.root / "external.so"
         external.touch()
         settings = json.dumps({"type": "as", "data": [f"LD_PRELOAD={external}"]})
-        subprocess.run(
+        self.invoke(
             [
                 *python,
                 "-c",
@@ -114,10 +111,7 @@ class FramePackageTest(unittest.TestCase):
                 "runpy.run_path(sys.argv[1], run_name='__main__')",
                 alias,
             ],
-            cwd=self.root,
-            capture_output=True,
             check=True,
-            timeout=5,
         )
         merged = package / "app-data/camera-hook-merged.env"
         self.assertTrue(merged.read_text().startswith(f"LD_PRELOAD={external}:"))
@@ -208,15 +202,11 @@ class FramePackageTest(unittest.TestCase):
             frame_release.ed25519(public, metadata, signature, verify=True)
 
     def test_bootstrap_runs_from_stdin_in_isolation(self):
-        result = subprocess.run(
+        result = self.invoke(
             [sys.executable, "-I", "-", "--help"],
             input=(ROOT / "packaging/bootstrap.py").read_text(),
-            cwd=self.root,
             env={**os.environ, "HOME": str(self.root), "PYTHONPATH": ""},
-            capture_output=True,
-            text=True,
             check=True,
-            timeout=5,
         )
         self.assertIn("--uninstall", result.stdout)
 
@@ -226,56 +216,27 @@ class FramePackageTest(unittest.TestCase):
             with self.subTest(script=script.name):
                 ast.parse(script.read_text(), filename=str(script), feature_version=(3, 12))
 
-
-class FrameCameraPackageTest(unittest.TestCase):
-    def test_camera_uses_the_installed_python_after_switching_channels(self):
-        with tempfile.TemporaryDirectory() as directory:
-            data = Path(directory)
-
-            def provision(*args):
-                if args[1:3] == ("-m", "venv"):
-                    executable = args[-1] / "bin/python"
-                    executable.parent.mkdir(parents=True)
-                    executable.touch()
-
-            with patch("frame_camera_runtime.run", side_effect=provision) as run:
-                for tag in ("cpython-312", "cpython-314", "cpython-312"):
-                    with patch.object(sys.implementation, "cache_tag", tag):
-                        python = numpy_python(data)
-                    self.assertEqual(python, data / f"numpy-{NUMPY}-{tag}/bin/python")
-                    self.assertTrue(python.is_file())
-                self.assertEqual(run.call_count, 6)
-
     def test_factory_calibration_uses_the_serial_and_pixel_convention(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            (root / "device_config.json").write_text('{"device_serial_number":"HEADSET"}')
-            rig = {
-                "metadata": {"device_serial": "HEADSET", "pixel_coordinates_convention": "integer"},
-                "cameras": [
-                    {
-                        "sourceCamera": "slam_left",
-                        "serial": "CAMERA",
-                        "intrinsics": [{"cameraModel": "kb", "cx": 120, "cy": 100}],
-                    }
-                ],
-            }
-            (root / "xrservice.json").write_text(json.dumps(rig))
-            value = factory(root)
-            self.assertEqual(value["rig"]["metadata"]["pixel_coordinates_convention"], "float")
-            self.assertEqual(value["rig"]["cameras"][0]["intrinsics"], {"cx": 120.5, "cy": 100.5})
-            self.assertEqual(value["metadata"]["cameras"]["slam_left"]["serialNumber"], "CAMERA")
+        (self.root / "device_config.json").write_text('{"device_serial_number":"HEADSET"}')
+        rig = {
+            "metadata": {"device_serial": "HEADSET", "pixel_coordinates_convention": "integer"},
+            "cameras": [
+                {
+                    "sourceCamera": "slam_left",
+                    "serial": "CAMERA",
+                    "intrinsics": [{"cameraModel": "kb", "cx": 120, "cy": 100}],
+                }
+            ],
+        }
+        (self.root / "xrservice.json").write_text(json.dumps(rig))
+        value = factory(self.root)
+        self.assertEqual(value["rig"]["metadata"]["pixel_coordinates_convention"], "float")
+        self.assertEqual(value["rig"]["cameras"][0]["intrinsics"], {"cx": 120.5, "cy": 100.5})
+        self.assertEqual(value["metadata"]["cameras"]["slam_left"]["serialNumber"], "CAMERA")
 
-
-class PackagingEntryTest(unittest.TestCase):
     def test_invalid_native_arguments_do_not_open_runtime_or_controller_resources(self):
         for arguments in (["--unknown"], ["--show", "--background"]):
-            result = subprocess.run(
-                [str(ROOT / "build/controller-utils"), *arguments],
-                capture_output=True,
-                text=True,
-                timeout=5,
-            )
+            result = self.invoke([ROOT / "build/controller-utils", *arguments])
             self.assertEqual(result.returncode, 1)
             self.assertIn("usage:", result.stderr)
             self.assertFalse(result.stdout)
@@ -303,16 +264,12 @@ python3() {
 }
 """
         for channel, build in (("stable", ""), ("beta", "20261201.123")):
-            with self.subTest(channel=channel), tempfile.TemporaryDirectory() as directory:
-                (Path(directory) / "build").mkdir()
-                result = subprocess.run(
+            with self.subTest(channel=channel):
+                (self.root / "build").mkdir(exist_ok=True)
+                result = self.invoke(
                     ["bash", "-eu", "-c", stubs + script],
-                    cwd=directory,
                     env={**os.environ, "FRAME_CHANNEL": channel, "FRAME_BUILD": build},
                     check=True,
-                    capture_output=True,
-                    text=True,
-                    timeout=10,
                 )
                 package = f"build/controller-utils-frame-{channel}"
                 self.assertEqual(

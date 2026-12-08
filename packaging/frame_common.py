@@ -78,5 +78,11 @@ def unix_listeners():
     }
 
 
+def camera_device_warning():
+    devices = Path("/sys/class/video4linux")
+    if devices.is_dir() and not any(devices.glob("v4l-subdev*")):
+        return "SteamOS camera devices are missing. Restart Frame and check its own passthrough."
+
+
 def load_debug(app):
     return runpy.run_path(str(app / "optical/frame_debug.py"))
