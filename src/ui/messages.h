@@ -2,6 +2,7 @@
 #include "body_pose.h"
 #include "interaction/bindings.h"
 #include "interaction/pointer_angle.h"
+#include "interaction/trackpad_sensitivity.h"
 #include "platform/json.h"
 #include "popup_settings.h"
 #include <functional>
@@ -21,7 +22,7 @@ struct Status {
     std::string message, pointer_label;
     bool enabled, binding_capture, steam_shortcuts, autostart, pinned;
     double brightness, smoothing;
-    int pointer_buttons, pointer_angle_deg;
+    int pointer_buttons, pointer_angle_deg, trackpad_sensitivity_percent;
     std::optional<bool> gamepad_connected, status_attention;
     std::optional<SoftwareUpdate> update;
     PopupSettings popup;
@@ -57,6 +58,9 @@ struct PointerEnabled {
 struct PointerAngle {
     int degrees;
 };
+struct TrackpadSensitivity {
+    int percent;
+};
 struct PopupChanged {
     PopupSettings settings;
 };
@@ -74,8 +78,8 @@ struct OriginChanged {
     std::array<float, 12> transform;
 };
 struct Quit {};
-using Event = std::variant<Action, PointerEnabled, PointerAngle, PopupChanged, KeyboardState,
-                           OriginChanged, BindingEdit, Quit>;
+using Event = std::variant<Action, PointerEnabled, PointerAngle, TrackpadSensitivity, PopupChanged,
+                           KeyboardState, OriginChanged, BindingEdit, Quit>;
 using EventSink = std::function<void(Event)>;
 json::Value event_json(const Event &event);
 } // namespace ct::ui

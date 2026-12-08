@@ -72,9 +72,14 @@ std::optional<Command> command(json_object *object) {
         const auto degrees = json_object_object_get_ex(object, "pointer_angle_deg", &angle)
                                  ? json::integer(angle)
                                  : DefaultPointerAngle;
+        json_object *sensitivity = nullptr;
+        const auto percent =
+            json_object_object_get_ex(object, "trackpad_sensitivity_percent", &sensitivity)
+                ? json::integer(sensitivity)
+                : DefaultTrackpadSensitivity;
         if (binding < 0 || binding > 0x0ccfffff || binding != int(binding) ||
             (uint32_t(binding) & ~0x0ccfffffu) || light < 0 || light > 100 || blend < 0 ||
-            blend > 150 || !valid_pointer_angle(degrees))
+            blend > 150 || !valid_pointer_angle(degrees) || !valid_trackpad_sensitivity(percent))
             throw std::runtime_error("invalid control settings");
         Status result{text(object, "message", 240),
                       text(object, "pointer_label", 120),
@@ -87,6 +92,7 @@ std::optional<Command> command(json_object *object) {
                       blend,
                       int(binding),
                       int(degrees),
+                      int(percent),
                       {},
                       {},
                       {},
@@ -169,6 +175,9 @@ json::Value event_json(const Event &event) {
             } else if constexpr (std::is_same_v<T, PointerAngle>) {
                 add("op", json_object_new_string("pointer_angle"));
                 add("degrees", json_object_new_int(value.degrees));
+            } else if constexpr (std::is_same_v<T, TrackpadSensitivity>) {
+                add("op", json_object_new_string("trackpad_sensitivity"));
+                add("percent", json_object_new_int(value.percent));
             } else if constexpr (std::is_same_v<T, PopupChanged>) {
                 add("op", json_object_new_string("popup_settings"));
                 value.settings.write(result.get());
