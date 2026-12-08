@@ -3,6 +3,7 @@
 #include "interaction/gestures.h"
 #include "tracking/session_view.h"
 #include "ui/messages.h"
+#include <array>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -55,16 +56,14 @@ class Application {
     BindingRouter bindings_;
     uint32_t analog_buttons_ = 0, latest_buttons_ = 0;
     bool previous_local_input_ = false;
-    BindingResult routed_;
     KeyboardMode keyboard_;
     std::optional<BindingCapture> capture_;
     BindingAction capture_action_ = BindingAction::Toggle;
     size_t capture_slot_ = 0;
     std::string binding_message_;
     std::optional<ControllerInput> latest_input_;
-    std::optional<std::string> input_status_, tracking_problem_;
-    std::optional<std::string> shortcut_status_, camera_status_, animation_status_,
-        keyboard_status_, system_status_;
+    enum Problem { Tracking, Input, Shortcut, Camera, System, Animation, Keyboard, ProblemCount };
+    std::array<std::optional<std::string>, ProblemCount> problems_;
     std::string status_;
     std::vector<ui::Event> events_;
     std::optional<ui::Status> last_ui_status_;
@@ -72,7 +71,6 @@ class Application {
     std::optional<double> settings_save_at_;
     bool running_ = true, show_settings_, ui_enabled_ = false;
     bool was_connected_ = false, last_keyboard_typing_ = false;
-    bool shortcut_animation_error_ = false;
     double retry_ = 0, last_status_ = 0, last_keyboard_log_ = 0;
     bool action(const std::string &name);
     void edit_binding(const ui::BindingEdit &edit);
@@ -80,6 +78,7 @@ class Application {
     void apply_binding(uint32_t buttons);
     uint32_t input_buttons(const ControllerReport &report);
     void update_options(Settings next, bool slider = false, bool tracking = true);
+    void dispatch(const ui::Event &event, bool in_dashboard, bool &restart);
     void flush_settings();
     void close_session();
 

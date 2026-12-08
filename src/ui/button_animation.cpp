@@ -116,20 +116,21 @@ void ButtonAnimation::update(uint32_t buttons, const std::array<float, 2> &trigg
     last_analog = inputs;
     settled = true;
     const float response = float(1 - std::exp(-dt / .018));
+    const auto approach = [&](float &value, float goal, float threshold) {
+        value += (goal - value) * response;
+        if (std::abs(goal - value) < threshold)
+            value = goal;
+        else
+            settled = false;
+    };
     for (size_t i = 0; i < pressed.size(); ++i) {
         constexpr uint32_t directions[]{0x2000, 0x400, 0x1000, 0x800};
         const auto mask = i < masks.size() ? masks[i] : directions[i - masks.size()];
-        const float goal = (buttons & mask) ? 1.f : 0.f;
-        pressed[i] += (goal - pressed[i]) * response;
-        if (std::abs(goal - pressed[i]) < .001f)
-            pressed[i] = goal;
-        else
-            settled = false;
+        approach(pressed[i], buttons & mask ? 1.f : 0.f, .001f);
     }
-    for (size_t i = 0; i < travel.size(); ++i) {
+    for (size_t i = 0; i < travel.size(); ++i)
         for (size_t axis = 0; axis < 3; ++axis)
             poses[i + 1][12 + axis] = travel[i][axis] * pressed[i];
-    }
     float pitch = pressed[15] - pressed[14], roll = pressed[16] - pressed[17];
     const float length = std::max(1.f, std::hypot(pitch, roll));
     pitch *= .045f / length;
@@ -156,13 +157,8 @@ void ButtonAnimation::update(uint32_t buttons, const std::array<float, 2> &trigg
         x *= scale;
         y *= scale;
     }
-    for (size_t i = 0; i < analog.size(); ++i) {
-        analog[i] += (goals[i] - analog[i]) * response;
-        if (std::abs(goals[i] - analog[i]) < .0001f)
-            analog[i] = goals[i];
-        else
-            settled = false;
-    }
+    for (size_t i = 0; i < analog.size(); ++i)
+        approach(analog[i], goals[i], .0001f);
     for (int side = 0; side < 2; ++side) {
         poses[16 + side] = rock(analog_pivots[side], -.30f * analog[side], 0);
         auto &stick = poses[18 + side];

@@ -1,4 +1,5 @@
 #include "messages.h"
+#include <algorithm>
 
 namespace ct::ui {
 namespace {
@@ -38,17 +39,11 @@ std::optional<Command> command(const json_object *object) {
         return {};
     const std::string_view op = json_object_get_string(operation);
     const auto fields = json_object_object_length(object);
+    constexpr std::array names{"show_settings", "input_toggle", "input_off", "hide", "quit"};
     if (fields == 1) {
-        if (op == "show_settings")
-            return Operation::ShowSettings;
-        if (op == "input_toggle")
-            return Operation::InputToggle;
-        if (op == "input_off")
-            return Operation::InputOff;
-        if (op == "hide")
-            return Operation::Hide;
-        if (op == "quit")
-            return Operation::Quit;
+        const auto it = std::find(names.begin(), names.end(), op);
+        if (it != names.end())
+            return Operation(it - names.begin());
     }
     if (op == "keyboard_typing" && fields == 2)
         return KeyboardTyping{boolean(object, "active")};
@@ -71,9 +66,9 @@ std::optional<Command> command(const json_object *object) {
         if (result.active) {
             result.message = text(object, "message", 200);
             result.state = text(object, "state", 32);
-            if (result.state != "connecting" && result.state != "palm" &&
-                result.state != "realign" && result.state != "restart" && result.state != "ready" &&
-                result.state != "error")
+            constexpr std::array phases{"connecting", "palm",  "realign",
+                                        "restart",    "ready", "error"};
+            if (std::find(phases.begin(), phases.end(), result.state) == phases.end())
                 throw std::runtime_error("unknown gamepad feedback phase");
             result.time = number(field(object, "time"));
             if (result.time <= 0)

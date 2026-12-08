@@ -16,12 +16,8 @@ std::string_view ControllerPointer::show_input_state() const {
 }
 bool ControllerPointer::accept(const ct::ui::Command &command) {
     if (const auto op = std::get_if<ct::ui::Operation>(&command)) {
-        if (*op == ct::ui::Operation::InputToggle) {
-            set_enabled(!enabled);
-            return true;
-        }
-        if (*op == ct::ui::Operation::InputOff) {
-            set_enabled(false);
+        if (*op == Operation::InputToggle || *op == Operation::InputOff) {
+            set_enabled(*op == Operation::InputToggle && !enabled);
             return true;
         }
         return false;
@@ -85,10 +81,8 @@ void ControllerPointer::keyboard_state(const std::optional<ct::Matrix> &head, do
                 continue;
             vr::VROverlayIntersectionParams_t query{};
             query.eOrigin = vr::TrackingUniverseStanding;
-            for (int axis = 0; axis < 3; ++axis) {
-                query.vSource.v[axis] = ray->origin[axis];
-                query.vDirection.v[axis] = ray->direction[axis];
-            }
+            std::copy(ray->origin.begin(), ray->origin.end(), query.vSource.v);
+            std::copy(ray->direction.begin(), ray->direction.end(), query.vDirection.v);
             vr::VROverlayIntersectionResults_t result{};
             hit |= vr.overlay->ComputeOverlayIntersection(keyboard, &query, &result) &&
                    std::isfinite(result.fDistance) && result.fDistance > 0 && result.fDistance < 10;

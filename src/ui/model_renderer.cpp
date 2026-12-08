@@ -1,6 +1,15 @@
 #include "model_renderer.h"
 
 namespace ct::ui {
+namespace {
+void texture_sampling(GLint min_filter) {
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, min_filter);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+}
+} // namespace
+
 GLuint model_shader(GLenum type, const char *source) {
     const GLuint result = glCreateShader(type);
     glShaderSource(result, 1, &source, nullptr);
@@ -64,32 +73,36 @@ void ModelRenderer::initialize(const IndexedMesh &mesh, bool stereo, const Surfa
     if (display == EGL_NO_DISPLAY || !eglInitialize(display, nullptr, nullptr) ||
         !eglBindAPI(EGL_OPENGL_API))
         throw std::runtime_error("surfaceless EGL OpenGL is unavailable");
-    const EGLint attributes[] = {EGL_SURFACE_TYPE,
-                                 EGL_PBUFFER_BIT,
-                                 EGL_RENDERABLE_TYPE,
-                                 EGL_OPENGL_BIT,
-                                 EGL_RED_SIZE,
-                                 8,
-                                 EGL_GREEN_SIZE,
-                                 8,
-                                 EGL_BLUE_SIZE,
-                                 8,
-                                 EGL_ALPHA_SIZE,
-                                 8,
-                                 EGL_NONE};
+    const EGLint attributes[] = {
+        EGL_SURFACE_TYPE,
+        EGL_PBUFFER_BIT,
+        EGL_RENDERABLE_TYPE,
+        EGL_OPENGL_BIT,
+        EGL_RED_SIZE,
+        8,
+        EGL_GREEN_SIZE,
+        8,
+        EGL_BLUE_SIZE,
+        8,
+        EGL_ALPHA_SIZE,
+        8,
+        EGL_NONE,
+    };
     EGLConfig config{};
     EGLint found = 0;
     if (!eglChooseConfig(display, attributes, &config, 1, &found) || found != 1)
         throw std::runtime_error("no EGL RGBA configuration");
     const EGLint surface_attributes[] = {EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE};
     surface = eglCreatePbufferSurface(display, config, surface_attributes);
-    const EGLint context_attributes[] = {EGL_CONTEXT_MAJOR_VERSION,
-                                         3,
-                                         EGL_CONTEXT_MINOR_VERSION,
-                                         3,
-                                         EGL_CONTEXT_OPENGL_PROFILE_MASK,
-                                         EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT,
-                                         EGL_NONE};
+    const EGLint context_attributes[] = {
+        EGL_CONTEXT_MAJOR_VERSION,
+        3,
+        EGL_CONTEXT_MINOR_VERSION,
+        3,
+        EGL_CONTEXT_OPENGL_PROFILE_MASK,
+        EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT,
+        EGL_NONE,
+    };
     context = eglCreateContext(display, config, EGL_NO_CONTEXT, context_attributes);
     if (surface == EGL_NO_SURFACE || context == EGL_NO_CONTEXT ||
         !eglMakeCurrent(display, surface, surface, context))
@@ -162,20 +175,18 @@ void ModelRenderer::initialize(const IndexedMesh &mesh, bool stereo, const Surfa
                 }
                 color=vec4(pow(max(linear,vec3(0)),vec3(1/2.2)),1);
             })";
-    const GLuint vertex_shader = model_shader(GL_VERTEX_SHADER, vertex_source);
-    GLuint fragment_shader = 0;
-    try {
-        fragment_shader = model_shader(GL_FRAGMENT_SHADER, fragment_source);
-    } catch (...) {
-        glDeleteShader(vertex_shader);
-        throw;
-    }
     program = glCreateProgram();
-    glAttachShader(program, vertex_shader);
-    glAttachShader(program, fragment_shader);
+    const auto attach = [&](GLenum type, const char *source) {
+        const auto shader = model_shader(type, source);
+        glAttachShader(program, shader);
+        glDeleteShader(shader);
+        return shader;
+    };
+    const auto vertex = attach(GL_VERTEX_SHADER, vertex_source);
+    const auto fragment = attach(GL_FRAGMENT_SHADER, fragment_source);
     glLinkProgram(program);
-    glDeleteShader(vertex_shader);
-    glDeleteShader(fragment_shader);
+    glDetachShader(program, vertex);
+    glDetachShader(program, fragment);
     GLint status = 0;
     glGetProgramiv(program, GL_LINK_STATUS, &status);
     if (!status)
@@ -203,21 +214,23 @@ void ModelRenderer::initialize(const IndexedMesh &mesh, bool stereo, const Surfa
                      mesh.indices.data(), GL_STATIC_DRAW);
         count = static_cast<GLsizei>(mesh.indices.size());
     }
-    for (GLuint i = 0; i < 2; ++i) {
+    constexpr struct {
+        GLint count;
+        GLenum type;
+        size_t offset;
+    } attributes_layout[] = {
+        {3, GL_FLOAT, offsetof(Vertex, position)},
+        {3, GL_FLOAT, offsetof(Vertex, normal)},
+        {2, GL_FLOAT, offsetof(Vertex, uv)},
+        {1, GL_UNSIGNED_BYTE, offsetof(Vertex, part)},
+        {1, GL_UNSIGNED_BYTE, offsetof(Vertex, touchpad)},
+    };
+    for (GLuint i = 0; i < std::size(attributes_layout); ++i) {
+        const auto &[components, type, offset] = attributes_layout[i];
         glEnableVertexAttribArray(i);
-        glVertexAttribPointer(i, 3, GL_FLOAT, GL_FALSE, sizeof(Vertex),
-                              reinterpret_cast<void *>(i == 0 ? offsetof(Vertex, position)
-                                                              : offsetof(Vertex, normal)));
+        glVertexAttribPointer(i, components, type, GL_FALSE, sizeof(Vertex),
+                              reinterpret_cast<const void *>(offset));
     }
-    glEnableVertexAttribArray(2);
-    glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, sizeof(Vertex),
-                          reinterpret_cast<void *>(offsetof(Vertex, uv)));
-    glEnableVertexAttribArray(3);
-    glVertexAttribPointer(3, 1, GL_UNSIGNED_BYTE, GL_FALSE, sizeof(Vertex),
-                          reinterpret_cast<void *>(offsetof(Vertex, part)));
-    glEnableVertexAttribArray(4);
-    glVertexAttribPointer(4, 1, GL_UNSIGNED_BYTE, GL_FALSE, sizeof(Vertex),
-                          reinterpret_cast<void *>(offsetof(Vertex, touchpad)));
     glUseProgram(program);
     glUniformMatrix3x2fv(pad_mapping_uniform, buttons.pad_mapping.size(), GL_FALSE,
                          buttons.pad_mapping[0].data());
@@ -232,10 +245,7 @@ void ModelRenderer::initialize(const IndexedMesh &mesh, bool stereo, const Surfa
             glTexImage2D(GL_TEXTURE_2D, 0, i ? GL_RGB8 : GL_SRGB8, appearance->width,
                          appearance->height, 0, GL_RGB, GL_UNSIGNED_BYTE, images[i]->data());
             glGenerateMipmap(GL_TEXTURE_2D);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            texture_sampling(GL_LINEAR_MIPMAP_LINEAR);
             glUniform1i(glGetUniformLocation(program, i ? "normal_map" : "base_color"), i);
         }
         glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
@@ -249,10 +259,7 @@ void ModelRenderer::initialize(const IndexedMesh &mesh, bool stereo, const Surfa
     glBindTexture(GL_TEXTURE_2D, texture);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, stereo ? 2 * Size : Size, Size, 0, GL_RGBA,
                  GL_UNSIGNED_BYTE, nullptr);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    texture_sampling(GL_LINEAR);
     glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
     glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, depth);

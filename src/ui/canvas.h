@@ -66,6 +66,8 @@ class Canvas {
     static void draw_icon(cairo_t *c, cairo_surface_t *artwork, double x, double y, double size);
     static void color(cairo_t *c, uint32_t value);
     static void rectangle(cairo_t *c, double x, double y, double w, double h, uint32_t value);
+    static void chevron(cairo_t *c, double x, double y, double half_width, double rise, double dip,
+                        int direction, uint32_t ink);
     static void rounded_path(cairo_t *c, double x, double y, double w, double h, double radius);
     void text(cairo_t *c, double x, double y, std::string_view value, double size = 26,
               uint32_t ink = Palette::text) const;

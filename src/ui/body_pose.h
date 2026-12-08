@@ -4,15 +4,14 @@
 #include <json-c/json.h>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 namespace ct::ui {
 struct BodyPose {
     double optical_time = 0, position_time = 0, orientation_time = 0;
     Matrix model = identity();
     BodyPose in_standing(const Matrix &raw_to_standing) const {
-        BodyPose result = *this;
-        result.model = multiply(raw_to_standing, model);
-        return result;
+        return {optical_time, position_time, orientation_time, multiply(raw_to_standing, model)};
     }
     bool fresh(double now, double max_age = .05) const {
         return optical_time > 0 && now - optical_time >= -.02 && now - position_time >= -.02 &&
@@ -39,10 +38,7 @@ inline json_object *field(const json_object *object, const char *key) {
 }
 
 inline BodyPose body_pose(const BodyPoseMessage &input, const BodyPose &previous = {}) {
-    BodyPose next;
-    next.optical_time = input.time;
-    next.position_time = input.position_time;
-    next.orientation_time = input.orientation_time;
+    BodyPose next{input.time, input.position_time, input.orientation_time};
     if (!std::isfinite(next.optical_time) || !std::isfinite(next.position_time) ||
         !std::isfinite(next.orientation_time) || next.optical_time <= 0 ||
         next.orientation_time <= 0 || next.position_time <= 0 ||
@@ -57,9 +53,7 @@ inline BodyPose body_pose(const BodyPoseMessage &input, const BodyPose &previous
             throw std::runtime_error("body position outside supported room");
         next.model[12 + i] = static_cast<float>(value);
     }
-    double norm = 0;
-    for (const auto value : input.orientation)
-        norm += value * value;
+    const auto norm = dot(input.orientation, input.orientation);
     if (!std::isfinite(norm) || std::abs(norm - 1) > .001)
         throw std::runtime_error("body quaternion must have unit length");
     const auto &[w, x, y, z] = input.orientation;
@@ -82,7 +76,7 @@ inline void parse_body_pose(const json_object *root, BodyPose &pose) {
     auto operation = field(root, "op");
     if (json_object_get_type(operation) != json_type_string)
         throw std::runtime_error("invalid renderer operation");
-    const std::string op = json_object_get_string(operation);
+    const std::string_view op = json_object_get_string(operation);
     if (op != "native_pose" || json_object_object_length(root) != 6)
         throw std::runtime_error("unsupported renderer command");
     BodyPoseMessage input{};

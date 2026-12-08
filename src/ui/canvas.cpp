@@ -25,9 +25,11 @@ void GlTexture::upload(vr::IVROverlay *api, vr::VROverlayHandle_t handle, cairo_
     const int height = cairo_image_surface_get_height(image);
     const auto pixels = cairo_image_surface_get_data(image);
     glActiveTexture(GL_TEXTURE0);
-    if (!texture_) {
+    const bool allocate = !texture_;
+    if (allocate)
         glGenTextures(1, &texture_);
-        glBindTexture(GL_TEXTURE_2D, texture_);
+    glBindTexture(GL_TEXTURE_2D, texture_);
+    if (allocate) {
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_BGRA, GL_UNSIGNED_BYTE,
@@ -35,7 +37,6 @@ void GlTexture::upload(vr::IVROverlay *api, vr::VROverlayHandle_t handle, cairo_
     } else {
         const auto [x, y, w, h] = dirty.value_or(Rect{0, 0, width, height});
         const int stride = cairo_image_surface_get_stride(image);
-        glBindTexture(GL_TEXTURE_2D, texture_);
         glPixelStorei(GL_UNPACK_ROW_LENGTH, stride / 4);
         glTexSubImage2D(GL_TEXTURE_2D, 0, x, y, w, h, GL_BGRA, GL_UNSIGNED_BYTE,
                         pixels + y * stride + x * 4);
@@ -80,6 +81,15 @@ void Canvas::rectangle(cairo_t *c, double x, double y, double w, double h, uint3
     color(c, value);
     cairo_rectangle(c, x, y, w, h);
     cairo_fill(c);
+}
+void Canvas::chevron(cairo_t *c, double x, double y, double half_width, double rise, double dip,
+                     int direction, uint32_t ink) {
+    color(c, ink);
+    cairo_set_line_width(c, 2.5);
+    cairo_move_to(c, x - half_width, y - rise * direction);
+    cairo_line_to(c, x, y + dip * direction);
+    cairo_line_to(c, x + half_width, y - rise * direction);
+    cairo_stroke(c);
 }
 void Canvas::rounded_path(cairo_t *c, double x, double y, double w, double h, double radius) {
     constexpr double quarter = 1.5707963267948966;
@@ -144,6 +154,9 @@ Canvas::Lines Canvas::wrap(cairo_t *c, std::string_view value, double limit, int
 }
 void Canvas::paint_lines(cairo_t *c, double x, double y, const Lines &lines, double limit,
                          double size, uint32_t ink, double leading) const {
+    if (!lines.count)
+        return;
+    color(c, ink);
     cairo_save(c);
     cairo_rectangle(c, x, y - size - 2, limit, (lines.count - 1) * (size + leading) + size + 12);
     cairo_clip(c);
@@ -158,10 +171,7 @@ void Canvas::paint_lines(cairo_t *c, double x, double y, const Lines &lines, dou
 void Canvas::wrapped(cairo_t *c, double x, double y, std::string_view value, double limit,
                      int lines, double size, uint32_t ink, double leading) const {
     const auto wrapped = wrap(c, value, limit, lines, size, ink);
-    if (wrapped.count) {
-        color(c, ink);
-        paint_lines(c, x, y, wrapped, limit, size, ink, leading);
-    }
+    paint_lines(c, x, y, wrapped, limit, size, ink, leading);
 }
 void Canvas::pair(cairo_t *c, double x, double y, double w, double h, std::string_view title,
                   std::string_view description, double title_size, double description_size,
@@ -186,11 +196,7 @@ void Canvas::pair(cairo_t *c, double x, double y, double w, double h, std::strin
     cairo_rectangle(c, x, y, w, h);
     cairo_clip(c);
     text(c, x - std::min(0., heading.x_bearing), baseline, title, title_size, title_ink);
-    if (lines.count) {
-        color(c, description_ink);
-        paint_lines(c, x, baseline + y_detail, lines, w, description_size, description_ink,
-                    leading);
-    }
+    paint_lines(c, x, baseline + y_detail, lines, w, description_size, description_ink, leading);
     cairo_restore(c);
 }
 } // namespace ct::ui

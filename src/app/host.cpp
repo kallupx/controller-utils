@@ -92,20 +92,25 @@ void NativeApplicationHost::shortcut(const std::string &action) {
         ++system_tap_;
         system_sent_.reset();
         send_system_input(monotonic_time());
-    } else if (action == "recenter")
-        shortcuts().send_action(ShortcutAction::Recenter);
-    else if (action == "passthrough")
-        shortcuts().send_action(ShortcutAction::Passthrough);
-    else if (action == "screenshot")
-        shortcuts().send_action(ShortcutAction::Screenshot);
-    else if (action == "camera_switch") {
+        return;
+    }
+    if (action == "camera_switch") {
         if (!camera_switch_)
             camera_switch_ =
                 children_({(root_ / "controller-utils").string(), "--camera-switch-worker"});
         if (!camera_switch_)
             throw std::runtime_error("Camera shortcut could not start.");
-    } else
-        throw std::invalid_argument("unsupported Frame shortcut");
+        return;
+    }
+    constexpr std::pair<std::string_view, ShortcutAction> native[]{
+        {"recenter", ShortcutAction::Recenter},
+        {"passthrough", ShortcutAction::Passthrough},
+        {"screenshot", ShortcutAction::Screenshot},
+    };
+    for (const auto &[name, value] : native)
+        if (action == name)
+            return shortcuts().send_action(value);
+    throw std::invalid_argument("unsupported Frame shortcut");
 }
 std::optional<std::string> NativeApplicationHost::camera_switch_error(bool enabled) {
     if (!enabled)
@@ -171,10 +176,7 @@ bool NativeApplicationHost::system_input(bool enabled) {
         send_system_input(now);
     for (const auto &event : system_input_->poll()) {
         if (const auto state = std::get_if<FilterState>(&event)) {
-            if (state->active)
-                system_confirmed_ = state->time;
-            else
-                system_confirmed_.reset();
+            system_confirmed_ = state->active ? std::optional(state->time) : std::nullopt;
         } else if (const auto error = std::get_if<FilterError>(&event)) {
             system_confirmed_.reset();
             throw std::runtime_error(error->message);
@@ -197,9 +199,7 @@ void NativeApplicationHost::request_keyboard() {
     }
 }
 std::optional<std::string> NativeApplicationHost::keyboard_error() {
-    if (!keyboard_)
-        return std::nullopt;
-    if (keyboard_->running())
+    if (!keyboard_ || keyboard_->running())
         return std::nullopt;
     auto request = std::move(keyboard_);
     try {
@@ -297,16 +297,12 @@ std::optional<ui::SoftwareUpdate> NativeApplicationHost::update_info(bool automa
     if (!updater_available_)
         return {};
     const auto now = monotonic_time();
-    if (!idle)
-        update_idle_.reset();
-    else if (!update_idle_)
-        update_idle_ = now;
-    if (update_job_)
-        if (const auto status = update_job_->exit_status()) {
-            if (*status != 0)
-                update_error_ = "Couldn’t start the update. Try again later.";
-            update_job_.reset();
-        }
+    update_idle_ = idle ? std::optional(update_idle_.value_or(now)) : std::nullopt;
+    if (const auto status = update_job_ ? update_job_->exit_status() : std::nullopt) {
+        if (*status != 0)
+            update_error_ = "Couldn’t start the update. Try again later.";
+        update_job_.reset();
+    }
     refresh_update_status();
     if (update_state_ == "busy" &&
         std::chrono::system_clock::now() -
@@ -318,12 +314,10 @@ std::optional<ui::SoftwareUpdate> NativeApplicationHost::update_info(bool automa
     }
     const auto &state = update_state_;
     const bool starting = update_job_ || (update_started_ && now - update_started_ < 2);
-    if (automatic && !starting && state != "busy") {
-        if (state == "ready" && update_idle_ && now - *update_idle_ >= 30)
-            update(true);
-        else if (state != "ready" && now >= next_update_check_)
-            update(false);
-    }
+    const bool ready = state == "ready";
+    if (automatic && !starting && state != "busy" &&
+        (ready ? update_idle_ && now - *update_idle_ >= 30 : now >= next_update_check_))
+        update(ready);
     const bool busy = starting || update_job_ || state == "busy";
     return ui::SoftwareUpdate{!update_error_.empty()    ? update_error_
                               : starting || update_job_ ? "Starting update…"

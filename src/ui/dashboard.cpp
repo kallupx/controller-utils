@@ -3,23 +3,80 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
+#include <utility>
 #include <fontconfig/fontconfig.h>
 
 namespace ct::ui {
 namespace {
-std::string_view action_name(Control control) {
-    constexpr std::array names{
-        "toggle",        "recenter",        "acquire",       "smoothing_down", "smoothing_up",
-        "input_toggle",  "steam_shortcuts", "autostart",     "pinned",         "automatic_updates",
-        "check_updates", "apply_update",    "debug_logging", "save_debug_log", "quit"};
-    static_assert(names.size() == size_t(Control::Quit) - size_t(Control::Toggle) + 1);
-    return names.at(size_t(control) - size_t(Control::Toggle));
+constexpr std::array action_names{
+    "toggle",        "recenter",        "acquire",       "smoothing_down", "smoothing_up",
+    "input_toggle",  "steam_shortcuts", "autostart",     "pinned",         "automatic_updates",
+    "check_updates", "apply_update",    "debug_logging", "save_debug_log", "quit"};
+static_assert(action_names.size() == size_t(Control::Quit) - size_t(Control::Toggle) + 1);
+
+template <class T, class U> void sync(bool &dirty, T &current, const U &next) {
+    dirty |= !(current == next);
+    current = next;
+}
+
+using D = Dashboard;
+constexpr D::Button control(Tab page, Control action, int row, const char *label,
+                            int x = D::popup_x, int w = D::picker_width, D::Kind kind = D::Action) {
+    return {x, row + D::control_top, w, D::control_height, page, kind, action, label};
+}
+constexpr D::Button switch_row(Tab page, Control action, int y, const char *title,
+                               const char *description, bool Dashboard::*value = nullptr) {
+    return {D::content_x, y,     D::content_width, D::card_height, page, D::Switch,
+            action,       title, description,      value};
+}
+constexpr D::Button navigation(Tab tab) {
+    const auto index = size_t(tab);
+    return {16,
+            140 + 72 * int(index),
+            224,
+            64,
+            Tab::Fixed,
+            D::Navigation,
+            Control(size_t(Control::TrackingTab) + index),
+            D::pages[index].title};
 }
 
 bool contains(const Dashboard::Button &button, int top, float x, float y) {
     return x >= button.x && x < button.x + button.w && y >= top && y < top + button.h;
 }
 } // namespace
+
+constexpr Dashboard::Button Dashboard::buttons[]{
+    switch_row(Tab::Tracking, Control::Toggle, second_row, "Enable tracking", "",
+               &Dashboard::enabled),
+    control(Tab::Tracking, Control::Recenter, recovery_button_y - control_top, "Realign", inner_x,
+            alignment_w),
+    control(Tab::Tracking, Control::Acquire, recovery_button_y - control_top, "Restart tracking",
+            restart_x, alignment_w),
+    control(Tab::Tracking, Control::SmoothingDown, smoothing_row, "-", 942, control_height, Step),
+    control(Tab::Tracking, Control::SmoothingUp, smoothing_row, "+", inner_right - control_height,
+            control_height, Step),
+    switch_row(Tab::Controls, Control::InputToggle, first_row, "Control Steam UI", "",
+               &Dashboard::input_enabled),
+    switch_row(Tab::Controls, Control::SteamShortcuts, shortcuts_row, "[Steam] shortcuts",
+               "Recenter, take screenshots, and control passthrough.", &Dashboard::steam_shortcuts),
+    switch_row(Tab::App, Control::Autostart, first_row, "Run at startup",
+               "Start Controller Utils automatically with SteamVR.", &Dashboard::autostart),
+    switch_row(Tab::App, Control::Pinned, second_row, "Pin to taskbar",
+               "Keep the controller icon in Steam's bottom bar.", &Dashboard::pinned),
+    switch_row(Tab::App, Control::AutomaticUpdates, automatic_updates_row, "Automatic updates",
+               "Install updates while the Frame is idle."),
+    control(Tab::App, Control::CheckUpdates, version_row, "Check for updates"),
+    control(Tab::App, Control::ApplyUpdate, version_row, "Install update"),
+    switch_row(Tab::App, Control::DebugLogging, debug_logging_row, "Debug logging",
+               "Turn off after reproducing the issue to save a log.", &Dashboard::debug_recording),
+    control(Tab::App, Control::SaveDebugLog, debug_log_row, "Save log"),
+    navigation(Tab::Tracking),
+    navigation(Tab::Controls),
+    navigation(Tab::Bindings),
+    navigation(Tab::App),
+    {976, 740, 200, 44, Tab::Fixed, Action, Control::Quit, "Exit app"},
+};
 
 Dashboard::Dashboard(vr::IVROverlay *overlay, EventSink events, const std::filesystem::path &root)
     : api(overlay), emit(std::move(events)), panel(api), thumbnail(api),
@@ -67,99 +124,79 @@ bool Dashboard::accept(const ct::ui::Command &command) {
         return true;
     }
     if (const auto info = std::get_if<ct::ui::AppInfo>(&command)) {
-        dirty |= app_version != info->version || debug_recording != info->recording ||
-                 debug_available != info->debug_available || debug_busy != info->debug_busy ||
-                 debug_message != info->debug_message;
-        app_version = info->version;
-        debug_recording = info->recording;
-        debug_available = info->debug_available;
-        debug_busy = info->debug_busy;
-        debug_message = info->debug_message;
+        sync(dirty, app_version, info->version);
+        sync(dirty, debug_recording, info->recording);
+        sync(dirty, debug_available, info->debug_available);
+        sync(dirty, debug_busy, info->debug_busy);
+        sync(dirty, debug_message, info->debug_message);
         return true;
     }
     const auto boxed = std::get_if<std::unique_ptr<Status>>(&command);
     if (!boxed || !*boxed)
         return false;
-    const auto &next = *boxed;
-    if (next->gamepad_connected) {
-        dirty |= gamepad_connected != *next->gamepad_connected;
-        gamepad_connected = *next->gamepad_connected;
-    }
-    if (next->status_attention) {
-        dirty |= status_attention != *next->status_attention;
-        status_attention = *next->status_attention;
-    }
-    dirty |= next->message != status || next->enabled != enabled || smoothing != next->smoothing;
-    dirty |= autostart != next->autostart || pinned != next->pinned;
-    if (panel && icon_ready && pinned != next->pinned)
-        check(api->SetOverlayFlag(panel, vr::VROverlayFlags_NoDashboardTab, !next->pinned),
+    const auto &next = **boxed;
+    if (next.gamepad_connected)
+        sync(dirty, gamepad_connected, *next.gamepad_connected);
+    if (next.status_attention)
+        sync(dirty, status_attention, *next.status_attention);
+    if (panel && icon_ready && pinned != next.pinned)
+        check(api->SetOverlayFlag(panel, vr::VROverlayFlags_NoDashboardTab, !next.pinned),
               "taskbar pin");
-    status = next->message;
-    enabled = next->enabled;
-    smoothing = next->smoothing;
-    sync_slider(pointer_angle, next->pointer_angle_deg);
-    sync_slider(trackpad_sensitivity, next->trackpad_sensitivity_percent);
-    dirty |= popup != next->popup;
-    popup = next->popup;
-    autostart = next->autostart;
-    pinned = next->pinned;
-    dirty |= capturing != next->binding_capture;
-    capturing = next->binding_capture;
-    if (capturing || !gamepad_connected || !next->binding_message.empty() ||
-        bindings != next->bindings)
+    sync(dirty, status, next.message);
+    sync(dirty, enabled, next.enabled);
+    sync(dirty, smoothing, next.smoothing);
+    sync_slider(pointer_angle, next.pointer_angle_deg);
+    sync_slider(trackpad_sensitivity, next.trackpad_sensitivity_percent);
+    sync(dirty, popup, next.popup);
+    sync(dirty, autostart, next.autostart);
+    sync(dirty, pinned, next.pinned);
+    sync(dirty, capturing, next.binding_capture);
+    if (capturing || !gamepad_connected || !next.binding_message.empty() ||
+        bindings != next.bindings)
         capture_pending = false;
-    dirty |= bindings != next->bindings || binding_message != next->binding_message;
     const auto old_recovery_height = recovery_extra_height();
-    bindings = next->bindings;
-    if (old_recovery_height != recovery_extra_height()) {
-        scroll[size_t(Tab::Tracking)] =
-            std::min(scroll[size_t(Tab::Tracking)], double(scroll_limit(Tab::Tracking)));
-        if (page == Tab::Tracking) {
-            pressed = Control::None;
-            open_dropdown = Control::None;
-            hovered = hit(mouse_x, mouse_y);
-        }
-    }
-    binding_message = next->binding_message;
-    dirty |= steam_shortcuts != next->steam_shortcuts;
-    steam_shortcuts = next->steam_shortcuts;
-    dirty |= !(update == next->update);
-    const bool reflow = bool(update) != bool(next->update);
-    update = next->update;
-    if (reflow) {
-        scroll[size_t(Tab::App)] =
-            std::min(scroll[size_t(Tab::App)], double(scroll_limit(Tab::App)));
-        if (page == Tab::App) {
-            pressed = Control::None;
-            hovered = hit(mouse_x, mouse_y);
-        }
-    }
+    sync(dirty, bindings, next.bindings);
+    if (old_recovery_height != recovery_extra_height())
+        reflow(Tab::Tracking);
+    sync(dirty, binding_message, next.binding_message);
+    sync(dirty, steam_shortcuts, next.steam_shortcuts);
+    const bool update_layout_changed = bool(update) != bool(next.update);
+    sync(dirty, update, next.update);
+    if (update_layout_changed)
+        reflow(Tab::App);
     return true;
 }
 
 void Dashboard::set_instruction(std::string_view instruction) {
-    dirty |= tracking_instruction != instruction;
-    tracking_instruction = instruction;
+    sync(dirty, tracking_instruction, instruction);
 }
 
 void Dashboard::show_input_state(bool enabled, std::string_view state) {
-    dirty |= input_enabled != enabled || input_state != state;
-    input_enabled = enabled;
-    input_state = state;
+    sync(dirty, input_enabled, enabled);
+    sync(dirty, input_state, state);
 }
 
-int Dashboard::dropdown_y(Control dropdown) const {
-    if (const auto slot = activation_slot(dropdown))
-        return binding_edit_row(*slot) + row_pitch;
-    return layout_y(Tab::Tracking,
-                    dropdown == Control::PopupSize ? popup_size_y : popup_position_y);
+Dashboard::Dropdown Dashboard::dropdown(Control action) const {
+    if (const auto slot = activation_slot(action))
+        return {action, binding_edit_row(*slot) + row_pitch, "Activation",
+                ct::binding_mode_labels.data(), int(ct::binding_mode_labels.size())};
+    auto result = tracking_dropdowns[action != Control::PopupSize];
+    result.row = layout_y(Tab::Tracking, result.row);
+    return result;
 }
 
-int Dashboard::dropdown_count(Control dropdown) const {
-    if (activation_slot(dropdown))
-        return ct::binding_mode_labels.size();
-    return dropdown == Control::PopupSize ? ct::ui::popup_size_labels.size()
-                                          : ct::ui::popup_position_labels.size();
+int Dashboard::dropdown_selection(Control action) const {
+    if (const auto slot = activation_slot(action))
+        return int(ct::displayed_mode(bindings.activation(*editing_binding, *slot))) - 1;
+    return action == Control::PopupSize ? int(popup.size) : int(popup.position);
+}
+
+int Dashboard::dropdown_y(Control action) const {
+    return dropdown(action).row;
+}
+
+int Dashboard::dropdown_count(Control action) const {
+    return dropdown(action).count;
 }
 
 int Dashboard::dropdown_top() const {
@@ -206,46 +243,46 @@ void Dashboard::close_binding_editor() {
 bool Dashboard::binding_action(Control action) {
     if (page != Tab::Bindings)
         return false;
-    if (action == Control::BindingClose) {
+    const auto index = size_t(action);
+    const auto capture = index - size_t(capture_slot.front());
+    const auto clear = index - size_t(clear_slot.front());
+    const auto edit = index - size_t(Control::EditBinding);
+    switch (action) {
+    case Control::BindingClose:
         close_binding_editor();
-    } else if (action == Control::BindingsReset) {
+        break;
+    case Control::BindingsReset:
         confirm_binding_reset = true;
-    } else if (action == Control::BindingsCancelReset || action == Control::BindingsConfirmReset) {
-        if (action == Control::BindingsConfirmReset)
-            emit(ct::ui::BindingEdit{"reset_all", {}});
+        break;
+    case Control::BindingsConfirmReset:
+        emit(ct::ui::BindingEdit{"reset_all", {}});
+        [[fallthrough]];
+    case Control::BindingsCancelReset:
         confirm_binding_reset = false;
-    } else if (editing_binding) {
-        if (action == Control::BindingReset) {
+        break;
+    default:
+        if (!editing_binding && edit < ct::BindingCount) {
+            editing_binding = ct::BindingAction(edit);
+            bindings_scroll = std::exchange(scroll[size_t(Tab::Bindings)], 0);
+            binding_message.clear();
+        } else if (editing_binding && action == Control::BindingReset) {
             emit(ct::ui::BindingEdit{"reset", editing_binding});
-        } else {
-            const auto set = std::find(capture_slot.begin(), capture_slot.end(), action);
-            const auto clear = std::find(clear_slot.begin(), clear_slot.end(), action);
-            if (set != capture_slot.end()) {
-                if (capturing || capture_pending)
-                    cancel_binding_capture();
-                else {
-                    capture_pending = true;
-                    active_slot = size_t(set - capture_slot.begin());
-                    emit(ct::ui::BindingEdit{"capture", editing_binding, active_slot});
-                }
-            } else if (clear != clear_slot.end()) {
+        } else if (editing_binding && capture < ct::BindingSlots) {
+            if (capturing || capture_pending)
                 cancel_binding_capture();
-                emit(ct::ui::BindingEdit{"clear", editing_binding,
-                                         size_t(clear - clear_slot.begin())});
-            } else
-                return false;
-        }
-    } else if (action >= Control::EditBinding &&
-               size_t(action) - size_t(Control::EditBinding) < ct::BindingCount) {
-        editing_binding = ct::BindingAction(size_t(action) - size_t(Control::EditBinding));
-        bindings_scroll = scroll[size_t(Tab::Bindings)];
-        scroll[size_t(Tab::Bindings)] = 0;
-        binding_message.clear();
-    } else
-        return false;
+            else {
+                capture_pending = true;
+                active_slot = capture;
+                emit(ct::ui::BindingEdit{"capture", editing_binding, capture});
+            }
+        } else if (editing_binding && clear < ct::BindingSlots) {
+            cancel_binding_capture();
+            emit(ct::ui::BindingEdit{"clear", editing_binding, clear});
+        } else
+            return false;
+    }
     hovered = Control::None;
-    dirty = true;
-    return true;
+    return dirty = true;
 }
 
 int Dashboard::recovery_extra_height() const {
@@ -259,10 +296,9 @@ int Dashboard::recovery_extra_height() const {
 }
 
 int Dashboard::scroll_limit(Tab tab) const {
-    const int row = tab == Tab::Tracking   ? popup_position_y
-                    : tab == Tab::Controls ? keyboard_row
-                    : tab == Tab::Bindings ? bindings_last_row()
-                                           : debug_log_row;
+    const int row = tab == Tab::Bindings
+                        ? bindings_last_row()
+                        : pages[tab == Tab::Fixed ? size_t(Tab::App) : size_t(tab)].last_row;
     return std::max(0, layout_y(tab, row) + card_height + card_gap - view_bottom);
 }
 
@@ -280,6 +316,21 @@ int Dashboard::layout_y(Tab tab, int y) const {
 
 int Dashboard::button_y(const Button &button) const {
     return layout_y(button.page, button.y);
+}
+
+void Dashboard::reflow(Tab tab) {
+    auto &offset = scroll[size_t(tab)];
+    offset = std::min(offset, double(scroll_limit(tab)));
+    if (page == tab) {
+        pressed = Control::None;
+        if (tab == Tab::Tracking)
+            open_dropdown = Control::None;
+        refresh_hover();
+    }
+}
+
+void Dashboard::refresh_hover() {
+    sync(dirty, hovered, hit(mouse_x, mouse_y));
 }
 
 bool Dashboard::row_visible(int y, int h) const {
@@ -300,38 +351,31 @@ template <class Visit> void Dashboard::visit_buttons(Tab tab, Visit visit) const
     for (const auto &button : buttons)
         if (button.page == tab)
             visit(button);
-    if (page != Tab::Bindings)
+    if (page == Tab::Bindings && tab == Tab::Fixed && editing_binding)
+        visit(back_button);
+    if (page != Tab::Bindings || tab != Tab::Bindings)
         return;
-    if (tab == Tab::Fixed) {
-        if (editing_binding)
-            visit(back_button);
-        return;
-    }
-    if (tab != Tab::Bindings)
-        return;
-    const auto control = [&](int x, int w, int row, Control action, const char *label) {
-        visit(
-            Button{x, row + control_top, w, control_height, Tab::Bindings, Action, action, label});
+    const auto picker = [&](int row, Control action, const char *label) {
+        visit(control(Tab::Bindings, action, row, label));
     };
+    const auto side = [&](int row, Control action, const char *label) {
+        visit(control(Tab::Bindings, action, row, label, popup_x - card_gap - 120, 120));
+    };
+    const int last = bindings_last_row();
     if (editing_binding) {
         for (size_t slot = 0; slot < ct::BindingSlots; ++slot) {
             const int y = binding_edit_row(slot);
-            control(popup_x - card_gap - 120, 120, y, clear_slot[slot], "Clear");
-            control(popup_x, picker_width, y, capture_slot[slot], "Set binding");
+            side(y, clear_slot[slot], "Clear");
+            picker(y, capture_slot[slot], "Set binding");
         }
-        control(popup_x, picker_width, bindings_last_row(), Control::BindingReset, "Reset action");
+        picker(last, Control::BindingReset, "Reset action");
     } else {
         for (size_t i = 0; i < ct::BindingCount; ++i)
-            control(popup_x, picker_width, bindings_row(i),
-                    Control(size_t(Control::EditBinding) + i), "Edit binding");
-        if (confirm_binding_reset) {
-            control(popup_x - card_gap - 120, 120, bindings_last_row(),
-                    Control::BindingsCancelReset, "Cancel");
-            control(popup_x, picker_width, bindings_last_row(), Control::BindingsConfirmReset,
-                    "Reset all");
-        } else
-            control(popup_x, picker_width, bindings_last_row(), Control::BindingsReset,
-                    "Reset all");
+            picker(bindings_row(i), Control(size_t(Control::EditBinding) + i), "Edit binding");
+        if (confirm_binding_reset)
+            side(last, Control::BindingsCancelReset, "Cancel");
+        picker(last, confirm_binding_reset ? Control::BindingsConfirmReset : Control::BindingsReset,
+               "Reset all");
     }
 }
 
@@ -339,23 +383,26 @@ Control Dashboard::hit(float x, float y) const {
     if (!std::isfinite(x) || !std::isfinite(y) || x < 0 || x >= width || y < 0 || y >= height)
         return Control::None;
     const bool in_view = y >= view_top && y < view_bottom && x >= content_x;
-    const float content_y = y + scroll_offset();
+    const int offset = scroll_offset();
+    const float content_y = y + offset;
     if (page == Tab::Bindings && editing_binding && contains(back_button, back_button.y, x, y))
         return Control::BindingClose;
     const bool in_dropdown_column = in_view && x >= popup_x && x < popup_x + popup_w;
-    if (open_dropdown != Control::None && in_dropdown_column && content_y >= dropdown_top() &&
-        content_y < dropdown_top() + dropdown_count(open_dropdown) * popup_item_h)
-        return popup_items[int(content_y - dropdown_top()) / popup_item_h];
     if (in_dropdown_column) {
+        if (open_dropdown != Control::None) {
+            const int top = dropdown_top(),
+                      end = top + dropdown_count(open_dropdown) * popup_item_h;
+            if (content_y >= top && content_y < end)
+                return popup_items[int(content_y - top) / popup_item_h];
+        }
         const auto hits = [&](Control id) {
             const int top = dropdown_y(id) + control_top;
             return content_y >= top && content_y < top + control_height;
         };
-        if (page == Tab::Tracking) {
-            for (auto id : {Control::PopupSize, Control::PopupPosition})
-                if (hits(id))
-                    return id;
-        }
+        if (page == Tab::Tracking)
+            for (const auto &item : tracking_dropdowns)
+                if (hits(item.action))
+                    return item.action;
         if (page == Tab::Bindings && editable_activation() && !capturing && !capture_pending)
             for (auto id : activation_dropdowns)
                 if (hits(id))
@@ -363,10 +410,10 @@ Control Dashboard::hit(float x, float y) const {
     }
     if (open_dropdown != Control::None)
         return Control::PopupDismiss;
-    if (in_view && x >= content_right && scroll_limit(page)) {
-        if (scroll_offset() > 0 && y < view_top + scroll_button_height)
+    if (in_view && x >= content_right) {
+        if (offset > 0 && y < view_top + scroll_button_height)
             return Control::ScrollUp;
-        if (scroll_offset() < scroll_limit(page) && y >= view_bottom - scroll_button_height)
+        if (offset < scroll_limit(page) && y >= view_bottom - scroll_button_height)
             return Control::ScrollDown;
     }
     if (in_view && page == Tab::Controls && x >= slider_start - 14 && x <= slider_end + 14)
@@ -414,10 +461,8 @@ bool Dashboard::available(const Button &button) const {
 void Dashboard::sync_slider(Slider &slider, int value) {
     if (slider.pending == value)
         slider.pending.reset();
-    if ((!slider_drag || slider_drag->slider != &slider) && !slider.pending) {
-        dirty |= slider.value != value;
-        slider.value = value;
-    }
+    if ((!slider_drag || slider_drag->slider != &slider) && !slider.pending)
+        sync(dirty, slider.value, value);
 }
 
 void Dashboard::adjust_slider(float x) {
@@ -428,8 +473,7 @@ void Dashboard::adjust_slider(float x) {
                         (slider_end - slider_start);
     const int steps = (slider.max - slider.min) / slider.step;
     const int value = slider.min + std::lround(ratio * steps) * slider.step;
-    dirty |= slider.value != value;
-    slider.value = value;
+    sync(dirty, slider.value, value);
 }
 
 void Dashboard::finish_slider_drag() {
@@ -461,28 +505,25 @@ bool Dashboard::select_popup(Control action) {
     if (action == Control::PopupSize || action == Control::PopupPosition ||
         activation_slot(action)) {
         open_dropdown = open_dropdown == action ? Control::None : action;
-    } else if (open_dropdown != Control::None) {
-        const auto item = std::find(popup_items.begin(), popup_items.end(), action);
-        const auto index = item - popup_items.begin();
-        if (item != popup_items.end() && index < dropdown_count(open_dropdown)) {
-            if (auto slot = activation_slot(open_dropdown)) {
-                const auto mode = ct::BindingMode(index + 1);
-                emit(ct::ui::BindingEdit{"activation", editing_binding, *slot, mode});
-            } else {
-                auto next = popup;
-                if (open_dropdown == Control::PopupSize)
-                    next.size = ct::ui::PopupSize(index);
+    } else {
+        const auto open = open_dropdown;
+        if (open == Control::None)
+            return false;
+        const auto index = size_t(action) - size_t(popup_items.front());
+        if (index < size_t(dropdown_count(open))) {
+            if (auto slot = activation_slot(open))
+                emit(ct::ui::BindingEdit{"activation", editing_binding, *slot,
+                                         ct::BindingMode(index + 1)});
+            else if (int(index) != dropdown_selection(open)) {
+                if (open == Control::PopupSize)
+                    popup.size = ct::ui::PopupSize(index);
                 else
-                    next.position = ct::ui::PopupPosition(index);
-                if (next != popup) {
-                    popup = next;
-                    emit(ct::ui::PopupChanged{popup});
-                }
+                    popup.position = ct::ui::PopupPosition(index);
+                emit(ct::ui::PopupChanged{popup});
             }
         }
         open_dropdown = Control::None;
-    } else
-        return false;
+    }
     hovered = Control::None;
     dirty = true;
     return true;
@@ -523,24 +564,22 @@ Control Dashboard::pointer(const vr::VREvent_t &event) {
     const MouseSource source{event.trackedDeviceIndex, event.data.mouse.cursorIndex};
     if (slider_drag && slider_drag->source != source)
         return Control::None;
-    if (event.eventType == vr::VREvent_MouseMove) {
-        // OpenVR supplies panel coordinates, the texture flip is not an input transform.
+    const bool move = type == vr::VREvent_MouseMove;
+    const bool down = type == vr::VREvent_MouseButtonDown &&
+                      event.data.mouse.button == vr::VRMouseButton_Left && !slider_drag;
+    if (move || (down && mouse_source != source)) {
+        const auto previous = hovered;
+        // OpenVR supplies panel coordinates, independent of the texture flip.
         mouse_x = event.data.mouse.x;
         mouse_y = event.data.mouse.y;
         mouse_source = source;
-        const auto next = hit(mouse_x, mouse_y);
-        dirty |= next != hovered;
-        hovered = next;
+        hovered = hit(mouse_x, mouse_y);
+        dirty |= move && previous != hovered;
+    }
+    if (move) {
         if (slider_drag)
             adjust_slider(mouse_x);
-    } else if (type == vr::VREvent_MouseButtonDown &&
-               event.data.mouse.button == vr::VRMouseButton_Left && !slider_drag) {
-        if (mouse_source != source) {
-            mouse_x = event.data.mouse.x;
-            mouse_y = event.data.mouse.y;
-            hovered = hit(mouse_x, mouse_y);
-            mouse_source = source;
-        }
+    } else if (down) {
         pressed = hovered;
         dirty |= pressed != Control::None;
         for (auto *slider : {&pointer_angle, &trackpad_sensitivity})
@@ -576,7 +615,7 @@ void Dashboard::events() {
             cancel_pointer();
             dirty = true;
         } else if (action != Control::None && !binding_action(action)) {
-            emit(ct::ui::Action{std::string(action_name(action))});
+            emit(ct::ui::Action{action_names.at(size_t(action) - size_t(Control::Toggle))});
         }
     }
 }
@@ -585,14 +624,10 @@ void Dashboard::card(cairo_t *c, int y, uint32_t ink) const {
     Canvas::rectangle(c, content_x, y, content_width, card_height, ink);
 }
 
-void Dashboard::row(cairo_t *c, int y, const std::string &title, const std::string &description,
-                    int text_width) const {
+void Dashboard::row(cairo_t *c, int y, std::string_view title, std::string_view description,
+                    int text_width, bool focus) const {
     if (!row_visible(y))
         return;
-    bool focus = false;
-    for (const auto &b : buttons)
-        if (b.page == page && button_y(b) == y && b.kind == Switch && available(b))
-            focus = hovered == b.action;
     card(c, y, focus ? Palette::white : Palette::card);
     if (description.empty())
         canvas.centered(c, inner_x, y, text_width, card_height, title, 27,
@@ -603,54 +638,39 @@ void Dashboard::row(cairo_t *c, int y, const std::string &title, const std::stri
                     focus ? Palette::control : Palette::muted);
 }
 
-void Dashboard::paint_dropdown(cairo_t *c, Control dropdown, const char *title, const char *value,
-                               const std::string &description) const {
-    const int y = dropdown_y(dropdown);
+void Dashboard::paint_dropdown(cairo_t *c, Control action, const std::string &description) const {
+    const auto item = dropdown(action);
+    const int y = item.row;
     if (!row_visible(y))
         return;
-    row(c, y, title, description, popup_x - inner_x - padding);
-    const bool focus = hovered == dropdown;
+    row(c, y, item.title, description, popup_x - inner_x - padding);
+    const bool focus = hovered == action, open = open_dropdown == action;
     Canvas::rectangle(c, popup_x, y + control_top, popup_w, control_height,
-                      focus ? Palette::white
-                            : (open_dropdown == dropdown ? Palette::open : Palette::control));
+                      focus  ? Palette::white
+                      : open ? Palette::open
+                             : Palette::control);
     const uint32_t ink = focus ? Palette::background : Palette::text;
-    canvas.centered(c, popup_x + padding, y, popup_w - 2 * padding - 20, card_height, value, 24,
-                    ink, true);
-    const double cx = popup_x + popup_w - padding, cy = y + card_height / 2.;
-    const int direction = open_dropdown == dropdown && dropdown_top() < y ? -1 : 1;
-    Canvas::color(c, ink);
-    cairo_set_line_width(c, 2.5);
-    cairo_move_to(c, cx - 7, cy - 3 * direction);
-    cairo_line_to(c, cx, cy + 4 * direction);
-    cairo_line_to(c, cx + 7, cy - 3 * direction);
-    cairo_stroke(c);
+    canvas.centered(c, popup_x + padding, y, popup_w - 2 * padding - 20, card_height,
+                    item.labels[dropdown_selection(action)], 24, ink, true);
+    Canvas::chevron(c, popup_x + popup_w - padding, y + card_height / 2., 7, 3, 4,
+                    open && dropdown_top() < y ? -1 : 1, ink);
 }
 
 void Dashboard::paint_popup_menu(cairo_t *c) const {
-    const bool size = open_dropdown == Control::PopupSize;
-    const auto activation = activation_slot(open_dropdown);
-    const auto top = dropdown_top();
-    const auto count = dropdown_count(open_dropdown);
+    const auto item = dropdown(open_dropdown);
+    const int top = dropdown_top(), current = dropdown_selection(open_dropdown);
     cairo_save(c);
-    Canvas::rounded_path(c, popup_x, top, popup_w, count * popup_item_h, 8);
+    Canvas::rounded_path(c, popup_x, top, popup_w, item.count * popup_item_h, 8);
     cairo_clip(c);
-    for (int i = 0; i < count; ++i) {
-        const int current =
-            activation
-                ? int(ct::displayed_mode(bindings.activation(*editing_binding, *activation))) - 1
-                : (size ? int(popup.size) : int(popup.position));
-        const bool selected = i == current;
-        const bool focus = hovered == popup_items[i];
+    for (int i = 0; i < item.count; ++i) {
+        const bool selected = i == current, focus = hovered == popup_items[i];
         const int y = top + i * popup_item_h;
         Canvas::rectangle(c, popup_x, y, popup_w, popup_item_h,
                           focus ? Palette::white : (selected ? Palette::control : Palette::card));
         if (selected && !focus)
             Canvas::rectangle(c, popup_x, y, 4, popup_item_h, Palette::accent);
-        canvas.centered(
-            c, popup_x + padding, y, popup_w - 2 * padding, popup_item_h,
-            activation ? ct::binding_mode_labels[i]
-                       : (size ? ct::ui::popup_size_labels[i] : ct::ui::popup_position_labels[i]),
-            23, focus ? Palette::background : Palette::text, true);
+        canvas.centered(c, popup_x + padding, y, popup_w - 2 * padding, popup_item_h,
+                        item.labels[i], 23, focus ? Palette::background : Palette::text, true);
     }
     cairo_restore(c);
 }
@@ -662,7 +682,6 @@ void Dashboard::paint_tracking(cairo_t *c) const {
     canvas.pair(c, inner_x, first_row, content_width - 2 * padding, card_height,
                 status_attention ? "Needs attention" : "Tracking status", tracking_status(), 25, 18,
                 status_attention ? Palette::warning : Palette::text, Palette::secondary, 8, 3, 3);
-    row(c, second_row, "Enable tracking", "");
     const int extra = recovery_extra_height();
     Canvas::rectangle(c, content_x, recovery_row, content_width,
                       recovery_bottom - recovery_row + extra, Palette::card);
@@ -700,9 +719,8 @@ void Dashboard::paint_tracking(cairo_t *c) const {
         "Softens position corrections when the LED returns.", 614);
     canvas.centered(c, 1000, layout_y(page, smoothing_row), 94, card_height,
                     std::to_string(smoothing) + " ms", 22);
-    paint_dropdown(c, Control::PopupSize, "Popup size", ct::ui::popup_size_labels[int(popup.size)]);
-    paint_dropdown(c, Control::PopupPosition, "Popup position",
-                   ct::ui::popup_position_labels[int(popup.position)]);
+    for (const auto &item : tracking_dropdowns)
+        paint_dropdown(c, item.action);
 }
 
 void Dashboard::section_title(cairo_t *c, int y, const char *label) const {
@@ -714,7 +732,8 @@ void Dashboard::section_title(cairo_t *c, int y, const char *label) const {
 void Dashboard::paint_slider(cairo_t *c, const Slider &slider, const std::string &label) const {
     if (!row_visible(slider.row))
         return;
-    const int span = slider_end - slider_start;
+    row(c, slider.row, slider.title, slider.description, 528);
+    constexpr int span = slider_end - slider_start;
     const double knob =
         slider_start + span * double(slider.value - slider.min) / (slider.max - slider.min);
     canvas.centered(c, slider_start, slider.row + 8, span, 38, label, 22);
@@ -728,28 +747,18 @@ void Dashboard::paint_slider(cairo_t *c, const Slider &slider, const std::string
 }
 
 void Dashboard::paint_controls(cairo_t *c) const {
-    const auto toggle = binding_text(ct::BindingAction::Toggle, true);
-    row(c, first_row, "Control Steam UI",
-        input_enabled         ? input_state
-        : toggle == "Unbound" ? "Use this switch to turn on."
-                              : "Use " + toggle + " or this switch to turn on.");
-    row(c, angle_row, "Pointer angle", "Adjusts the aim for the laser and pad cursor.", 528);
     const int degrees = pointer_angle.value;
     const auto angle_label = std::to_string(std::abs(degrees)) + "°" +
                              (degrees < 0   ? " down"
                               : degrees > 0 ? " up"
                                             : "");
     paint_slider(c, pointer_angle, angle_label);
-    row(c, sensitivity_row, "Trackpad sensitivity",
-        "Adjusts cursor speed when swiping the right pad.", 528);
     const int percent = trackpad_sensitivity.value;
     std::string sensitivity_label = std::to_string(percent / 100);
     if (percent % 100)
         sensitivity_label += "." + std::to_string(percent % 100 / 10);
     paint_slider(c, trackpad_sensitivity, sensitivity_label + "×");
     section_title(c, navigation_heading, "Navigation and typing");
-    row(c, shortcuts_row, "[Steam] shortcuts",
-        "Recenter, take screenshots, and control passthrough.");
     card(c, navigation_row);
     const auto tip = [&](int line, const char *label, const char *description) {
         const int y = navigation_row + 9 + 26 * line;
@@ -803,9 +812,7 @@ void Dashboard::paint_bindings(cairo_t *c) const {
                     (mode == ct::Activation::CustomHold && (mask & ct::SteamButton)))
                     help = "release after 1 second and before 4";
                 help[0] = char(std::toupper(static_cast<unsigned char>(help[0])));
-                paint_dropdown(c, activation_dropdowns[slot], "Activation",
-                               ct::binding_mode_labels[size_t(ct::displayed_mode(mode)) - 1],
-                               help + ".");
+                paint_dropdown(c, activation_dropdowns[slot], help + ".");
             }
         }
         row(c, bindings_last_row(), "Restore default",
@@ -828,18 +835,11 @@ void Dashboard::paint_bindings(cairo_t *c) const {
 }
 
 void Dashboard::paint_app(cairo_t *c) const {
-    row(c, first_row, "Run at startup", "Start Controller Utils automatically with SteamVR.");
-    row(c, second_row, "Pin to taskbar", "Keep the controller icon in Steam's bottom bar.");
     section_title(c, updates_heading, "Updates");
     row(c, version_row, "Version " + app_version,
         update ? update->message : "Install a package for your SteamOS channel to update.",
         update ? popup_x - inner_x - padding : 752);
-    if (update)
-        row(c, automatic_updates_row, "Automatic updates",
-            "Install updates while the Frame is idle.");
     section_title(c, layout_y(page, troubleshooting_heading), "Troubleshooting");
-    row(c, layout_y(page, debug_logging_row), "Debug logging",
-        "Turn off after reproducing the issue to save a log.");
     row(c, layout_y(page, debug_log_row), "Debug log",
         debug_message.empty() ? "Debug logs are saved in Downloads." : debug_message,
         popup_x - inner_x - padding);
@@ -849,18 +849,21 @@ void Dashboard::paint_button(cairo_t *c, const Button &b) const {
     if (!button_visible(b))
         return;
     const auto action = b.action;
-    const bool focus = hovered == b.action && available(b);
     const int y = button_y(b);
     if (b.page != Tab::Fixed && !row_visible(y, b.h))
         return;
+    const bool active = available(b), focus = hovered == action && active;
     if (b.kind == Switch) {
-        const bool on = action == Control::Toggle             ? enabled
-                        : action == Control::Autostart        ? autostart
-                        : action == Control::DebugLogging     ? debug_recording
-                        : action == Control::AutomaticUpdates ? update->automatic
-                        : action == Control::Pinned           ? pinned
-                        : action == Control::InputToggle      ? input_enabled
-                                                              : steam_shortcuts;
+        if (action == Control::InputToggle && !input_enabled) {
+            const auto toggle = binding_text(ct::BindingAction::Toggle, true);
+            row(c, y, b.label,
+                toggle == "Unbound" ? "Use this switch to turn on."
+                                    : "Use " + toggle + " or this switch to turn on.",
+                752, focus);
+        } else
+            row(c, y, b.label, action == Control::InputToggle ? input_state : b.description, 752,
+                focus);
+        const bool on = b.value ? this->*b.value : update->automatic;
         const double cy = y + b.h / 2.;
         Canvas::color(c, on ? Palette::accent : Palette::disabled);
         Canvas::rounded_path(c, inner_right - 72, cy - 18, 72, 36, 18);
@@ -885,9 +888,9 @@ void Dashboard::paint_button(cairo_t *c, const Button &b) const {
     const double size = b.kind == Step ? 30 : action == Control::Quit ? 21 : 24;
     const int inset = b.kind == Navigation ? padding : card_gap;
     canvas.centered(c, b.x + inset, y, b.w - 2 * inset, b.h, label, size,
-                    !available(b) ? Palette::disabled
-                    : focus       ? Palette::background
-                                  : Palette::white,
+                    !active ? Palette::disabled
+                    : focus ? Palette::background
+                            : Palette::white,
                     b.kind == Navigation);
 }
 
@@ -903,14 +906,10 @@ void Dashboard::paint_scrollbar(cairo_t *c) const {
     Canvas::rectangle(c, x - 3, rail_top + (span - thumb) * offset / limit, 6, thumb,
                       Palette::disabled);
     const auto arrow = [&](int y, int direction, bool enabled, Control action) {
-        Canvas::color(c, !enabled            ? Palette::control
-                         : hovered == action ? Palette::white
-                                             : Palette::secondary);
-        cairo_set_line_width(c, 2.5);
-        cairo_move_to(c, x - 5, y - 2 * direction);
-        cairo_line_to(c, x, y + 3 * direction);
-        cairo_line_to(c, x + 5, y - 2 * direction);
-        cairo_stroke(c);
+        Canvas::chevron(c, x, y, 5, 2, 3, direction,
+                        !enabled            ? Palette::control
+                        : hovered == action ? Palette::white
+                                            : Palette::secondary);
     };
     arrow(view_top + scroll_button_height / 2, -1, offset > 0, Control::ScrollUp);
     arrow(view_bottom - scroll_button_height / 2, 1, offset < limit, Control::ScrollDown);
@@ -929,33 +928,16 @@ void Dashboard::paint(cairo_t *c) const {
         canvas.text(c, title_x, 66, "Edit binding", 40);
         canvas.text(c, title_x, 101, "Steam Controller shortcuts", 21, Palette::muted);
     } else {
-        canvas.text(c, content_x, 66,
-                    page == Tab::Tracking   ? "Tracking"
-                    : page == Tab::Controls ? "Controls"
-                    : page == Tab::Bindings ? "Bindings"
-                                            : "App",
-                    40);
-        canvas.text(c, content_x, 101,
-                    page == Tab::Tracking
-                        ? "Automatically track your connected Steam Controller"
-                        : (page == Tab::Controls   ? "Navigate Steam and your desktop"
-                           : page == Tab::Bindings ? "Customize Steam Controller shortcuts"
-                                                   : "Startup, updates and troubleshooting"),
-                    21, Palette::muted);
+        const auto &tab = pages[size_t(page)];
+        canvas.text(c, content_x, 66, tab.title, 40);
+        canvas.text(c, content_x, 101, tab.subtitle, 21, Palette::muted);
     }
 
     cairo_save(c);
     cairo_rectangle(c, content_x, view_top, content_width, view_height);
     cairo_clip(c);
     cairo_translate(c, 0, -scroll_offset());
-    if (page == Tab::Tracking)
-        paint_tracking(c);
-    else if (page == Tab::Controls)
-        paint_controls(c);
-    else if (page == Tab::Bindings)
-        paint_bindings(c);
-    else
-        paint_app(c);
+    (this->*pages[size_t(page)].paint)(c);
     visit_buttons(page, [&](const Button &b) { paint_button(c, b); });
     if (open_dropdown != Control::None)
         paint_popup_menu(c);

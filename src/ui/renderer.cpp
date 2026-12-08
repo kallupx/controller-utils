@@ -8,6 +8,15 @@
 
 namespace ct::ui {
 namespace {
+template <class Difference> float squared_distance(Difference delta) {
+    float squared = 0;
+    for (int i = 0; i < 3; ++i) {
+        const float gap = delta(i);
+        squared += gap * gap;
+    }
+    return squared;
+}
+
 struct Overlays {
     Vr &vr;
     OverlayHandle handle;
@@ -34,25 +43,18 @@ struct Overlays {
                             "this stereo quad requires parallel head-space eye axes");
     }
     void hide() {
-        if (visible) {
+        if (visible)
             check(vr.overlay->HideOverlay(handle), "hide");
-        }
         visible = false;
     }
     float quad_height() {
-        vr::HmdMatrix34_t bottom{}, top{};
-        check(vr.overlay->GetTransformForOverlayCoordinates(handle, vr::TrackingUniverseStanding,
-                                                            {.5f, 0}, &bottom),
-              "quad bottom");
-        check(vr.overlay->GetTransformForOverlayCoordinates(handle, vr::TrackingUniverseStanding,
-                                                            {.5f, 1}, &top),
-              "quad top");
-        float squared = 0;
-        for (int i = 0; i < 3; ++i) {
-            const float delta = top.m[i][3] - bottom.m[i][3];
-            squared += delta * delta;
-        }
-        const float result = std::sqrt(squared);
+        vr::HmdMatrix34_t edges[2]{};
+        for (int i = 0; i < 2; ++i)
+            check(vr.overlay->GetTransformForOverlayCoordinates(
+                      handle, vr::TrackingUniverseStanding, {.5f, float(i)}, &edges[i]),
+                  i ? "quad top" : "quad bottom");
+        const auto result =
+            std::sqrt(squared_distance([&](int i) { return edges[1].m[i][3] - edges[0].m[i][3]; }));
         if (!std::isfinite(result) || result < .02f || result > 3.3f)
             throw std::runtime_error("unsupported stereo quad height");
         return result;
@@ -103,9 +105,8 @@ struct Overlays {
                 throw std::runtime_error("stereo quad dimensions did not match the render frustum");
             geometry_checked = true;
         }
-        if (!visible) {
+        if (!visible)
             check(vr.overlay->ShowOverlay(handle), "show");
-        }
         visible = true;
     }
 };
@@ -131,9 +132,13 @@ struct Scene {
           alignment(vr.overlay, dashboard.popup, dashboard.artwork.get(), vr.system) {
         overlays.initialize(pointer.head_from_eye);
         dashboard.initialize();
+        origin = read_origin();
+    }
+    std::optional<Matrix> read_origin() {
         try {
-            origin = matrix(vr.system->GetRawZeroPoseToStandingAbsoluteTrackingPose());
+            return matrix(vr.system->GetRawZeroPoseToStandingAbsoluteTrackingPose());
         } catch (const std::exception &) {
+            return {};
         }
     }
     void accept(const ct::ui::Command &command) {
@@ -195,8 +200,10 @@ struct Scene {
                             active = false;
                             pointer.set_enabled(false);
                             ct::ui::OriginChanged changed;
-                            for (int i = 0; i < 12; ++i)
-                                changed.transform[i] = delta[(i % 4) * 4 + i / 4];
+                            const auto transform = matrix34(delta);
+                            for (int row = 0; row < 3; ++row)
+                                std::copy_n(transform.m[row], 4,
+                                            changed.transform.begin() + row * 4);
                             dashboard.emit(changed);
                         }
                     }
@@ -210,10 +217,7 @@ struct Scene {
         const auto head = vr.head();
         if (!origin && now - last_origin_attempt >= 1) {
             last_origin_attempt = now;
-            try {
-                origin = matrix(vr.system->GetRawZeroPoseToStandingAbsoluteTrackingPose());
-            } catch (const std::exception &) {
-            }
+            origin = read_origin();
         }
         const bool dashboard_visible = vr.overlay->IsDashboardVisible();
         dashboard.events();
@@ -224,11 +228,8 @@ struct Scene {
         const auto display_pose = pose.in_standing(origin.value_or(ct::identity()));
         bool valid = active && origin.has_value() && pose.fresh(now, 1.) && head.has_value();
         if (valid) {
-            float distance = 0;
-            for (int i = 0; i < 3; ++i) {
-                const float delta = display_pose.model[12 + i] - (*head)[12 + i];
-                distance += delta * delta;
-            }
+            const auto distance = squared_distance(
+                [&](int i) { return display_pose.model[12 + i] - (*head)[12 + i]; });
             valid = distance >= .05f * .05f && distance <= 1.5f * 1.5f;
         }
         const auto &input = pointer.controls;
@@ -252,19 +253,18 @@ void initialize_gpu(ModelRenderer &gpu, const std::filesystem::path &path, bool 
         throw std::runtime_error("cannot open the controller mesh");
     auto vertices = read_mesh(source);
     const auto source_hash = mesh_hash(vertices);
-    auto buttons_path = path;
-    buttons_path.replace_extension(".buttons");
-    if (std::filesystem::exists(buttons_path)) {
-        std::ifstream buttons_file(buttons_path, std::ios::binary);
-        gpu.buttons.load(buttons_file, vertices, source_hash);
-    }
+    const auto with_asset = [&](const char *extension, const auto &read) {
+        auto asset = path;
+        asset.replace_extension(extension);
+        if (std::filesystem::exists(asset)) {
+            std::ifstream input(asset, std::ios::binary);
+            read(input);
+        }
+    };
+    with_asset(".buttons", [&](auto &input) { gpu.buttons.load(input, vertices, source_hash); });
     std::optional<Surface> appearance;
-    auto appearance_path = path;
-    appearance_path.replace_extension(".surface");
-    if (std::filesystem::exists(appearance_path)) {
-        std::ifstream appearance_file(appearance_path, std::ios::binary);
-        appearance = read_surface(appearance_file, vertices, source_hash);
-    }
+    with_asset(".surface",
+               [&](auto &input) { appearance = read_surface(input, vertices, source_hash); });
     gpu.initialize(index_mesh(vertices), stereo, appearance ? &*appearance : nullptr);
 }
 

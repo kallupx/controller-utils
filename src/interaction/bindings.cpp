@@ -33,62 +33,61 @@ bool timed_pair(Activation a, Activation b) {
 bool reached(double elapsed, double threshold) {
     return elapsed + TimingTolerance >= threshold;
 }
+struct Mode {
+    std::string_view key;
+    Activation activation;
+};
+constexpr std::array<Mode, 4> modes{{
+    {"default", Activation::Press},
+    {"press", Activation::Press},
+    {"double_tap", Activation::DoubleTap},
+    {"hold", Activation::CustomHold},
+}};
+
+const Mode &mode_info(BindingMode mode) {
+    if (size_t(mode) >= modes.size())
+        throw std::invalid_argument("invalid binding mode");
+    return modes[size_t(mode)];
+}
 } // namespace
 
 std::optional<BindingMode> binding_mode(std::string_view key) {
-    if (key == "press")
-        return BindingMode::Press;
-    if (key == "double_tap")
-        return BindingMode::DoubleTap;
-    if (key == "hold")
-        return BindingMode::Hold;
+    for (size_t i = 1; i < modes.size(); ++i)
+        if (modes[i].key == key)
+            return BindingMode(i);
     return {};
 }
 
 const char *binding_mode_key(BindingMode mode) {
-    switch (mode) {
-    case BindingMode::Press:
-        return "press";
-    case BindingMode::DoubleTap:
-        return "double_tap";
-    case BindingMode::Hold:
-        return "hold";
-    case BindingMode::Default:
-        return "default";
-    }
-    throw std::invalid_argument("invalid binding mode");
+    return mode_info(mode).key.data();
 }
 
 BindingMode displayed_mode(Activation activation) {
-    if (holds(activation))
-        return BindingMode::Hold;
-    return activation == Activation::DoubleTap ? BindingMode::DoubleTap : BindingMode::Press;
+    return holds(activation)                     ? BindingMode::Hold
+           : activation == Activation::DoubleTap ? BindingMode::DoubleTap
+                                                 : BindingMode::Press;
 }
 
 const char *activation_hint(Activation activation) {
     if (short_hold(activation))
         return "hold 1 second, then release";
-    if (activation == Activation::Restart)
+    switch (activation) {
+    case Activation::Restart:
         return "hold 5 seconds";
-    if (activation == Activation::DoubleTap)
+    case Activation::DoubleTap:
         return "tap twice";
-    if (activation == Activation::Tap)
+    case Activation::Tap:
         return "tap";
-    return "press";
+    default:
+        return "press";
+    }
 }
 
 Activation Bindings::activation(BindingAction action, size_t slot) const {
-    switch (modes[binding_index(action)][slot]) {
-    case BindingMode::Press:
-        return Activation::Press;
-    case BindingMode::DoubleTap:
-        return Activation::DoubleTap;
-    case BindingMode::Hold:
-        return Activation::CustomHold;
-    case BindingMode::Default:
-        return BindingDefinitions[binding_index(action)].activation;
-    }
-    throw std::invalid_argument("invalid binding mode");
+    const auto index = binding_index(action);
+    const auto mode = modes[index][slot];
+    return mode == BindingMode::Default ? BindingDefinitions[index].activation
+                                        : mode_info(mode).activation;
 }
 
 bool Bindings::configurable(BindingAction action) const {
@@ -201,18 +200,6 @@ void Bindings::write(json_object *object) const {
     json::set(object, "bindings", std::move(values));
 }
 
-std::string binding_summary(const BindingSlotsForAction &slots) {
-    std::string result;
-    for (auto mask : slots) {
-        if (!mask)
-            continue;
-        if (!result.empty())
-            result += " / ";
-        result += binding_label(mask);
-    }
-    return result.empty() ? "Unbound" : result;
-}
-
 bool valid_binding(BindingAction action, uint32_t buttons) {
     const bool system = action == BindingAction::Keyboard ||
                         binding_index(action) >= binding_index(BindingAction::Dashboard);
@@ -250,7 +237,8 @@ void BindingRouter::configure() {
             const auto mask = bindings_.rows[i][slot];
             const auto action = BindingAction(i);
             if (mask && (valid_binding(action, mask) || action == BindingAction::Toggle))
-                candidates_[count_++] = {i, slot, mask, bindings_.activation(action, slot)};
+                candidates_[count_++] = {i, i * BindingSlots + slot, mask,
+                                         bindings_.activation(action, slot)};
         }
     }
     for (size_t i = 0; i < count_; ++i) {
@@ -272,6 +260,17 @@ void BindingRouter::configure() {
                 entry.supersets = true;
             }
         }
+        const auto mode = entry.mode;
+        entry.exact = entry.action == binding_index(BindingAction::Camera) ||
+                      ((entry.mask & SteamButton) &&
+                       (mode == Activation::Tap || holds(mode) || mode == Activation::DoubleTap));
+        entry.limited_hold = mode == Activation::Hold || (entry.mask & SteamButton);
+        entry.wait_for_release =
+            entry.supersets || entry.double_tap || entry.has_short_hold || entry.long_holds;
+        entry.release_limit =
+            mode == Activation::Press && !entry.double_tap && !entry.has_short_hold
+                ? (entry.long_holds ? LongHold : std::numeric_limits<double>::infinity())
+                : ShortHold;
     }
 }
 
@@ -291,11 +290,9 @@ BindingResult BindingRouter::update(const Bindings &bindings, BindingActions eli
         for (size_t i = 0; i < BindingCount; ++i) {
             if (!reset_all && eligible[i] == eligible_[i])
                 continue;
-            for (size_t slot = 0; slot < BindingSlots; ++slot) {
-                auto &state = presses_[i][slot];
-                state = {};
-                state.blocked = (buttons & bindings.rows[i][slot]) != 0;
-            }
+            for (size_t slot = 0; slot < BindingSlots; ++slot)
+                presses_[i * BindingSlots + slot] = {
+                    {}, {}, {}, bool(buttons & bindings.rows[i][slot])};
         }
         if (reset_all)
             active_count_ = 0;
@@ -313,9 +310,7 @@ BindingResult BindingRouter::update(const Bindings &bindings, BindingActions eli
         return result;
     }
 
-    const auto press = [&](const Candidate &entry) -> Press & {
-        return presses_[entry.action][entry.slot];
-    };
+    const auto press = [&](const Candidate &entry) -> Press & { return presses_[entry.slot]; };
     const auto each = [&](uint64_t slots, auto fn) {
         while (slots) {
             const auto i = size_t(__builtin_ctzll(slots));
@@ -337,23 +332,15 @@ BindingResult BindingRouter::update(const Bindings &bindings, BindingActions eli
         auto &state = press(entry);
         if (entry.subsets & committed)
             state.blocked = true;
-        const auto mode = entry.mode;
-        if ((entry.action == binding_index(BindingAction::Camera) ||
-             (entry.mask & SteamButton &&
-              (mode == Activation::Tap || holds(mode) || mode == Activation::DoubleTap))) &&
-            buttons != entry.mask) {
-            state = {};
-            state.blocked = true;
+        if (entry.exact && buttons != entry.mask) {
+            state = {{}, {}, {}, true};
             committed &= ~(uint64_t(1) << (&entry - candidates_.data()));
         }
     });
     each(down, [&](const Candidate &entry) {
         if (!press(entry).blocked)
-            each(entry.suppressed, [&](const Candidate &other) {
-                auto &state = press(other);
-                state = {};
-                state.blocked = true;
-            });
+            each(entry.suppressed,
+                 [&](const Candidate &other) { press(other) = {{}, {}, {}, true}; });
     });
 
     // A five-second action can win between the final down report and release.
@@ -373,10 +360,6 @@ BindingResult BindingRouter::update(const Bindings &bindings, BindingActions eli
             return;
         }
         const auto mode = entry.mode;
-        const bool supersets = entry.supersets, double_tap = entry.double_tap,
-                   has_short_hold = entry.has_short_hold, has_long_hold = entry.long_holds != 0;
-        const bool wait_for_release = supersets || double_tap || has_short_hold || has_long_hold;
-        const bool limited_hold = mode == Activation::Hold || (entry.mask & SteamButton);
         const bool long_won = (entry.long_holds & long_winners) != 0;
         const auto fire = [&] { result.fired.set(entry.action); };
         if (state.tap && now - *state.tap > TapGap + TimingTolerance) {
@@ -398,11 +381,11 @@ BindingResult BindingRouter::update(const Bindings &bindings, BindingActions eli
                 state.committed = false;
             }
             const double held = now - *state.since;
-            if (mode == Activation::Level && (!supersets || reached(held, .18))) {
+            if (mode == Activation::Level && (!entry.supersets || reached(held, .18))) {
                 hold_level();
                 state.committed = true;
             }
-            if (!state.committed && ((mode == Activation::Press && !wait_for_release) ||
+            if (!state.committed && ((mode == Activation::Press && !entry.wait_for_release) ||
                                      (mode == Activation::Restart && long_won))) {
                 fire();
                 state.committed = true;
@@ -410,20 +393,21 @@ BindingResult BindingRouter::update(const Bindings &bindings, BindingActions eli
             if (holds(mode) && !long_won) {
                 const auto action = BindingAction(entry.action);
                 if (action == BindingAction::Realign &&
-                    !(has_long_hold && reached(held, ShortHold)))
+                    !(entry.long_holds && reached(held, ShortHold)))
                     result.realign = std::clamp(held / ShortHold, 0., 1.);
                 if (action == BindingAction::Restart &&
-                    (mode != Activation::Restart || !has_short_hold || reached(held, ShortHold))) {
+                    (mode != Activation::Restart || !entry.has_short_hold ||
+                     reached(held, ShortHold))) {
                     result.restart_on_release = short_hold(mode);
                     const double progress =
                         mode == Activation::Restart
-                            ? (has_short_hold ? (held - ShortHold) / (LongHold - ShortHold)
-                                              : held / LongHold)
+                            ? (entry.has_short_hold ? (held - ShortHold) / (LongHold - ShortHold)
+                                                    : held / LongHold)
                             : held / ShortHold;
                     result.restart = std::clamp(progress, 0., 1.);
                 }
                 if (action == BindingAction::Recenter && reached(held, .5) &&
-                    (!limited_hold || !reached(held, 4)))
+                    (!entry.limited_hold || !reached(held, 4)))
                     result.recenter = std::min(held / ShortHold, 1.);
             }
             return;
@@ -444,19 +428,15 @@ BindingResult BindingRouter::update(const Bindings &bindings, BindingActions eli
         if (mode == Activation::Restart && long_won && !state.committed)
             fire();
         if (short_hold(mode) && reached(held, ShortHold) && !long_won &&
-            (!limited_hold || !reached(held, 4)))
+            (!entry.limited_hold || !reached(held, 4)))
             fire();
         if (short_press(mode) || mode == Activation::DoubleTap) {
-            const double limit =
-                mode == Activation::Press && !double_tap && !has_short_hold
-                    ? (has_long_hold ? LongHold : std::numeric_limits<double>::infinity())
-                    : ShortHold;
-            if (!state.committed && !long_won && !reached(held, limit)) {
+            if (!state.committed && !long_won && !reached(held, entry.release_limit)) {
                 if (state.second) {
                     if (mode == Activation::DoubleTap)
                         fire();
                     state.tap.reset();
-                } else if (short_press(mode) && !double_tap)
+                } else if (short_press(mode) && !entry.double_tap)
                     fire();
                 else
                     state.tap = now;

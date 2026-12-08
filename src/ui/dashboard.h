@@ -58,7 +58,6 @@ struct Dashboard {
     static constexpr int width = 1200, height = 800;
     static constexpr int padding = 24, content_x = 256 + padding, content_right = width - padding;
     static constexpr int content_width = content_right - content_x;
-    // Use Motion Smoothing's card, spacing and control dimensions on each tab.
     static constexpr int card_height = 96, card_gap = 12, row_pitch = card_height + card_gap;
     static constexpr int view_top = 136, footer_y = 724, view_bottom = footer_y - card_gap;
     static constexpr int view_height = view_bottom - view_top, control_height = 58;
@@ -115,13 +114,22 @@ struct Dashboard {
     struct Slider {
         Control action;
         int row, min, max, step, value;
+        const char *title, *description;
         std::optional<int> pending = {};
     };
-    Slider pointer_angle{Control::PointerAngle, angle_row, ct::MinPointerAngle,
-                         ct::MaxPointerAngle,   1,         ct::DefaultPointerAngle};
-    Slider trackpad_sensitivity{Control::TrackpadSensitivity, sensitivity_row,
-                                ct::MinTrackpadSensitivity,   ct::MaxTrackpadSensitivity,
-                                ct::TrackpadSensitivityStep,  ct::DefaultTrackpadSensitivity};
+    Slider pointer_angle{Control::PointerAngle,
+                         angle_row,
+                         ct::MinPointerAngle,
+                         ct::MaxPointerAngle,
+                         1,
+                         ct::DefaultPointerAngle,
+                         "Pointer angle",
+                         "Adjusts the aim for the laser and pad cursor."};
+    Slider trackpad_sensitivity{
+        Control::TrackpadSensitivity, sensitivity_row,
+        ct::MinTrackpadSensitivity,   ct::MaxTrackpadSensitivity,
+        ct::TrackpadSensitivityStep,  ct::DefaultTrackpadSensitivity,
+        "Trackpad sensitivity",       "Adjusts cursor speed when swiping the right pad."};
     ct::ui::PopupSettings popup;
     Control open_dropdown = Control::None;
     float mouse_x = 0, mouse_y = 0;
@@ -152,40 +160,26 @@ struct Dashboard {
         Kind kind;
         Control action;
         const char *label;
+        const char *description = "";
+        bool Dashboard::*value = nullptr;
     };
-    static constexpr Button buttons[] = {
-        {content_x, second_row, content_width, card_height, Tab::Tracking, Switch, Control::Toggle,
-         ""},
-        {inner_x, recovery_button_y, alignment_w, control_height, Tab::Tracking, Action,
-         Control::Recenter, "Realign"},
-        {restart_x, recovery_button_y, alignment_w, control_height, Tab::Tracking, Action,
-         Control::Acquire, "Restart tracking"},
-        {942, smoothing_row + control_top, control_height, control_height, Tab::Tracking, Step,
-         Control::SmoothingDown, "-"},
-        {inner_right - control_height, smoothing_row + control_top, control_height, control_height,
-         Tab::Tracking, Step, Control::SmoothingUp, "+"},
-        {content_x, first_row, content_width, card_height, Tab::Controls, Switch,
-         Control::InputToggle, ""},
-        {content_x, shortcuts_row, content_width, card_height, Tab::Controls, Switch,
-         Control::SteamShortcuts, ""},
-        {content_x, first_row, content_width, card_height, Tab::App, Switch, Control::Autostart,
-         ""},
-        {content_x, second_row, content_width, card_height, Tab::App, Switch, Control::Pinned, ""},
-        {content_x, automatic_updates_row, content_width, card_height, Tab::App, Switch,
-         Control::AutomaticUpdates, ""},
-        {popup_x, version_row + control_top, picker_width, control_height, Tab::App, Action,
-         Control::CheckUpdates, "Check for updates"},
-        {popup_x, version_row + control_top, picker_width, control_height, Tab::App, Action,
-         Control::ApplyUpdate, "Install update"},
-        {content_x, debug_logging_row, content_width, card_height, Tab::App, Switch,
-         Control::DebugLogging, ""},
-        {popup_x, debug_log_row + control_top, picker_width, control_height, Tab::App, Action,
-         Control::SaveDebugLog, "Save log"},
-        {16, 140, 224, 64, Tab::Fixed, Navigation, Control::TrackingTab, "Tracking"},
-        {16, 212, 224, 64, Tab::Fixed, Navigation, Control::ControlsTab, "Controls"},
-        {16, 284, 224, 64, Tab::Fixed, Navigation, Control::BindingsTab, "Bindings"},
-        {16, 356, 224, 64, Tab::Fixed, Navigation, Control::AppTab, "App"},
-        {976, 740, 200, 44, Tab::Fixed, Action, Control::Quit, "Exit app"}};
+    struct Page {
+        const char *title, *subtitle;
+        int last_row;
+        void (Dashboard::*paint)(cairo_t *) const;
+    };
+    void paint_tracking(cairo_t *c) const;
+    void paint_controls(cairo_t *c) const;
+    void paint_bindings(cairo_t *c) const;
+    void paint_app(cairo_t *c) const;
+    static constexpr Page pages[]{
+        {"Tracking", "Automatically track your connected Steam Controller", popup_position_y,
+         &Dashboard::paint_tracking},
+        {"Controls", "Navigate Steam and your desktop", keyboard_row, &Dashboard::paint_controls},
+        {"Bindings", "Customize Steam Controller shortcuts", 0, &Dashboard::paint_bindings},
+        {"App", "Startup, updates and troubleshooting", debug_log_row, &Dashboard::paint_app},
+    };
+    static const Button buttons[19];
     explicit Dashboard(vr::IVROverlay *overlay, EventSink events,
                        const std::filesystem::path &root = {});
     void initialize();
@@ -195,6 +189,21 @@ struct Dashboard {
     const std::string &tracking_status() const {
         return status_attention || tracking_instruction.empty() ? status : tracking_instruction;
     }
+    struct Dropdown {
+        Control action;
+        int row;
+        const char *title;
+        const char *const *labels;
+        int count;
+    };
+    static constexpr Dropdown tracking_dropdowns[]{
+        {Control::PopupSize, popup_size_y, "Popup size", popup_size_labels.data(),
+         int(popup_size_labels.size())},
+        {Control::PopupPosition, popup_position_y, "Popup position", popup_position_labels.data(),
+         int(popup_position_labels.size())},
+    };
+    Dropdown dropdown(Control action) const;
+    int dropdown_selection(Control action) const;
     int dropdown_y(Control dropdown) const;
     int dropdown_count(Control dropdown) const;
     int dropdown_top() const;
@@ -228,10 +237,19 @@ struct Dashboard {
         return y;
     }
     int bindings_last_row() const;
-    static constexpr Button back_button{back_binding_x,        back_binding_y,    back_binding_w,
-                                        control_height,        Tab::Fixed,        Action,
-                                        Control::BindingClose, "Back to Bindings"};
+    static constexpr Button back_button{back_binding_x,
+                                        back_binding_y,
+                                        back_binding_w,
+                                        control_height,
+                                        Tab::Fixed,
+                                        Action,
+                                        Control::BindingClose,
+                                        "Back to Bindings",
+                                        "",
+                                        nullptr};
     template <class Visit> void visit_buttons(Tab tab, Visit visit) const;
+    void refresh_hover();
+    void reflow(Tab tab);
     void cancel_binding_capture();
     void close_binding_editor();
     bool binding_action(Control action);
@@ -253,18 +271,13 @@ struct Dashboard {
     Control pointer(const vr::VREvent_t &event);
     void events();
     void card(cairo_t *c, int y, uint32_t ink = Palette::card) const;
-    void row(cairo_t *c, int y, const std::string &title, const std::string &description,
-             int text_width = 752) const;
-    void paint_dropdown(cairo_t *c, Control dropdown, const char *title, const char *value,
-                        const std::string &description = {}) const;
+    void row(cairo_t *c, int y, std::string_view title, std::string_view description,
+             int text_width = 752, bool focus = false) const;
+    void paint_dropdown(cairo_t *c, Control action, const std::string &description = {}) const;
     void paint_popup_menu(cairo_t *c) const;
-    void paint_tracking(cairo_t *c) const;
     void section_title(cairo_t *c, int y, const char *label) const;
     void paint_slider(cairo_t *c, const Slider &slider, const std::string &label) const;
-    void paint_controls(cairo_t *c) const;
     std::string binding_text(ct::BindingAction action, bool include_activation = false) const;
-    void paint_bindings(cairo_t *c) const;
-    void paint_app(cairo_t *c) const;
     void paint_button(cairo_t *c, const Button &b) const;
     void paint_scrollbar(cairo_t *c) const;
     void paint(cairo_t *c) const;

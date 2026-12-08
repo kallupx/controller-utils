@@ -68,19 +68,16 @@ AlignmentOverlay::Card AlignmentOverlay::selected_card() const {
 }
 
 AlignmentOverlay::Shape AlignmentOverlay::dimensions(Card selected) {
-    switch (selected) {
-    case Card::Pill:
-        return {312, 92, 46};
-    case Card::Guide:
-        return {786, 148, 28};
-    case Card::Error:
-        return {738, 148, 28};
-    case Card::Medium:
-        return {930, 212, 20};
-    case Card::Large:
-        return {width, height, 20};
-    }
-    throw std::logic_error("invalid tracking popup card");
+    constexpr std::array<Shape, 5> sizes{{
+        {312, 92, 46},
+        {786, 148, 28},
+        {738, 148, 28},
+        {930, 212, 20},
+        {width, height, 20},
+    }};
+    if (size_t(selected) >= sizes.size())
+        throw std::logic_error("invalid tracking popup card");
+    return sizes[size_t(selected)];
 }
 
 AlignmentOverlay::ViewBounds AlignmentOverlay::visible_bounds(vr::IVRSystem *system) {
@@ -171,18 +168,14 @@ bool AlignmentOverlay::spinning() const {
 }
 
 const char *AlignmentOverlay::title() const {
-    if (state == "ready")
-        return "Gamepad ready";
-    if (state == "error")
-        return "Gamepad tracking needs attention";
-    if (state == "connecting")
-        return "Connecting gamepad";
-    if (state == "palm")
-        return "Finding your gamepad";
-    if (state == "realign")
-        return "Set gamepad heading";
-    if (state == "restart")
-        return "Keep holding to restart";
+    constexpr std::pair<std::string_view, const char *> labels[]{
+        {"ready", "Gamepad ready"},           {"error", "Gamepad tracking needs attention"},
+        {"connecting", "Connecting gamepad"}, {"palm", "Finding your gamepad"},
+        {"realign", "Set gamepad heading"},   {"restart", "Keep holding to restart"},
+    };
+    for (const auto &[phase, title] : labels)
+        if (state == phase)
+            return title;
     return "Aligning your gamepad";
 }
 
@@ -207,20 +200,25 @@ void AlignmentOverlay::paint_text(cairo_t *c, Card selected, uint32_t accent) co
         canvas.wrapped(c, 126, 91, message, 634, 2, 23, Palette::secondary);
         return;
     }
-    const bool large = selected == Card::Large;
-    const double x = large ? 184 : 158;
-    canvas.text(c, x, large ? 39 : 34, "STEAM CONTROLLER", large ? 18 : 17, Palette::muted);
-    canvas.text(c, x, large ? 84 : 73, title(), large ? 32 : 30);
-    canvas.wrapped(c, x, large ? 126 : 111, message, large ? 875 : 746, 2, large ? 23 : 22,
+    constexpr struct {
+        int x, caption_y, title_y, body_y, body_width, caption_size, title_size, body_size, step_y,
+            step_pitch;
+    } layouts[] = {{158, 34, 73, 111, 746, 17, 30, 22, 184, 188},
+                   {184, 39, 84, 126, 875, 18, 32, 23, 210, 220}};
+    const auto &layout = layouts[selected == Card::Large];
+    canvas.text(c, layout.x, layout.caption_y, "STEAM CONTROLLER", layout.caption_size,
+                Palette::muted);
+    canvas.text(c, layout.x, layout.title_y, title(), layout.title_size);
+    canvas.wrapped(c, layout.x, layout.body_y, message, layout.body_width, 2, layout.body_size,
                    Palette::secondary);
     const int step = state == "ready" ? 4 : state == "palm" ? 2 : 0;
     const char *labels[] = {"Connect", "Motion", "Palm + LED", "Aligned"};
     for (int i = 0; i < 4; ++i) {
-        const double left = x + 6 + i * (large ? 220 : 188), y = large ? 210 : 184;
+        const double left = layout.x + 6 + i * layout.step_pitch, y = layout.step_y;
         Canvas::color(c, i < step ? accent : Palette::control);
         cairo_arc(c, left, y, 4, 0, 6.283185307);
         cairo_fill(c);
-        canvas.text(c, left + 14, y + 7, labels[i], large ? 18 : 17,
+        canvas.text(c, left + 14, y + 7, labels[i], layout.caption_size,
                     i < step ? Palette::text : Palette::muted);
     }
 }
@@ -243,16 +241,15 @@ Rect AlignmentOverlay::spinner_bounds(const Frame &frame, double before, double 
     // The arc changes where its two ends sweep. Bound both sweeps and the stroke fringe.
     const double middle = std::fmod((before + now) / 2 * spinner_speed, circle);
     const double margin = 4 + spinner.ring * (now - before) * spinner_speed / 2;
-    const double x0 = cx + spinner.ring * std::cos(middle);
-    const double x1 = cx + spinner.ring * std::cos(middle + spinner_span);
-    const double y0 = cy + spinner.ring * std::sin(middle);
-    const double y1 = cy + spinner.ring * std::sin(middle + spinner_span);
-    const int left = std::max(0, int(std::floor(std::max(cx - radius, std::min(x0, x1) - margin))));
-    const int top = std::max(0, int(std::floor(std::max(cy - radius, std::min(y0, y1) - margin))));
-    const int right =
-        std::min(width, int(std::ceil(std::min(cx + radius, std::max(x0, x1) + margin))));
-    const int bottom =
-        std::min(height, int(std::ceil(std::min(cy + radius, std::max(y0, y1) + margin))));
+    const auto span = [&](double center, double (*axis)(double), int limit) {
+        const double a = center + spinner.ring * axis(middle);
+        const double b = center + spinner.ring * axis(middle + spinner_span);
+        return std::pair{
+            std::max(0, int(std::floor(std::max(center - radius, std::min(a, b) - margin)))),
+            std::min(limit, int(std::ceil(std::min(center + radius, std::max(a, b) + margin))))};
+    };
+    const auto [left, right] = span(cx, std::cos, width);
+    const auto [top, bottom] = span(cy, std::sin, height);
     return {left, top, right - left, bottom - top};
 }
 
@@ -309,13 +306,9 @@ void AlignmentOverlay::paint(cairo_t *c, const Frame &frame, double now,
         cairo_restore(c);
     }
 
-    if (dirty_rect) {
-        cairo_restore(c);
-        return;
-    }
-    if (previous_card == card || frame.blend >= 1)
+    if (!dirty_rect && (previous_card == card || frame.blend >= 1))
         paint_text(c, card, accent);
-    else {
+    else if (!dirty_rect) {
         const auto fade = [&](Card style, double alpha) {
             if (alpha <= 0)
                 return;
