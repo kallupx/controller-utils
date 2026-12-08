@@ -128,6 +128,10 @@ class PalmProcess {
   public:
     PalmProcess(const fs::path &optical, Debug &debug)
         : program_((optical / "frame_palm_inference").string()), debug_(debug) {}
+    ~PalmProcess() {
+        interrupt();
+        close();
+    }
     void enable() {
         const std::lock_guard lock(mutex_);
         stopped_ = false;
@@ -145,6 +149,7 @@ class PalmProcess {
         }
     }
     void close() {
+        const std::lock_guard lock(mutex_);
         channel_.reset();
     }
     PalmFeatures infer(const PalmCrops &crops) {
@@ -165,8 +170,11 @@ class PalmProcess {
                                        : read(fd, const_cast<char *>(pos), size);
                 if (n < 0 && errno == EINTR)
                     continue;
-                if (n <= 0)
+                if (n <= 0) {
+                    interrupt();
+                    close();
                     throw std::runtime_error("Palm inference stopped before both results arrived");
+                }
                 pos += n;
                 size -= n;
             }
@@ -441,7 +449,8 @@ void run(std::string_view headset, const fs::path &optical, Debug &debug) {
                 else if (op == "dark")
                     dark = number(field(msg.get(), "time"));
                 else if (op != "sample" && op != "lit" && op != "reacquire" &&
-                         op != "request_ready")
+                         op != "request_ready" && op != "resume" && op != "aligned" &&
+                         op != "check_resume")
                     throw std::invalid_argument("Unknown session message");
                 heartbeat = monotonic_time();
             }
