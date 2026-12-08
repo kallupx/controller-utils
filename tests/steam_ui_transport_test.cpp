@@ -3,29 +3,10 @@
 #include "steamvr/steam_ui_transport.h"
 #include <arpa/inet.h>
 #include <chrono>
-#include <curl/curl.h>
 #include <openssl/evp.h>
 #include <string_view>
 #include <sys/socket.h>
 #include <thread>
-
-extern "C" CURLcode __real_curl_easy_perform(CURL *);
-extern "C" CURLcode __wrap_curl_easy_perform(CURL *curl) {
-    if (!ct::test::debugger_port)
-        return __real_curl_easy_perform(curl);
-    // Keep the advertised Steam endpoint intact while redirecting discovery to the test listener.
-    const auto address = "127.0.0.1:8080:127.0.0.1:" + std::to_string(ct::test::debugger_port);
-    const std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)> routes(
-        curl_slist_append(nullptr, address.c_str()), curl_slist_free_all);
-    if (!routes)
-        return CURLE_OUT_OF_MEMORY;
-    if (const auto error = curl_easy_setopt(curl, CURLOPT_CONNECT_TO, routes.get());
-        error != CURLE_OK)
-        return error;
-    const auto result = __real_curl_easy_perform(curl);
-    curl_easy_setopt(curl, CURLOPT_CONNECT_TO, nullptr);
-    return result;
-}
 
 namespace {
 using ct::FileDescriptor;
@@ -42,7 +23,12 @@ enum class Mode {
     Oversized,
     StalledReply,
     StalledHandshake,
-    External
+    External,
+    Reload,
+    HttpFailure,
+    OversizedHttp,
+    StalledHttp,
+    InvalidUtf8
 };
 
 void timeout(int fd) {
@@ -120,7 +106,7 @@ void peer_closed(int fd) {
     CHECK(recv(fd, &byte, 1, 0) == 0);
 }
 
-void serve(int listener, Mode mode, unsigned connections, unsigned requests) {
+void serve(int listener, uint16_t port, Mode mode, unsigned connections, unsigned requests) {
     const auto accept_client = [&] {
         FileDescriptor client(accept4(listener, nullptr, nullptr, SOCK_CLOEXEC));
         CHECK(client);
@@ -130,15 +116,31 @@ void serve(int listener, Mode mode, unsigned connections, unsigned requests) {
     for (unsigned i = 0; i < connections; ++i) {
         {
             auto client = accept_client();
-            CHECK(http_request(client.get()).find("GET /json/list HTTP/1.1\r\n") == 0);
+            const auto http = http_request(client.get());
+            CHECK(http.find("GET /json/list HTTP/1.1\r\n") == 0);
+            CHECK(http.find("\r\nHost: 127.0.0.1:" + std::to_string(port) + "\r\n") !=
+                  std::string::npos);
+            if (mode == Mode::StalledHttp) {
+                peer_closed(client.get());
+                return;
+            }
+            if (mode == Mode::OversizedHttp) {
+                write_all(client.get(), "HTTP/1.1 200 OK\r\nContent-Length: 1048577\r\n\r\n");
+                peer_closed(client.get());
+                return;
+            }
             const auto hostname = mode == Mode::External ? "example.com" : "localhost";
-            const std::string body =
+            std::string body =
                 R"([{"title":"SharedJSContext","url":"https://steamloopback.host/shared","webSocketDebuggerUrl":"ws://)" +
-                std::string(hostname) + R"(:8080/devtools/page/TEST1234"}])";
-            write_all(client.get(), "HTTP/1.1 200 OK\r\nContent-Length: " +
+                std::string(hostname) + ":" + std::to_string(port) +
+                R"(/devtools/page/TEST1234"}])";
+            if (mode == Mode::InvalidUtf8)
+                body.insert(body.find("/shared") + 1, 1, char(0xff));
+            const std::string status = mode == Mode::HttpFailure ? "302 Found" : "200 OK";
+            write_all(client.get(), "HTTP/1.1 " + status + "\r\nContent-Length: " +
                                         std::to_string(body.size()) + "\r\n\r\n" + body);
         }
-        if (mode == Mode::External)
+        if (mode == Mode::External || mode == Mode::HttpFailure || mode == Mode::InvalidUtf8)
             return;
 
         const auto client = accept_client();
@@ -159,7 +161,8 @@ void serve(int listener, Mode mode, unsigned connections, unsigned requests) {
             return;
         }
 
-        for (unsigned id = 1; id <= requests; ++id) {
+        const unsigned calls = requests + (mode == Mode::Reload);
+        for (unsigned id = 1; id <= calls; ++id) {
             auto [type, message] = client_frame(fd);
             CHECK_EQ(type & 0x7fu, 1u);
             while (!(type & 0x80u)) {
@@ -172,6 +175,19 @@ void serve(int listener, Mode mode, unsigned connections, unsigned requests) {
             const auto request = j::parse(message);
             CHECK_EQ(j::integer(j::field(request.get(), "id")), id);
             CHECK_EQ(j::string(j::field(request.get(), "method")), "Runtime.evaluate");
+            if (mode == Mode::Reload) {
+                const auto params = j::field(request.get(), "params");
+                const auto expression = j::string(j::field(params, "expression"));
+                if (id == 1 || id == 4) {
+                    CHECK(message.size() > 10000);
+                    CHECK(expression.find("function controllerutilsInputFilterV2") !=
+                          std::string::npos);
+                } else {
+                    CHECK(message.size() < 1024);
+                    CHECK(expression.find("globalThis.__ctFilter(") != std::string::npos);
+                    CHECK(expression.find(R"({"__ct_missing":true})") != std::string::npos);
+                }
+            }
             if (mode == Mode::StalledReply) {
                 peer_closed(fd);
                 return;
@@ -183,11 +199,13 @@ void serve(int listener, Mode mode, unsigned connections, unsigned requests) {
                 return;
             }
 
-            std::string value = R"({"active":true,"serial":"TEST1234","index":3)";
+            std::string value = mode == Mode::Reload && id == 3
+                                    ? R"({"__ct_missing":true})"
+                                    : R"({"active":true,"serial":"TEST1234","index":3})";
             if (mode == Mode::Large)
-                value += ",\"padding\":\"" + std::string(70000, 'x') + '"';
+                value.insert(value.size() - 1, ",\"padding\":\"" + std::string(70000, 'x') + '"');
             const auto reply = "{\"id\":" + std::to_string(id) +
-                               R"(,"result":{"result":{"value":)" + value + "}}}}";
+                               R"(,"result":{"result":{"value":)" + value + "}}}";
             if (mode == Mode::Fragmented) {
                 write_all(fd, frame(0x81, R"({"method":"notification"})") +
                                   frame(0x01, reply.substr(0, 20)) + frame(0x89, "ping") +
@@ -205,7 +223,6 @@ void serve(int listener, Mode mode, unsigned connections, unsigned requests) {
 
 void run_transport(Mode mode, unsigned connections, unsigned requests,
                    const char *error = nullptr) {
-    using ct::test::debugger_port;
     const auto before = ct::test::fd_count();
     {
         const FileDescriptor listener(socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0));
@@ -219,12 +236,12 @@ void run_transport(Mode mode, unsigned connections, unsigned requests,
         CHECK(listen(listener.get(), 1) == 0);
         socklen_t size = sizeof(endpoint);
         CHECK(getsockname(listener.get(), reinterpret_cast<sockaddr *>(&endpoint), &size) == 0);
-        debugger_port = ntohs(endpoint.sin_port);
+        const auto port = ntohs(endpoint.sin_port);
 
         std::exception_ptr server_error;
         std::thread server([&] {
             try {
-                serve(listener.get(), mode, connections, requests);
+                serve(listener.get(), port, mode, connections, requests);
             } catch (...) {
                 server_error = std::current_exception();
             }
@@ -233,7 +250,7 @@ void run_transport(Mode mode, unsigned connections, unsigned requests,
         std::exception_ptr client_error;
         try {
             for (unsigned i = 0; i < connections; ++i) {
-                auto client = ct::connect_steam_ui();
+                auto client = ct::connect_steam_ui(port);
                 ct::SteamUiRequest request{"TEST1234", "OWNER"};
                 request.enabled = true;
                 for (unsigned n = 0; n < requests; ++n) {
@@ -249,7 +266,6 @@ void run_transport(Mode mode, unsigned connections, unsigned requests,
             client_error = std::current_exception();
         }
         const auto elapsed = Steady::now() - start;
-        debugger_port = 0;
         server.join();
         if (server_error)
             std::rethrow_exception(server_error);
@@ -259,11 +275,12 @@ void run_transport(Mode mode, unsigned connections, unsigned requests,
             CHECK(client_error);
             try {
                 std::rethrow_exception(client_error);
-            } catch (const std::runtime_error &failure) {
+            } catch (const std::exception &failure) {
                 CHECK(std::string_view(failure.what()).find(error) != std::string_view::npos);
             }
         }
-        if (mode == Mode::StalledReply || mode == Mode::StalledHandshake)
+        if (mode == Mode::StalledReply || mode == Mode::StalledHandshake ||
+            mode == Mode::StalledHttp)
             CHECK(elapsed < std::chrono::milliseconds(1500));
     }
     CHECK_EQ(ct::test::fd_count(), before);
@@ -287,4 +304,14 @@ TEST(steam_ui_transport, bounds_timeouts_and_restricts_discovery_to_loopback) {
     run_transport(Mode::StalledReply, 1, 1, "timed out");
     run_transport(Mode::StalledHandshake, 1, 1, "timed out");
     run_transport(Mode::External, 1, 1, "expected loopback");
+}
+
+TEST(steam_ui_transport, reuses_filter_and_reinstalls_after_reload) {
+    run_transport(Mode::Reload, 1, 4);
+}
+TEST(steam_ui_transport, rejects_invalid_discovery_responses) {
+    run_transport(Mode::HttpFailure, 1, 1, "HTTP request failed");
+    run_transport(Mode::OversizedHttp, 1, 1, "body limit exceeded");
+    run_transport(Mode::StalledHttp, 1, 1, "timed out");
+    run_transport(Mode::InvalidUtf8, 1, 1, "invalid JSON message");
 }

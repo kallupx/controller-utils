@@ -3,7 +3,6 @@
 #include <variant>
 #include <vector>
 #include "steam_ui_transport.h"
-#include "platform/curl.h"
 #include <condition_variable>
 #include <mutex>
 #include <thread>
@@ -41,7 +40,6 @@ class SteamUiSession {
 using SteamUiFactory = std::function<std::unique_ptr<SteamUiSession>(const std::string &, bool)>;
 
 class SteamUiClient final : public SteamUiSession {
-    CurlLibrary library_;
     std::string serial_, owner_;
     bool keyboard_only_;
     SteamUiConnect connect_;
@@ -50,7 +48,7 @@ class SteamUiClient final : public SteamUiSession {
     std::condition_variable changed_;
     FilterRequest request_;
     double heartbeat_ = -1e30;
-    bool immediate_ = false, stopping_ = false, running_ = true;
+    bool immediate_ = false, keyboard_requested_ = false, stopping_ = false, running_ = true;
     std::vector<FilterEvent> events_;
     std::optional<std::string> terminal_error_, cleanup_error_;
     std::thread worker_;
@@ -65,6 +63,7 @@ class SteamUiClient final : public SteamUiSession {
     SteamUiClient &operator=(const SteamUiClient &) = delete;
     bool running() const override;
     void send(const FilterRequest &request) override;
+    void request_keyboard();
     std::vector<FilterEvent> poll() override;
     void close() override;
 };

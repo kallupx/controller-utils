@@ -16,7 +16,7 @@ NATIVE_OBJECTS := $(addprefix build/native/,$(CORE:.cpp=.o) $(UI_SOURCES:.cpp=.o
 SANITIZE_OBJECTS := $(addprefix build/sanitize/,$(CORE:.cpp=.o) $(UI_SOURCES:.cpp=.o) $(UNIT_SOURCES:.cpp=.o) $(TEST_MAIN:.cpp=.o) tests/fake_openvr_library.o)
 
 ifneq ($(strip $(filter-out format check-format clean check-js,$(or $(MAKECMDGOALS),all))),)
-CORE_PACKAGES := libcrypto libcurl libsystemd
+CORE_PACKAGES := libcrypto libsystemd
 UI_PACKAGES := egl gl cairo fontconfig
 CORE_CFLAGS := $(shell pkg-config --cflags json-c $(CORE_PACKAGES))
 JSON_LIBS := $(shell pkg-config --libs json-c)
@@ -28,7 +28,7 @@ endif
 SANITIZE_FLAGS := -O1 -g1 -gz=zlib -fsanitize=address,undefined -fno-omit-frame-pointer
 SANITIZE_ENV := ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1
 MESA_ENV := __EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json __GLX_VENDOR_LIBRARY_NAME=mesa LIBGL_ALWAYS_SOFTWARE=1
-WRAP := -Wl,--wrap=connect,--wrap=clock_gettime,--wrap=curl_easy_perform
+WRAP := -Wl,--wrap=connect,--wrap=clock_gettime
 
 .DELETE_ON_ERROR:
 .PHONY: all check check-unit check-ui check-python check-js check-sanitize driver native-driver format check-format frame-optical clean

@@ -60,7 +60,7 @@ class Connection final : public SteamUiConnection {
                                json_object_new_string(request.typing ? "ready" : "off"));
         json_object_object_add(result.get(), "keyboardWatch",
                                json_object_new_boolean(request.typing));
-        if (state_->keyboard_overlay)
+        if (request.action_only && state_->keyboard_overlay)
             json_object_object_add(result.get(), "keyboardOverlay",
                                    json_object_new_string_len(state_->keyboard_overlay->data(),
                                                               state_->keyboard_overlay->size()));
@@ -298,4 +298,62 @@ TEST(steam_ui, behavior) {
         [&] { SteamUiClient client("invalid/serial", false, connect(std::make_shared<State>())); },
         "valid controller serial");
     assert(ct::test::fd_count() == before);
+}
+TEST(steam_ui, keyboard_reuses_connection_without_taking_the_input_lease) {
+    using namespace ct;
+    for (const bool active : {false, true}) {
+        auto log = std::make_shared<State>();
+        log->keyboard_overlay = "gamescope.gamescope-0.window.62";
+        SteamUiClient client("TEST1234", false, connect(log), [] { return 100.; });
+        if (active) {
+            client.send(FilterRequest{true});
+            state(client, true);
+        }
+        std::string owner;
+        if (active)
+            owner = log->last().owner;
+        for (size_t i = 0; i < 2; ++i) {
+            const auto prior = log->count();
+            client.request_keyboard();
+            wait([&] {
+                for (const auto &event : client.poll())
+                    if (const auto *result = std::get_if<FilterState>(&event);
+                        result && result->keyboard_overlay == *log->keyboard_overlay)
+                        return !result->active && result->serial == "TEST1234";
+                return false;
+            });
+            const auto action = log->last();
+            if (owner.empty())
+                owner = action.owner;
+            assert(log->connects == 1 && log->count() == prior + 1);
+            assert(action.keyboard && action.action_only && !action.enabled && !action.typing &&
+                   action.owner == owner);
+        }
+        client.close();
+        assert(!log->live && log->count() == (active ? 4u : 2u));
+        if (active)
+            assert(!log->last().action_only && log->last().owner == owner);
+        rejects([&] { client.request_keyboard(); }, "stopped");
+    }
+}
+TEST(steam_ui, steady_heartbeats_do_not_interrupt_the_renewal_wait) {
+    using namespace ct;
+    auto log = std::make_shared<State>();
+    auto caller = std::this_thread::get_id();
+    std::atomic<unsigned> worker_reads{0};
+    SteamUiClient client("TEST1234", false, connect(log), [&] {
+        if (std::this_thread::get_id() != caller)
+            ++worker_reads;
+        return 100.;
+    });
+    const FilterRequest active{true};
+    client.send(active);
+    state(client, true);
+    const auto reads = worker_reads.load();
+    for (int i = 0; i < 30; ++i) {
+        client.send(active);
+        std::this_thread::sleep_for(std::chrono::milliseconds(4));
+    }
+    assert(log->count() == 1 && worker_reads <= reads + 3);
+    client.close();
 }
