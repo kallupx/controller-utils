@@ -2,6 +2,7 @@
 #include "settings.h"
 #include "interaction/gestures.h"
 #include "tracking/session_view.h"
+#include "ui/messages.h"
 #include <functional>
 #include <memory>
 #include <optional>
@@ -12,8 +13,8 @@ namespace ct {
 class ApplicationHost {
   public:
     virtual ~ApplicationHost() = default;
-    virtual void send(json::Value message) = 0;
-    virtual std::vector<json::Value> events() = 0;
+    virtual void send(ui::Command command) = 0;
+    virtual void events(std::vector<ui::Event> &events) = 0;
     virtual void save(const Settings &options) = 0;
     virtual void autostart(bool enabled) = 0;
     virtual std::unique_ptr<TrackingSessionView>
@@ -32,13 +33,16 @@ class ApplicationHost {
     virtual void shortcut_progress(std::optional<double> amount) = 0;
     virtual void request_keyboard() = 0;
     virtual std::optional<std::string> keyboard_error() = 0;
-    virtual json::Value app_info() = 0;
-    virtual json::Value update_info(bool, bool) {
+    virtual ui::AppInfo app_info() = 0;
+    virtual std::optional<ui::SoftwareUpdate> update_info(bool, bool) {
         return {};
     }
     virtual void update(bool) {}
     virtual void debug_action(bool) {}
     virtual void debug_state(bool, bool, bool, bool, const std::string &) {}
+    virtual bool debug_recording() const {
+        return false;
+    }
     virtual void log(const std::string &message) = 0;
 };
 
@@ -62,16 +66,21 @@ class Application {
     std::optional<std::string> shortcut_status_, camera_status_, animation_status_,
         keyboard_status_, system_status_;
     std::string status_;
+    std::vector<ui::Event> events_;
+    std::optional<ui::Status> last_ui_status_;
+    std::optional<ui::AppInfo> last_app_info_;
+    std::optional<double> settings_save_at_;
     bool running_ = true, show_settings_, ui_enabled_ = false;
     bool was_connected_ = false, last_keyboard_typing_ = false;
     bool shortcut_animation_error_ = false;
     double retry_ = 0, last_status_ = 0, last_keyboard_log_ = 0;
-    bool action(json_object *event);
-    void edit_binding(json_object *event);
+    bool action(const std::string &name);
+    void edit_binding(const ui::BindingEdit &edit);
     void save_bindings(const Bindings &values);
     void apply_binding(uint32_t buttons);
     uint32_t input_buttons(const ControllerReport &report);
-    void send_op(const char *op);
+    void update_options(Settings next, bool slider = false, bool tracking = true);
+    void flush_settings();
     void close_session();
 
   public:

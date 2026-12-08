@@ -159,9 +159,7 @@ TEST(native_host, behavior) {
         };
         ct::NativeApplicationHost host(runtime, reader, lock, presentation, app, data,
                                        child_factory, steam_ui(log));
-        const auto debug_info = [&] {
-            return std::get<ct::ui::AppInfo>(*ct::ui::command(host.app_info().get()));
-        };
+        const auto debug_info = [&] { return host.app_info(); };
         assert(!debug_info().recording && !debug_info().debug_available);
         host.debug_action(true);
         assert(debug_jobs.empty() && !std::filesystem::exists(data / "debug-capture.json"));
@@ -185,7 +183,8 @@ TEST(native_host, behavior) {
         const auto commands = hid->commands.size();
         for (unsigned tick = 0; tick < 5; ++tick)
             assert(host.system_input(true));
-        assert(hid->feature_reads == feature_reads && hid->commands.size() == commands);
+        assert(hid->feature_reads == feature_reads && hid->commands.size() == commands &&
+               log->system_requests == 1);
         host.shortcut("dashboard");
         assert(log->system_tap == 1);
         assert(!state.home_passthrough);
@@ -226,6 +225,29 @@ TEST(native_host, behavior) {
         assert(!host.system_input(false) && log->system_closed);
         host.close();
     }
+    {
+        ct::atomic_write(app / "frame_update.py", "");
+        ct::ApplicationLock lock(data / "app.lock");
+        ct::Runtime runtime(false, library);
+        ct::ControllerReader reader;
+        ct::ui::Presentation presentation;
+        ct::NativeApplicationHost host(runtime, reader, lock, presentation, app, data);
+        const auto path = data / "frame-update.json";
+        assert(host.update_info(false, false)->message ==
+               "Check for a new Controller Utils release.");
+        ct::atomic_write(path, R"({"state":"busy","message":"Checking."})");
+        assert(host.update_info(false, false)->busy);
+        std::filesystem::last_write_time(path, std::filesystem::file_time_type::clock::now() -
+                                                   std::chrono::minutes(13));
+        const auto stale = host.update_info(false, false);
+        assert(!stale->busy && stale->message == "The update stopped. Check for updates to retry.");
+        ct::atomic_write(path, R"({"state":"ready","message":"Available"})");
+        const auto ready = host.update_info(false, false);
+        assert(ready->ready && !ready->busy && ready->message == "Available");
+        std::filesystem::remove(path);
+        assert(!host.update_info(false, false)->ready);
+        std::filesystem::remove(app / "frame_update.py");
+    }
     for (unsigned cycle = 0; cycle < 5; ++cycle) {
         state.reset();
         ct::save_settings(data / "settings.json", {});
@@ -251,10 +273,13 @@ TEST(native_host, behavior) {
             bool status = false, updates = false, show = false;
             std::thread ui([&] {
                 const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+                std::vector<ct::ui::Command> commands;
                 while (presentation.running() && std::chrono::steady_clock::now() < deadline) {
-                    for (const auto &message : presentation.commands()) {
-                        if (const auto next = std::get_if<ct::ui::Status>(&message))
-                            status |= !(next->popup != popup);
+                    presentation.commands(commands);
+                    for (const auto &message : commands) {
+                        if (const auto next =
+                                std::get_if<std::unique_ptr<ct::ui::Status>>(&message))
+                            status |= !((*next)->popup != popup);
                         updates |= std::holds_alternative<ct::ui::AppInfo>(message);
                         if (const auto op = std::get_if<ct::ui::Operation>(&message))
                             show |= *op == ct::ui::Operation::ShowSettings;
@@ -301,7 +326,7 @@ TEST(native_host, behavior) {
         assert(log->keyboard_requests == 2);
         host.close_keyboard();
         assert(log->keyboard_closed);
-        assert(j::string(j::field(host.app_info().get(), "version")) == "0.1.0");
+        assert(host.app_info().version == "0.1.0");
         host.close();
         assert(!presentation.running());
     }

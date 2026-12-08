@@ -4,11 +4,11 @@
 #include <cassert>
 
 TEST(body_pose, behavior) {
-    ct::BodyPose pose;
+    ct::ui::BodyPose pose;
     assert(!pose.fresh(.01));
     const std::string input =
         R"({"op":"native_pose","time":10,"position_time":10.05,"orientation_time":10.05,"position":[1,2,3],"orientation":[0.7071067811865476,0,0,0.7071067811865476]})";
-    ct::parse_body_pose(ct::json::parse(input).get(), pose);
+    ct::ui::parse_body_pose(ct::json::parse(input).get(), pose);
     auto point = ct::transform(pose.model, {1, 0, 0});
     assert(std::abs(point[0] - 1) < 1e-5 && std::abs(point[1] - 3) < 1e-5 &&
            std::abs(point[2] - 3) < 1e-5);
@@ -38,14 +38,14 @@ TEST(body_pose, behavior) {
              R"({"op":"native_pose","time":12,"position_time":11,"orientation_time":11,"position":[1,2,3],"orientation":[1,0,0,0]})")}) {
         bool rejected = false;
         try {
-            ct::parse_body_pose(ct::json::parse(invalid, 4096).get(), pose);
+            ct::ui::parse_body_pose(ct::json::parse(invalid, 4096).get(), pose);
         } catch (const std::exception &) {
             rejected = true;
         }
         assert(rejected && pose.optical_time == 10 && pose.orientation_time == 10.05);
     }
-    ct::BodyPose native;
-    ct::parse_body_pose(
+    ct::ui::BodyPose native;
+    ct::ui::parse_body_pose(
         ct::json::parse(
             R"({"op":"native_pose","time":20,"position_time":20,"orientation_time":20,"position":[1,2,3],"orientation":[1,0,0,0]})")
             .get(),

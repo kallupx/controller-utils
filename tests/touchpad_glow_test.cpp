@@ -15,7 +15,7 @@ constexpr int Size = ModelRenderer::Size;
 
 void state_checks() {
     TouchpadGlow glow;
-    float left[3]{-.5f, .5f, 0}, right[3]{.5f, -.5f, 0};
+    std::array<float, 3> left{-.5f, .5f, 0}, right{.5f, -.5f, 0};
     double now = 10;
     auto update = [&](uint32_t buttons, double elapsed = .01, bool visible = true) {
         now += elapsed;
@@ -134,13 +134,12 @@ Pixels mask(ModelRenderer &gpu) {
     assert(linked);
     glDeleteShader(vs);
     glDeleteShader(fs);
-    glBindFramebuffer(GL_FRAMEBUFFER, gpu.framebuffers[0]);
+    glBindFramebuffer(GL_FRAMEBUFFER, gpu.framebuffer);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
     glUseProgram(program);
     const auto mvp = ct::multiply(projection(), model());
     glUniformMatrix4fv(glGetUniformLocation(program, "mvp"), 1, GL_FALSE, mvp.data());
-    glDrawArrays(GL_TRIANGLES, 0, gpu.count);
-    glFinish();
+    glDrawElements(GL_TRIANGLES, gpu.count, GL_UNSIGNED_SHORT, nullptr);
     auto result = pixels();
     glUseProgram(gpu.program);
     glDeleteProgram(program);
@@ -167,22 +166,23 @@ std::array<double, 2> check_spot(const Pixels &baseline, const Pixels &image, co
 }
 void contact(ModelRenderer &gpu, uint32_t buttons, float x = 0, float y = 0) {
     gpu.touchpads = {};
-    const float position[3]{x, y, 0};
+    const std::array<float, 3> position{x, y, 0};
     gpu.touchpads.update(buttons, position, position, 1, 1, true);
     gpu.touchpads.update(buttons, position, position, 1.04, 1.04, true);
 }
-void asset_checks(const std::vector<ct::Vertex> &vertices, const std::string &asset) {
-    ct::ButtonAnimation animation;
+void asset_checks(const std::vector<ct::ui::Vertex> &vertices, const std::string &asset) {
+    ct::ui::ButtonAnimation animation;
     auto model_vertices = vertices;
     std::istringstream input(asset);
-    animation.load(input, model_vertices);
+    const auto hash = ct::ui::mesh_hash(vertices);
+    animation.load(input, model_vertices, hash);
     std::array<unsigned, 3> counts{};
     for (size_t i = 0; i < vertices.size(); ++i) {
         const auto &vertex = model_vertices[i];
         assert(std::equal(vertex.position, vertex.position + 3, vertices[i].position));
         assert(std::equal(vertex.normal, vertex.normal + 3, vertices[i].normal));
         assert(vertex.part < animation.poses.size());
-        assert(vertex.touchpad >= 0 && vertex.touchpad <= 2);
+        assert(vertex.touchpad <= 2);
         ++counts[size_t(vertex.touchpad)];
         if (vertex.touchpad)
             assert(vertex.part == 0 &&
@@ -213,7 +213,7 @@ void asset_checks(const std::vector<ct::Vertex> &vertices, const std::string &as
         std::istringstream malformed(invalid);
         bool rejected = false;
         try {
-            animation.load(malformed, model_vertices);
+            animation.load(malformed, model_vertices, hash);
         } catch (const std::runtime_error &) {
             rejected = true;
         }
@@ -225,16 +225,20 @@ void asset_checks(const std::vector<ct::Vertex> &vertices, const std::string &as
 TEST(touchpad_glow, behavior) {
     state_checks();
     std::ifstream mesh("assets/controller.stl", std::ios::binary);
-    auto vertices = ct::read_mesh(mesh);
+    auto vertices = ct::ui::read_mesh(mesh);
     std::ifstream controls("assets/controller.buttons", std::ios::binary);
     const std::string asset((std::istreambuf_iterator<char>(controls)), {});
     asset_checks(vertices, asset);
     ModelRenderer gpu;
     std::istringstream input(asset);
-    gpu.buttons.load(input, vertices);
+    const auto source_hash = ct::ui::mesh_hash(vertices);
     std::ifstream appearance("assets/controller.surface", std::ios::binary);
-    const auto surface = ct::read_surface(appearance, vertices);
-    gpu.initialize(vertices, false, &surface);
+    const auto surface = ct::ui::read_surface(appearance, vertices, source_hash);
+    gpu.buttons.load(input, vertices, source_hash);
+    const auto indexed = ct::ui::index_mesh(vertices);
+    assert(indexed.vertices.size() < 31500 && indexed.vertices.size() > 31000 &&
+           indexed.indices.size() == vertices.size());
+    gpu.initialize(indexed, false, &surface);
     const auto baseline = render(gpu);
     const auto regions = mask(gpu);
     const auto output = std::filesystem::path("build/touchpad-glow");
@@ -271,7 +275,7 @@ TEST(touchpad_glow, behavior) {
     contact(gpu, TouchpadGlow::masks[0] | TouchpadGlow::masks[1], .6f, .6f);
     if (write_previews())
         save(render(gpu), output / "moved-touch.png");
-    const float position[3]{};
+    const std::array<float, 3> position{};
     for (const double time : {1.08, 1.12, 1.16})
         gpu.touchpads.update(0, position, position, time, time, true);
     assert(render(gpu) == baseline);

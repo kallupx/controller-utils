@@ -2,13 +2,13 @@
 
 namespace ct::ui {
 namespace {
-bool boolean(json_object *object, const char *key) {
+bool boolean(const json_object *object, const char *key) {
     auto value = field(object, key);
     if (json_object_get_type(value) != json_type_boolean)
         throw std::runtime_error(std::string("invalid UI flag: ") + key);
     return json_object_get_boolean(value);
 }
-std::string text(json_object *object, const char *key, size_t limit) {
+std::string text(const json_object *object, const char *key, size_t limit) {
     auto value = field(object, key);
     if (json_object_get_type(value) != json_type_string ||
         size_t(json_object_get_string_len(value)) > limit)
@@ -16,7 +16,7 @@ std::string text(json_object *object, const char *key, size_t limit) {
     return json_object_get_string(value);
 }
 template <size_t N>
-std::array<float, N> input_array(json_object *object, const char *key, bool pad) {
+std::array<float, N> input_array(const json_object *object, const char *key, bool pad) {
     auto value = field(object, key);
     if (json_object_get_type(value) != json_type_array || json_object_array_length(value) != N)
         throw std::runtime_error("invalid controller input array");
@@ -30,13 +30,13 @@ std::array<float, N> input_array(json_object *object, const char *key, bool pad)
     return result;
 }
 } // namespace
-std::optional<Command> command(json_object *object) {
+std::optional<Command> command(const json_object *object) {
     json_object *operation = nullptr;
     if (!object || json_object_get_type(object) != json_type_object ||
         !json_object_object_get_ex(object, "op", &operation) ||
         json_object_get_type(operation) != json_type_string)
         return {};
-    const std::string op = json_object_get_string(operation);
+    const std::string_view op = json_object_get_string(operation);
     const auto fields = json_object_object_length(object);
     if (fields == 1) {
         if (op == "show_settings")
@@ -52,70 +52,6 @@ std::optional<Command> command(json_object *object) {
     }
     if (op == "keyboard_typing" && fields == 2)
         return KeyboardTyping{boolean(object, "active")};
-    if (op == "app_info" && (fields == 2 || fields == 3)) {
-        AppInfo info{};
-        info.version = text(object, "version", 32);
-        if (fields == 3) {
-            const auto debug = field(object, "debug");
-            info.recording = boolean(debug, "recording");
-            info.debug_available = boolean(debug, "available");
-            info.debug_busy = boolean(debug, "busy");
-            info.debug_message = text(debug, "message", 200);
-        }
-        return info;
-    }
-    if (op == "status") {
-        const double light = number(field(object, "brightness"));
-        const double blend = number(field(object, "smoothing_ms"));
-        const double binding = number(field(object, "pointer_buttons"));
-        json_object *angle = nullptr;
-        const auto degrees = json_object_object_get_ex(object, "pointer_angle_deg", &angle)
-                                 ? json::integer(angle)
-                                 : DefaultPointerAngle;
-        json_object *sensitivity = nullptr;
-        const auto percent =
-            json_object_object_get_ex(object, "trackpad_sensitivity_percent", &sensitivity)
-                ? json::integer(sensitivity)
-                : DefaultTrackpadSensitivity;
-        if (binding < 0 || binding > 0x0ccfffff || binding != int(binding) ||
-            (uint32_t(binding) & ~0x0ccfffffu) || light < 0 || light > 100 || blend < 0 ||
-            blend > 150 || !valid_pointer_angle(degrees) || !valid_trackpad_sensitivity(percent))
-            throw std::runtime_error("invalid control settings");
-        Status result{text(object, "message", 240),
-                      text(object, "pointer_label", 120),
-                      boolean(object, "enabled"),
-                      boolean(object, "binding_capture"),
-                      boolean(object, "steam_shortcuts"),
-                      boolean(object, "autostart"),
-                      boolean(object, "pinned"),
-                      light,
-                      blend,
-                      int(binding),
-                      int(degrees),
-                      int(percent),
-                      {},
-                      {},
-                      {},
-                      PopupSettings::from_json(object),
-                      {},
-                      {}};
-        result.bindings[BindingAction::Toggle][0] = uint32_t(binding);
-        if (auto saved = json::find(object, "bindings"))
-            result.bindings.read(saved);
-        if (json::find(object, "binding_message"))
-            result.binding_message = text(object, "binding_message", 140);
-        for (const auto &entry : {std::pair{"gamepad_connected", &result.gamepad_connected},
-                                  std::pair{"status_attention", &result.status_attention}}) {
-            json_object *value = nullptr;
-            if (json_object_object_get_ex(object, entry.first, &value))
-                *entry.second = boolean(object, entry.first);
-        }
-        if (auto update = json::find(object, "update"))
-            result.update =
-                SoftwareUpdate{text(update, "message", 180), boolean(update, "automatic"),
-                               boolean(update, "busy"), boolean(update, "ready")};
-        return result;
-    }
     if (op == "controls") {
         const double time = number(field(object, "time")), bits = number(field(object, "buttons"));
         if (time <= 0 || bits < 0 || bits > UINT32_MAX || bits != uint32_t(bits))
@@ -157,57 +93,5 @@ std::optional<Command> command(json_object *object) {
         return pose;
     }
     return {};
-}
-json::Value event_json(const Event &event) {
-    json::Value result(json_object_new_object());
-    const auto add = [&](const char *key, json_object *value) {
-        json_object_object_add(result.get(), key, value);
-    };
-    std::visit(
-        [&](const auto &value) {
-            using T = std::decay_t<decltype(value)>;
-            if constexpr (std::is_same_v<T, Action>) {
-                add("op", json_object_new_string("action"));
-                add("action", json_object_new_string(value.name.c_str()));
-            } else if constexpr (std::is_same_v<T, PointerEnabled>) {
-                add("op", json_object_new_string("pointer_enabled"));
-                add("enabled", json_object_new_boolean(value.enabled));
-            } else if constexpr (std::is_same_v<T, PointerAngle>) {
-                add("op", json_object_new_string("pointer_angle"));
-                add("degrees", json_object_new_int(value.degrees));
-            } else if constexpr (std::is_same_v<T, TrackpadSensitivity>) {
-                add("op", json_object_new_string("trackpad_sensitivity"));
-                add("percent", json_object_new_int(value.percent));
-            } else if constexpr (std::is_same_v<T, PopupChanged>) {
-                add("op", json_object_new_string("popup_settings"));
-                value.settings.write(result.get());
-            } else if constexpr (std::is_same_v<T, KeyboardState>) {
-                add("op", json_object_new_string("keyboard_state"));
-                add("time", json_object_new_double(value.time));
-                add("visible", json_object_new_boolean(value.visible));
-                add("gaze_valid", json_object_new_boolean(value.gaze_valid));
-                add("gaze_on_keyboard", json_object_new_boolean(value.gaze_on_keyboard));
-            } else if constexpr (std::is_same_v<T, BindingEdit>) {
-                add("op", json_object_new_string("binding_edit"));
-                add("kind", json_object_new_string(value.kind.c_str()));
-                add("action",
-                    json_object_new_string(
-                        value.action ? BindingDefinitions[binding_index(*value.action)].key : ""));
-                add("slot", json_object_new_int64(value.slot));
-                if (value.mode)
-                    add("mode", json_object_new_string(binding_mode_key(*value.mode)));
-            } else if constexpr (std::is_same_v<T, OriginChanged>) {
-                add("op", json_object_new_string("origin_changed"));
-                auto transform = json_object_new_array();
-                for (auto n : value.transform)
-                    json_object_array_add(transform, json_object_new_double(n));
-                add("transform", transform);
-            } else if constexpr (std::is_same_v<T, Quit>) {
-                add("op", json_object_new_string("action"));
-                add("action", json_object_new_string("quit"));
-            }
-        },
-        event);
-    return result;
 }
 } // namespace ct::ui

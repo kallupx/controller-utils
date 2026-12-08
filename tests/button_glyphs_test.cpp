@@ -1,6 +1,9 @@
 #include "test_harness.h"
 #include "ui/button_glyphs.h"
 #include <cassert>
+#include <cstring>
+
+using ct::ui::ButtonGlyphs;
 
 TEST(button_glyphs, behavior) {
     assert(ButtonGlyphs::binding("View + Menu") == "[View] + [Menu]");

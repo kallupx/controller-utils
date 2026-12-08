@@ -1,156 +1,179 @@
 #include "test_harness.h"
 #include "app/application.h"
-#include "controller/reader.h"
 #include "platform/linux/error.h"
-#include "ui/messages.h"
 #include <cassert>
+#include <limits>
 
 namespace {
-namespace j = ct::json;
-class Host : public ct::ApplicationHost {
-    class Session final : public ct::TrackingSessionView {
-        Host &host_;
-        ct::TrackingInputState input_;
+using namespace ct;
+using namespace ct::ui;
 
-      public:
-        explicit Session(Host &host) : host_(host) {
+struct FakeHost : ApplicationHost {
+    struct Session final : TrackingSessionView {
+        FakeHost &host;
+        TrackingInputState input;
+        explicit Session(FakeHost &owner) : host(owner) {
             status = "native fixture";
         }
         bool acquired() const override {
-            return host_.acquisition_complete;
+            return host.acquired;
         }
-        std::optional<ct::TrackingResume> checkpoint() const override {
-            return host_.checkpoint;
+        std::optional<TrackingResume> checkpoint() const override {
+            return host.checkpoint;
         }
-        const ct::TrackingInputState &input_state() const override {
-            return input_;
+        const TrackingInputState &input_state() const override {
+            return input;
         }
-        void controls(const std::optional<ct::ControllerInput> &input, bool enabled,
-                      bool typing) override {
-            auto value = json_object_new_array();
-            json_object_array_add(value, input ? json_object_new_double(input->received) : nullptr);
-            json_object_array_add(value, json_object_new_boolean(enabled));
-            json_object_array_add(value, json_object_new_boolean(typing));
-            host_.record("controls", value);
+        void controls(const std::optional<ControllerInput> &, bool enabled, bool typing) override {
+            host.enabled = enabled;
+            host.typing = typing;
+            ++host.controls;
         }
-        void update_options(const ct::Settings &options) override {
-            host_.record("options", options.to_json().release());
+        void update_options(const Settings &options) override {
+            host.applied.push_back(options);
         }
-        std::optional<ct::BodyPoseMessage> step(const std::vector<ct::ControllerInput> &) override {
-            host_.record("step");
-            if (auto error = j::find(host_.current, "input_error"))
-                input_.error = j::string(error);
-            else
-                input_.error.reset();
-            if (auto health = j::find(host_.current, "keyboard_health"))
-                input_.keyboard_health = j::string(health);
-            else
-                input_.keyboard_health = "off";
-            if (auto text = j::find(host_.current, "status"))
-                status = j::string(text);
-            return ct::BodyPoseMessage{1099.99, 1100., {0, 0, -.4}, 1100., {1, 0, 0, 0}};
+        std::optional<BodyPoseMessage> step(const std::vector<ControllerInput> &) override {
+            if (host.step_failure)
+                std::rethrow_exception(host.step_failure);
+            input = host.input;
+            if (host.status)
+                status = *host.status;
+            return BodyPoseMessage{1099.99, 1100., {0, 0, -.4}, 1100., {1, 0, 0, 0}};
         }
         void acquire() override {
-            host_.record("acquire");
+            ++host.acquires;
+            if (host.acquire_fails)
+                throw ConnectionError("native restart failed");
         }
         void recenter() override {
-            host_.record("recenter");
+            ++host.recenters;
         }
-        j::Value presentation() override {
+        json::Value presentation() override {
             return {};
         }
         void close() override {
-            host_.record("close");
+            ++host.closes;
+            if (host.close_failure)
+                throw std::runtime_error(*host.close_failure);
         }
     };
 
-  public:
     double now = 100;
-    json_object *current = nullptr;
-    j::Value trace{json_object_new_array()};
-    bool acquisition_complete = true;
-    bool keyboard_pending = false;
-    bool progress_available = false;
-    std::optional<ct::TrackingResume> checkpoint, requested_resume;
-    void record(const char *name, json_object *value = nullptr) {
-        auto row = json_object_new_array();
-        json_object_array_add(row, json_object_new_string(name));
-        json_object_array_add(row, value);
-        json_object_array_add(trace.get(), row);
-        auto failures = current ? j::find(current, "fail") : nullptr;
-        if (auto error = failures ? j::find(failures, name) : nullptr) {
-            const auto text = j::string(j::field(error, "message"));
-            const auto kind = j::string(j::field(error, "kind"));
-            if (kind == "camera_disconnected")
-                throw ct::CameraDisconnected();
-            if (kind == "connection")
-                throw ct::ConnectionError(text);
-            throw std::runtime_error(text);
-        }
+    bool acquired = true, focused = true, available = true, requested_system = false;
+    bool enabled = false, typing = false, recording = false, progress_fails = false;
+    bool acquire_fails = false, keyboard_pending = false, progress_available = false;
+    unsigned tracks = 0, closes = 0, acquires = 0, recenters = 0, controls = 0, progress = 0;
+    TrackingInputState input;
+    std::optional<TrackingResume> checkpoint, requested_resume;
+    std::optional<std::string> camera_error, close_failure, status;
+    std::exception_ptr track_failure, step_failure;
+    std::vector<Event> pending;
+    std::vector<Command> commands;
+    std::vector<Settings> saves, applied;
+    std::vector<bool> autostarts;
+    std::vector<std::string> shortcuts, logs;
+
+    void send(Command command) override {
+        commands.push_back(std::move(command));
     }
-    void send(j::Value value) override {
-        record("send", value.release());
+    void events(std::vector<Event> &events) override {
+        events.clear();
+        events.swap(pending);
     }
-    std::vector<j::Value> events() override {
-        std::vector<j::Value> result;
-        if (auto events = j::find(current, "events"))
-            for (size_t i = 0; i < j::array_size(events); ++i)
-                result.emplace_back(json_object_get(j::item(events, i)));
-        return result;
+    void save(const Settings &options) override {
+        saves.push_back(options);
     }
-    void save(const ct::Settings &options) override {
-        record("save", options.to_json().release());
+    void autostart(bool value) override {
+        autostarts.push_back(value);
     }
-    void autostart(bool enabled) override {
-        record("autostart", json_object_new_boolean(enabled));
-    }
-    std::unique_ptr<ct::TrackingSessionView>
-    track(const ct::Settings &, const std::optional<ct::TrackingResume> &resume) override {
+    std::unique_ptr<TrackingSessionView>
+    track(const Settings &, const std::optional<TrackingResume> &resume) override {
         requested_resume = resume;
-        record("track");
+        ++tracks;
+        if (track_failure)
+            std::rethrow_exception(track_failure);
         return std::make_unique<Session>(*this);
     }
-    void shortcut(const std::string &action) override {
+    void shortcut(const std::string &name) override {
         progress_available = true;
-        record("shortcut", json_object_new_string(action.c_str()));
+        shortcuts.push_back(name);
     }
-    bool system_input(bool enabled) override {
-        return enabled;
+    bool dashboard_input() override {
+        return focused;
+    }
+    bool local_input() override {
+        return available;
+    }
+    bool system_input(bool value) override {
+        return requested_system = value;
+    }
+    std::optional<std::string> camera_switch_error(bool ready) override {
+        auto error = std::exchange(camera_error, {});
+        return ready ? error : std::nullopt;
     }
     void shortcut_progress(std::optional<double> amount) override {
         if (!amount && !progress_available)
             return;
         progress_available = true;
-        record("progress", j::value(amount));
+        ++progress;
+        if (progress_fails)
+            throw std::runtime_error("animation unavailable");
     }
     void request_keyboard() override {
-        if (!keyboard_pending) {
-            record("keyboard_request");
-            keyboard_pending = true;
-        }
+        keyboard_pending = true;
     }
     std::optional<std::string> keyboard_error() override {
-        return std::nullopt;
+        return {};
     }
-    j::Value app_info() override {
-        return j::parse(R"({"op":"app_info","version":"0.1.0"})");
+    AppInfo app_info() override {
+        return {"0.1.0", recording, false, false, {}};
+    }
+    bool debug_recording() const override {
+        return recording;
     }
     void log(const std::string &text) override {
-        try {
-            auto parsed = j::parse(text);
-            record("log", parsed.release());
-        } catch (const std::invalid_argument &) {
-            record("log", json_object_new_string(text.c_str()));
-        }
+        logs.push_back(text);
+    }
+    template <class T> const T &last() const {
+        for (auto it = commands.rbegin(); it != commands.rend(); ++it)
+            if (const auto value = std::get_if<T>(&*it))
+                return *value;
+        throw std::logic_error("missing application command");
+    }
+    const Status &last_status() const {
+        return *last<std::unique_ptr<Status>>();
+    }
+    size_t count(Operation op) const {
+        return std::count_if(commands.begin(), commands.end(), [op](const Command &command) {
+            const auto operation = std::get_if<Operation>(&command);
+            return operation && *operation == op;
+        });
     }
 };
 
-size_t count(const Host &host, const char *kind) {
-    size_t result = 0;
-    for (size_t i = 0; i < j::array_size(host.trace.get()); ++i)
-        result += j::string(j::item(j::item(host.trace.get(), i), 0)) == kind;
-    return result;
-}
+struct Scenario {
+    FakeHost host;
+    Application app;
+    explicit Scenario(const Settings &settings = {}, bool background = true)
+        : app(
+              host, settings, background, [&] { return host.now; },
+              [&] { return host.now + 1000; }) {}
+    void step(bool awake = true, bool connected = true) {
+        app.step(awake, connected, {});
+    }
+    void action(const std::string &name) {
+        host.pending = {Action{name}};
+        step();
+    }
+    void report(uint32_t buttons, double after = .01) {
+        host.now += after;
+        ControllerInput input{};
+        input.received = host.now;
+        input.report.buttons = buttons;
+        app.step(true, true, {input});
+    }
+};
+
 template <class Function> void rejects(Function function) {
     bool rejected = false;
     try {
@@ -160,447 +183,187 @@ template <class Function> void rejects(Function function) {
     }
     assert(rejected);
 }
-void event_boundary(const std::string &event) {
-    Host host;
-    auto current = j::parse("{}");
-    host.current = current.get();
-    ct::Application app(host, {}, true, [&] { return host.now; }, [&] { return host.now + 1000; });
-    app.step(true, true, {});
-    assert(count(host, "track") == 1);
-    current = j::parse("{\"events\":[" + event + "]}");
-    host.current = current.get();
-    rejects([&] { app.step(true, true, {}); });
-    app.close();
-    app.close();
-    assert(count(host, "close") == 1);
-    assert(!app.running());
-}
-} // namespace
-namespace {
-struct Scenario {
-    Host host;
-    j::Value current = j::parse("{}");
-    ct::Application app;
-
-    explicit Scenario(const ct::Settings &settings = {}, bool background = true)
-        : app(
-              host, settings, background, [&] { return host.now; },
-              [&] { return host.now + 1000; }) {
-        host.current = current.get();
-    }
-    void events(const std::string &text) {
-        current = j::parse(text);
-        host.current = current.get();
-    }
-    void action(const std::string &name) {
-        events(R"({"events":[{"op":"action","action":")" + name + R"("}]})");
-        app.step(true, true, {});
-        events("{}");
-    }
-    void report(uint32_t buttons, double after = .01) {
-        host.now += after;
-        ct::ControllerInput input{};
-        input.received = host.now;
-        input.report.buttons = buttons;
-        app.step(true, true, {input});
-    }
-    json_object *last(const char *kind, const char *op = nullptr) const {
-        for (size_t i = j::array_size(host.trace.get()); i > 0; --i) {
-            const auto row = j::item(host.trace.get(), i - 1);
-            if (j::string(j::item(row, 0)) != kind)
-                continue;
-            const auto data = j::item(row, 1);
-            if (!op || j::string(j::field(data, "op")) == op)
-                return data;
-        }
-        throw std::logic_error(std::string("missing application event ") + (op ? op : kind));
-    }
-};
 } // namespace
 
 TEST(application, routes_pointer_and_captures_alternate_in_dashboard) {
-    class RoutedHost final : public Host {
-      public:
-        bool focused_dashboard = false, available = false, requested_system = false;
-        bool dashboard_input() override {
-            return focused_dashboard;
-        }
-        bool local_input() override {
-            return available;
-        }
-        bool system_input(bool enabled) override {
-            requested_system = enabled;
-            return enabled;
-        }
-    } host;
-    auto event = j::parse("{}");
-    host.current = event.get();
     ct::Settings options;
     options.steam_shortcuts = false;
-    ct::Application app(
-        host, options, true, [&] { return host.now; }, [&] { return host.now + 1000; });
-    const auto report = [&](uint32_t buttons) {
-        ct::ControllerInput input{};
-        host.now += .05;
-        input.received = host.now;
-        input.report.buttons = buttons;
-        app.step(true, true, {input});
+    Scenario s(options);
+    auto &host = s.host;
+    host.focused = host.available = false;
+    const auto toggles = [&] { return host.count(Operation::InputToggle); };
+    const auto reports = [&](std::initializer_list<uint32_t> buttons) {
+        for (auto mask : buttons)
+            s.report(mask, .05);
     };
-    const auto operations = [&](const char *op) {
-        size_t matched = 0;
-        for (size_t i = 0; i < j::array_size(host.trace.get()); ++i) {
-            const auto row = j::item(host.trace.get(), i);
-            if (j::string(j::item(row, 0)) == "send" &&
-                j::string(j::field(j::item(row, 1), "op")) == op)
-                ++matched;
-        }
-        return matched;
-    };
-    // A focused VR game retains the physical stream and Steam's system button.
-    report(0);
-    report(0x80);
-    assert(!host.requested_system && operations("input_toggle") == 0);
-    // A flat stream may have no scene, so R4 still needs the local dashboard.
+    reports({0, 0x80});
+    assert(!host.requested_system && toggles() == 0);
     host.available = true;
-    report(0);
-    report(0x80);
-    assert(operations("input_toggle") == 0);
-    host.focused_dashboard = true;
-    report(0x80);
-    assert(operations("input_toggle") == 0);
-    report(0);
-    report(0x80);
-    assert(operations("input_toggle") == 1);
+    reports({0, 0x80});
+    assert(toggles() == 0);
+    host.focused = true;
+    s.report(0x80);
+    assert(toggles() == 0);
+    reports({0, 0x80});
+    assert(toggles() == 1);
 
-    event = j::parse(
-        R"({"events":[{"op":"binding_edit","kind":"capture","action":"ui_control","slot":1}]})");
-    host.current = event.get();
-    report(0x80); // Already held when the UI starts capture.
-    event = j::parse("{}");
-    host.current = event.get();
-    report(0);
-    report(0x100);
-    report(0x20100);
-    report(0x20000);
-    report(0);
-    assert(app.options().effective_bindings()[ct::BindingAction::Toggle][1] == 0x20100);
-    assert(operations("input_toggle") == 1);
-    report(0x20100);
-    assert(operations("input_toggle") == 2);
-
-    // Update the alternate through the same event as the activation picker.
-    j::Value edited(json_object_new_object());
-    auto events = json_object_new_array();
-    json_object_array_add(
-        events, ct::ui::event_json(ct::ui::BindingEdit{"activation", ct::BindingAction::Toggle, 1,
-                                                       ct::BindingMode::Hold})
-                    .release());
-    json_object_object_add(edited.get(), "events", events);
-    host.current = edited.get();
-    report(0x20100); // Editing during a press must not leave a pending action.
-    const auto saved = app.options().effective_bindings();
-    assert(saved.activation(ct::BindingAction::Toggle, 0) == ct::Activation::Press);
-    assert(saved.activation(ct::BindingAction::Toggle, 1) == ct::Activation::CustomHold);
-    host.current = event.get();
-    report(0);
-    report(0x20100);
-    report(0);
-    assert(operations("input_toggle") == 2);
-    report(0x20000);
+    host.pending = {BindingEdit{"capture", BindingAction::Toggle, 1}};
+    reports({0x80, 0, 0x100, 0x20100, 0x20000, 0});
+    assert(s.app.options().effective_bindings()[BindingAction::Toggle][1] == 0x20100);
+    assert(toggles() == 1);
+    s.report(0x20100);
+    assert(toggles() == 2);
+    host.pending = {BindingEdit{"activation", BindingAction::Toggle, 1, BindingMode::Hold}};
+    s.report(0x20100);
+    const auto saved = s.app.options().effective_bindings();
+    assert(saved.activation(BindingAction::Toggle, 0) == Activation::Press);
+    assert(saved.activation(BindingAction::Toggle, 1) == Activation::CustomHold);
+    reports({0, 0x20100, 0});
+    assert(toggles() == 2);
+    s.report(0x20000, .05);
     for (int i = 0; i < 20; ++i)
-        report(0x20100);
-    assert(operations("input_toggle") == 2);
-    report(0x100);
-    assert(operations("input_toggle") == 3);
-    report(0);
-    report(0x80);
-    assert(operations("input_toggle") == 4);
-    report(0);
-    report(0x10004);
-    assert(count(host, "keyboard_request") == 1);
-    report(0);
-    report(0x10000);
-    report(0);
-    assert(count(host, "shortcut") == 1);
-    app.close();
+        s.report(0x20100, .05);
+    assert(toggles() == 2);
+    s.report(0x100, .05);
+    assert(toggles() == 3);
+    reports({0, 0x80});
+    assert(toggles() == 4);
+    reports({0, 0x10004});
+    assert(host.keyboard_pending);
+    reports({0, 0x10000, 0});
+    assert(host.shortcuts.size() == 1);
 }
 
-TEST(application, updates_pointer_angle_without_restart) {
-    Host host;
-    auto current = j::parse("{}");
-    host.current = current.get();
-    ct::Application app(host, {}, true, [&] { return host.now; }, [&] { return host.now + 1000; });
-    app.step(true, true, {});
-    current = j::parse(R"({"events":[{"op":"pointer_angle","degrees":-27}]})");
-    host.current = current.get();
-    app.step(true, true, {});
-    app.step(true, true, {});
-    assert(app.options().pointer_angle_deg == -27);
-    assert(count(host, "track") == 1 && count(host, "save") == 2 && count(host, "options") == 1);
-}
-
-TEST(application, persists_trackpad_sensitivity_to_session_and_ui) {
-    Host host;
-    auto current = j::parse("{}");
-    host.current = current.get();
-    ct::Application app(host, {}, true, [&] { return host.now; }, [&] { return host.now + 1000; });
-    app.step(true, true, {});
-    current = j::parse("{}");
-    auto events = json_object_new_array();
-    json_object_array_add(events, ct::ui::event_json(ct::ui::TrackpadSensitivity{150}).release());
-    json_object_object_add(current.get(), "events", events);
-    host.current = current.get();
-    app.step(true, true, {});
-    app.step(true, true, {});
-    assert(app.options().trackpad_sensitivity_percent == 150);
-    assert(count(host, "track") == 1 && count(host, "save") == 2 && count(host, "options") == 1);
-    for (const auto name : {"save", "options", "send"}) {
-        bool forwarded = false;
-        for (size_t i = 0; i < j::array_size(host.trace.get()); ++i) {
-            const auto row = j::item(host.trace.get(), i);
-            if (j::string(j::item(row, 0)) != name)
-                continue;
-            if (auto percent = j::find(j::item(row, 1), "trackpad_sensitivity_percent"))
-                forwarded |= j::integer(percent) == 150;
-        }
-        assert(forwarded);
-    }
-}
-
-TEST(application, saves_popup_settings_without_restart) {
-    Host host;
-    auto current = j::parse("{}");
-    host.current = current.get();
-    ct::Application app(host, {}, true, [&] { return host.now; }, [&] { return host.now + 1000; });
-    app.step(true, true, {});
-    current = j::parse(R"({"events":[{"op":"popup_settings","popup_size":0,"popup_position":1}]})");
-    host.current = current.get();
-    app.step(true, true, {});
-    app.step(true, true, {});
-    assert(app.options().popup.size == ct::ui::PopupSize::Off &&
-           app.options().popup.position == ct::ui::PopupPosition::Left);
-    assert(count(host, "track") == 1 && count(host, "save") == 2 && count(host, "options") == 0);
+TEST(application, slider_changes_reach_session_and_debounce_disk_saves) {
+    Scenario s;
+    auto &host = s.host;
+    s.step();
+    assert(host.saves.empty());
+    host.pending = {PointerAngle{-27}};
+    s.step();
+    s.step();
+    assert(s.app.options().pointer_angle_deg == -27 && host.tracks == 1);
+    assert(host.applied.size() == 1 && host.saves.empty());
+    host.now += .2;
+    host.pending = {TrackpadSensitivity{150}};
+    s.step();
+    assert(host.applied.size() == 2 && host.saves.empty());
+    assert(s.app.options().trackpad_sensitivity_percent == 150);
+    assert(host.applied.back().trackpad_sensitivity_percent == 150);
+    assert(host.last_status().trackpad_sensitivity_percent == 150);
+    host.now += .39;
+    s.step();
+    assert(host.saves.empty());
+    host.now += .02;
+    s.step();
+    assert(host.saves.size() == 1 && host.saves.back().trackpad_sensitivity_percent == 150);
+    host.pending = {PointerAngle{-12}, PopupChanged{{PopupSize::Off, PopupPosition::Left}}};
+    s.step();
+    assert((s.app.options().popup.size == PopupSize::Off &&
+            s.app.options().popup.position == PopupPosition::Left));
+    assert(host.tracks == 1 && host.saves.size() == 2 && host.applied.size() == 3);
+    assert(host.saves.back().pointer_angle_deg == -12);
+    host.pending = {PointerAngle{10}};
+    s.step();
+    s.app.close();
+    assert(host.saves.size() == 3 && host.saves.back().pointer_angle_deg == 10);
 }
 
 TEST(application, resume_checkpoint_survives_sleep_and_disconnect) {
-    Host host;
-    auto current = j::parse("{}");
-    host.current = current.get();
-    host.checkpoint = ct::TrackingResume{"HEADSET", "CONTROLLER", {0, 1, -.4}, {0, 1, 0}, {}};
-    ct::Application app(host, {}, true, [&] { return host.now; }, [&] { return host.now + 1000; });
-    app.step(true, true, {});
+    Scenario s;
+    auto &host = s.host;
+    host.checkpoint = TrackingResume{"HEADSET", "CONTROLLER", {0, 1, -.4}, {0, 1, 0}, {}};
+    s.step();
     assert(!host.requested_resume);
     host.now += .25;
-    app.step(false, false, {});
-    assert(j::encode(host.trace.get()).find("Waiting for Frame's head tracking") !=
+    s.step(false, false);
+    assert(host.last_status().message.find("Waiting for Frame's head tracking") !=
            std::string::npos);
     host.now += 60;
-    app.step(true, true, {});
+    s.step();
     assert(host.requested_resume && host.requested_resume->led == host.checkpoint->led);
-    app.step(true, false, {});
-    app.step(false, false, {});
-    app.step(true, true, {});
+    s.step(true, false);
+    s.step(false, false);
+    s.step();
     assert(host.requested_resume && host.requested_resume->led == host.checkpoint->led);
-    app.step(false, false, {});
-    current = j::parse(R"({"events":[{"op":"action","action":"acquire"}]})");
-    host.current = current.get();
-    app.step(true, true, {});
+    s.step(false, false);
+    s.action("acquire");
     assert(!host.requested_resume);
 }
 
 TEST(application, screenshot_respects_shortcut_setting) {
     for (bool enabled : {false, true}) {
-        Host host;
-        auto current = j::parse("{}");
-        host.current = current.get();
         ct::Settings options;
         options.steam_shortcuts = enabled;
-        ct::Application app(
-            host, options, true, [&] { return host.now; }, [&] { return host.now + 1000; });
-        ct::ControllerInput input;
-        for (uint32_t buttons : {0u, 0x10000u, 0x10200u, 0x10200u, 0x10000u, 0u}) {
-            host.now += .01;
-            input.received = host.now;
-            input.report.buttons = buttons;
-            app.step(true, true, {input});
-        }
-        assert(count(host, "shortcut") == unsigned(enabled));
-        for (size_t i = 0; i < j::array_size(host.trace.get()); ++i) {
-            const auto row = j::item(host.trace.get(), i);
-            if (j::string(j::item(row, 0)) == "shortcut")
-                assert(j::string(j::item(row, 1)) == "screenshot");
-        }
-        assert(count(host, "keyboard_request") == 0);
-        app.close();
+        Scenario s(options);
+        for (uint32_t buttons : {0u, 0x10000u, 0x10200u, 0x10200u, 0x10000u, 0u})
+            s.report(buttons);
+        assert(s.host.shortcuts.size() == unsigned(enabled));
+        if (enabled)
+            assert(s.host.shortcuts.front() == "screenshot");
+        assert(!s.host.keyboard_pending);
     }
 }
 
 TEST(application, camera_shortcut_waits_for_acquisition) {
-    class CameraHost final : public Host {
-      public:
-        std::optional<std::string> error;
-        std::optional<std::string> camera_switch_error(bool enabled) override {
-            auto result = std::exchange(error, std::nullopt);
-            return enabled ? result : std::nullopt;
-        }
-    } host;
-    auto current = j::parse("{}");
-    host.current = current.get();
-    host.acquisition_complete = false;
-    ct::Application app(host, {}, true, [&] { return host.now; }, [&] { return host.now + 1000; });
-    const auto step = [&](uint32_t buttons) {
-        host.now += .05;
-        ct::ControllerInput input;
-        input.received = host.now;
-        input.report.buttons = buttons;
-        app.step(true, true, {input});
-    };
-    const auto attention = [&] {
-        for (size_t i = j::array_size(host.trace.get()); i > 0; --i) {
-            const auto row = j::item(host.trace.get(), i - 1);
-            if (j::string(j::item(row, 0)) != "send")
-                continue;
-            const auto value = j::item(row, 1);
-            if (j::string(j::field(value, "op")) == "status")
-                return j::boolean(j::field(value, "status_attention"));
-        }
-        throw std::logic_error("status was not published");
-    };
+    Scenario s;
+    auto &host = s.host;
+    host.acquired = false;
     constexpr uint32_t Camera = 0x10000 | ct::CameraSwitchButton;
-    step(0);
-    step(Camera);
-    assert(count(host, "shortcut") == 0);
-    host.acquisition_complete = true;
-    step(Camera);
-    assert(count(host, "shortcut") == 0);
-    step(0);
-    step(Camera);
-    assert(count(host, "shortcut") == 1);
-
-    host.error = "The passthrough camera did not switch.";
-    host.now += .2;
-    step(0);
-    assert(attention());
-    current = j::parse(R"({"events":[{"op":"action","action":"acquire"}]})");
-    host.current = current.get();
-    step(Camera);
-    assert(count(host, "acquire") == 1 && count(host, "shortcut") == 1);
-
-    current = j::parse(R"({"events":[{"op":"action","action":"steam_shortcuts"}]})");
-    host.current = current.get();
-    host.now += .2;
-    step(0);
-    assert(!app.options().steam_shortcuts && !attention());
+    s.report(0);
+    s.report(Camera);
+    assert(host.shortcuts.empty());
+    host.acquired = true;
+    s.report(Camera);
+    assert(host.shortcuts.empty());
+    s.report(0);
+    s.report(Camera);
+    assert(host.shortcuts.size() == 1);
+    host.camera_error = "The passthrough camera did not switch.";
+    s.report(0, .25);
+    assert(host.last_status().status_attention == true);
+    host.pending = {Action{"acquire"}};
+    s.report(Camera);
+    assert(host.acquires == 1 && host.shortcuts.size() == 1);
+    host.pending = {Action{"steam_shortcuts"}};
+    s.report(0, .25);
+    assert(!s.app.options().steam_shortcuts && host.last_status().status_attention == false);
 }
 
 TEST(application, pointer_activation_does_not_restart_tracking) {
-    Host host;
-    auto current = j::parse("{}");
-    host.current = current.get();
-    ct::Application app(host, {}, true, [&] { return host.now; }, [&] { return host.now + 1000; });
+    Scenario s;
     for (bool enabled : {true, false, true}) {
-        current = j::parse(std::string("{\"events\":[{\"op\":\"pointer_enabled\",\"enabled\":") +
-                           (enabled ? "true" : "false") + "}]}");
-        host.current = current.get();
-        host.now += .01;
-        ct::ControllerInput input;
-        input.received = host.now;
-        app.step(true, true, {input});
-        assert(count(host, "track") == 1 && count(host, "close") == 0);
-        bool observed = false;
-        for (size_t i = j::array_size(host.trace.get()); i > 0; --i) {
-            auto row = j::item(host.trace.get(), i - 1);
-            if (j::string(j::item(row, 0)) != "controls")
-                continue;
-            assert(j::boolean(j::item(j::item(row, 1), 1)) == enabled);
-            observed = true;
-            break;
-        }
-        assert(observed);
+        s.host.pending = {PointerEnabled{enabled}};
+        s.report(0);
+        assert(s.host.tracks == 1 && s.host.closes == 0);
+        assert(s.host.controls && s.host.enabled == enabled);
     }
-    app.close();
 }
 
 TEST(application, consumes_keyboard_chord_in_report_batch) {
-    Host host;
-    auto current = j::parse("{}");
-    host.current = current.get();
-    ct::Application app(host, {}, true, [&] { return host.now; }, [&] { return host.now + 1000; });
-    ct::ControllerInput input;
-    input.received = host.now;
-    app.step(true, true, {input});
+    Scenario s;
+    s.report(0, 0);
     std::vector<ct::ControllerInput> batch;
-    for (uint32_t buttons : {0x10000u, 0x10004u, 0x10000u, 0u}) {
-        input.received += .01;
-        input.report.buttons = buttons;
-        batch.push_back(input);
+    for (uint32_t mask : {0x10000u, 0x10004u, 0x10000u, 0u}) {
+        batch.emplace_back();
+        batch.back().received = (s.host.now += .01);
+        batch.back().report.buttons = mask;
     }
-    host.now = input.received;
-    app.step(true, true, batch);
-    assert(count(host, "keyboard_request") == 1 && count(host, "shortcut") == 0);
-    app.close();
+    s.app.step(true, true, batch);
+    assert(s.host.keyboard_pending && s.host.shortcuts.empty());
 }
 
 TEST(application, shortcut_runs_after_progress_failure) {
-    Host host;
-    auto current =
-        j::parse(R"({"fail":{"progress":{"kind":"runtime","message":"animation unavailable"}}})");
-    host.current = current.get();
-    ct::Settings options;
-    options.steam_shortcuts = true;
-    ct::Application app(
-        host, options, true, [&] { return host.now; }, [&] { return host.now + 1000; });
-    ct::ControllerInput input;
-    input.received = host.now;
-    app.step(true, true, {input});
-    input.report.buttons = 0x10000;
-    for (int i = 0; i < 13; ++i) {
-        host.now += .1;
-        input.received = host.now;
-        app.step(true, true, {input});
-    }
-    input.report.buttons = 0;
-    host.now += .1;
-    input.received = host.now;
-    app.step(true, true, {input});
-    assert(count(host, "progress") == 1);
-    assert(count(host, "shortcut") == 1);
-    assert(count(host, "track") == 1);
-    bool problem_displayed = false;
-    for (size_t i = 0; i < j::array_size(host.trace.get()); ++i) {
-        auto row = j::item(host.trace.get(), i);
-        if (j::string(j::item(row, 0)) != "send")
-            continue;
-        auto value = j::item(row, 1);
-        if (j::string(j::field(value, "op")) == "status") {
-            const auto text = j::string(j::field(value, "message"));
-            problem_displayed |= text.find("Shortcut animation unavailable") != std::string::npos;
-        }
-    }
-    assert(problem_displayed);
-    assert(count(host, "controls") > 0);
-    app.close();
-}
-
-TEST(application, reports_tracking_failure_in_status) {
-    Host host;
-    auto current = j::parse(R"({"fail":{"track":{"kind":"runtime","message":"camera offline"}}})");
-    host.current = current.get();
-    ct::Application app(host, {}, true, [&] { return host.now; }, [&] { return host.now + 1000; });
-    app.step(true, true, {});
-    bool problem_displayed = false;
-    for (size_t i = 0; i < j::array_size(host.trace.get()); ++i) {
-        auto row = j::item(host.trace.get(), i);
-        if (j::string(j::item(row, 0)) != "send")
-            continue;
-        auto value = j::item(row, 1);
-        if (j::string(j::field(value, "op")) == "status") {
-            const auto text = j::string(j::field(value, "message"));
-            problem_displayed |= text.find("camera offline") != std::string::npos;
-        }
-    }
-    assert(problem_displayed);
-    app.close();
+    Scenario s;
+    s.host.progress_fails = true;
+    s.report(0);
+    for (int i = 0; i < 13; ++i)
+        s.report(0x10000, .1);
+    s.report(0, .1);
+    assert(s.host.progress == 1 && s.host.shortcuts.size() == 1 && s.host.tracks == 1);
+    assert(s.host.last_status().message.find("Shortcut animation unavailable") !=
+           std::string::npos);
+    assert(s.host.controls > 0);
 }
 
 TEST(application, validates_events_and_classifies_retry_errors) {
@@ -611,282 +374,264 @@ TEST(application, validates_events_and_classifies_retry_errors) {
         assert(ct::retryable(std::runtime_error(message)));
     assert(!ct::retryable(std::runtime_error("invalid camera calibration")));
     assert(!ct::retryable(std::invalid_argument("malformed input")));
-    for (
-        const auto event :
-        {R"({"op":"pointer_enabled","enabled":1})",
-         R"({"op":"pointer_enabled","enabled":true,"extra":true})",
-         R"({"op":"pointer_enabled"})",
-         R"({"op":"pointer_angle","degrees":31})",
-         R"({"op":"pointer_angle","degrees":-12.5})",
-         R"({"op":"pointer_angle","degrees":0,"extra":null})",
-         R"({"op":"trackpad_sensitivity","percent":49})",
-         R"({"op":"trackpad_sensitivity","percent":155})",
-         R"({"op":"trackpad_sensitivity","percent":150.5})",
-         R"({"op":"popup_settings","popup_size":4,"popup_position":0})",
-         R"({"op":"popup_settings","popup_size":2,"popup_position":-1})",
-         R"({"op":"popup_settings","popup_size":null,"popup_position":0})",
-         R"({"op":"popup_settings","popup_size":1.5,"popup_position":0})",
-         R"({"op":"popup_settings","popup_size":0})",
-         R"({"op":"keyboard_state","time":1100,"visible":true,"gaze_valid":false,"gaze_on_keyboard":true})",
-         R"({"op":"keyboard_state","time":1100.021,"visible":true,"gaze_valid":true,"gaze_on_keyboard":true})",
-         R"({"op":"keyboard_state","time":1100,"visible":1,"gaze_valid":true,"gaze_on_keyboard":true})",
-         R"({"op":"keyboard_state","time":1100,"visible":true,"gaze_valid":true})",
-         R"({"op":"binding_edit","kind":"activation","action":"select","slot":0,"mode":"double_tap"})",
-         R"({"op":"binding_edit","kind":"activation","action":"realign","slot":0,"mode":"invalid"})",
-         R"({"op":"origin_changed","transform":[1,0]})"})
-        event_boundary(event);
+
+    // Event types enforce field types and dimensions at construction.
+    static_assert(std::is_same_v<decltype(PointerEnabled::enabled), bool>);
+    static_assert(std::is_same_v<decltype(KeyboardState::visible), bool>);
+    static_assert(std::is_same_v<decltype(PointerAngle::degrees), int>);
+    static_assert(std::is_same_v<decltype(TrackpadSensitivity::percent), int>);
+    static_assert(std::tuple_size_v<decltype(OriginChanged::transform)> == 12);
+    for (const Event &event :
+         {Event{PointerAngle{31}}, Event{TrackpadSensitivity{49}}, Event{TrackpadSensitivity{155}},
+          Event{PopupChanged{{PopupSize(4), PopupPosition::Center}}},
+          Event{PopupChanged{{PopupSize::Medium, PopupPosition(-1)}}},
+          Event{KeyboardState{1100., true, false, true}},
+          Event{KeyboardState{1100.021, true, true, true}},
+          Event{BindingEdit{"activation", BindingAction::Select, 0, BindingMode::DoubleTap}},
+          Event{BindingEdit{"activation", BindingAction::Realign}}, Event{OriginChanged{{1, 0}}}}) {
+        Scenario s;
+        s.step();
+        assert(s.host.tracks == 1);
+        s.host.pending = {event};
+        rejects([&] { s.step(); });
+        s.app.close();
+        s.app.close();
+        assert(s.host.closes == 1 && !s.app.running());
+    }
 }
 
 TEST(application, repeated_connect_sleep_wake_and_stop) {
     for (unsigned cycle = 0; cycle < 5; ++cycle) {
-        Host host;
-        auto current = j::parse("{}");
-        host.current = current.get();
-        ct::Application app(
-            host, {}, true, [&] { return host.now; }, [&] { return host.now + 1000; });
-        app.step(true, false, {});
-        assert(count(host, "track") == 0 && app.cadence() == .02);
-        app.step(true, true, {});
-        assert(count(host, "track") == 1 && app.cadence() == .004);
-        app.step(false, true, {});
-        assert(count(host, "close") == 1 && app.cadence() == .02);
-        app.step(true, true, {});
-        assert(count(host, "track") == 2);
-        app.show_settings();
-        app.step(true, true, {});
-        app.stop();
-        const auto records = j::array_size(host.trace.get());
-        app.step(true, true, {});
-        assert(j::array_size(host.trace.get()) == records);
-        app.close();
-        app.close();
-        assert(count(host, "close") == 2);
+        Scenario s;
+        s.step(true, false);
+        assert(s.host.tracks == 0 && s.app.cadence() == .02);
+        s.step();
+        assert(s.host.tracks == 1 && s.app.cadence() == .004);
+        s.step(false);
+        assert(s.host.closes == 1 && s.app.cadence() == .02);
+        s.step();
+        assert(s.host.tracks == 2);
+        s.app.show_settings();
+        s.step();
+        assert(s.host.count(Operation::ShowSettings) == 1);
+        s.app.stop();
+        const auto controls = s.host.controls;
+        const auto commands = s.host.commands.size();
+        s.step();
+        assert(s.host.commands.size() == commands && s.host.controls == controls);
+        s.app.close();
+        s.app.close();
+        assert(s.host.closes == 2);
     }
 }
 
 TEST(application, recovers_and_closes_after_session_errors) {
-    Host host;
-    auto current = j::parse("{}");
-    host.current = current.get();
-    ct::Application app(host, {}, true, [&] { return host.now; }, [&] { return host.now + 1000; });
-    app.step(true, true, {});
-    rejects([&] { app.step(true, true, std::vector<ct::ControllerInput>(257)); });
-    current = j::parse(
-        R"({"fail":{"step":{"kind":"connection","message":"input lost"},"close":{"kind":"runtime","message":"restore failed"}}})");
-    host.current = current.get();
-    app.step(true, true, {});
-    assert(count(host, "close") == 1 && count(host, "track") == 1);
-    current = j::parse("{}");
-    host.current = current.get();
+    Scenario s;
+    auto &host = s.host;
+    s.step();
+    rejects([&] { s.app.step(true, true, std::vector<ct::ControllerInput>(257)); });
+    host.step_failure = std::make_exception_ptr(ct::ConnectionError("input lost"));
+    host.close_failure = "restore failed";
+    s.step();
+    assert(host.closes == 1 && host.tracks == 1);
+    host.step_failure = {};
+    host.close_failure.reset();
     host.now += 4.99;
-    app.step(true, true, {});
-    assert(count(host, "track") == 1);
+    s.step();
+    assert(host.tracks == 1);
     host.now += .02;
-    app.step(true, true, {});
-    assert(count(host, "track") == 2);
-    current = j::parse(R"({"fail":{"step":{"kind":"camera_disconnected","message":""}}})");
-    host.current = current.get();
-    app.step(true, true, {});
-    assert(count(host, "close") == 2);
-    current = j::parse("{}");
-    host.current = current.get();
-    app.step(true, true, {});
-    assert(count(host, "track") == 3);
-    current = j::parse(
-        R"({"fail":{"step":{"kind":"camera_disconnected","message":""},"close":{"kind":"runtime","message":"restore failed"}}})");
-    host.current = current.get();
-    app.step(true, true, {});
-    app.step(true, true, {});
-    assert(count(host, "track") == 3 && count(host, "close") == 3);
-    app.close();
-    assert(count(host, "close") == 3);
+    s.step();
+    assert(host.tracks == 2);
+    host.step_failure = std::make_exception_ptr(ct::CameraDisconnected());
+    s.step();
+    assert(host.closes == 2);
+    host.step_failure = {};
+    s.step();
+    assert(host.tracks == 3);
+    host.step_failure = std::make_exception_ptr(ct::CameraDisconnected());
+    host.close_failure = "restore failed";
+    s.step();
+    s.step();
+    assert(host.tracks == 3 && host.closes == 3);
+    s.app.close();
+    assert(host.closes == 3);
 }
 
 TEST(application, startup_foreground_controls_and_status) {
     for (bool enabled : {false, true}) {
         ct::Settings settings;
         settings.tracking_enabled = enabled;
-        Scenario scenario(settings, false);
-        scenario.app.step(true, false, {});
-        auto status = scenario.last("send", "status");
-        CHECK(!j::boolean(j::field(status, "gamepad_connected")));
-        CHECK_EQ(j::boolean(j::field(status, "enabled")), enabled);
-        CHECK(!j::boolean(j::field(scenario.last("send", "tracking_feedback"), "active")));
-        CHECK_EQ(j::string(j::field(status, "message")),
-                 enabled ? "Waiting for gamepad. Connect it to Frame by Bluetooth."
-                         : "Tracking disabled.");
-        scenario.last("send", "show_settings");
-        scenario.last("send", "app_info");
-        CHECK_EQ(count(scenario.host, "track"), 0u);
-        CHECK_EQ(scenario.app.cadence(), .02);
+        Scenario s(settings, false);
+        auto &host = s.host;
+        s.step(true, false);
+        const auto &status = host.last_status();
+        assert(status.gamepad_connected == false && status.enabled == enabled);
+        assert(!host.last<Feedback>().active);
+        assert(status.message == (enabled ? "Waiting for gamepad. Connect it to Frame by Bluetooth."
+                                          : "Tracking disabled."));
+        assert(host.count(Operation::ShowSettings) == 1 && host.last<AppInfo>().version == "0.1.0");
+        assert(host.tracks == 0 && s.app.cadence() == .02);
 
-        scenario.report(0x20, .21);
-        const auto controls = scenario.last("send", "controls");
-        CHECK_EQ(j::integer(j::field(controls, "buttons")), 0x20);
-        CHECK_NEAR(j::number(j::field(controls, "time")), scenario.host.now + 1000, 1e-10);
+        s.report(0x20, .21);
+        const auto &controls = host.last<Controls>();
+        assert(controls.buttons == 0x20 && std::abs(controls.time - (host.now + 1000)) < 1e-10);
         if (enabled) {
-            const auto pose = scenario.last("send", "native_pose");
-            CHECK_EQ(j::number(j::field(pose, "time")), 1099.99);
-            CHECK_EQ(j::number(j::field(pose, "position_time")), 1100.);
-            CHECK_EQ(j::number(j::field(pose, "orientation_time")), 1100.);
-            const ct::Vector3 position{0, 0, -.4};
-            CHECK_EQ(j::numbers<3>(j::field(pose, "position")), position);
+            const auto &pose = host.last<ct::ui::BodyPose>();
+            assert(pose.optical_time == 1099.99 && pose.position_time == 1100. &&
+                   pose.orientation_time == 1100.);
+            assert((ct::Point{pose.model[12], pose.model[13], pose.model[14]} ==
+                    ct::Point{0, 0, -.4f}));
         }
-        CHECK_EQ(count(scenario.host, "track"), unsigned(enabled));
-        scenario.action("quit");
-        CHECK(!scenario.app.running());
-        scenario.app.close();
-        CHECK_EQ(count(scenario.host, "close"), unsigned(enabled));
+        assert(host.tracks == unsigned(enabled));
+        const auto *last_status = &host.last_status();
+        const auto infos =
+            std::count_if(host.commands.begin(), host.commands.end(),
+                          [](const Command &c) { return std::holds_alternative<AppInfo>(c); });
+        host.now += .21;
+        s.step();
+        assert(&host.last_status() == last_status && infos == 1);
+        assert(std::count_if(host.commands.begin(), host.commands.end(), [](const Command &c) {
+                   return std::holds_alternative<AppInfo>(c);
+               }) == 1);
+        host.pending = {Quit{}};
+        s.step();
+        assert(!s.app.running());
+        s.app.close();
+        assert(host.closes == unsigned(enabled));
     }
 }
 
 TEST(application, settings_actions_reach_the_running_session) {
     ct::Settings settings;
     settings.smoothing_ms = 40;
-    Scenario scenario(settings);
-    scenario.app.step(true, true, {});
-    scenario.action("input_toggle");
-    scenario.last("send", "input_toggle");
-    scenario.action("autostart");
-    CHECK(!scenario.app.options().autostart && count(scenario.host, "autostart") == 2);
-    scenario.action("pinned");
-    scenario.action("steam_shortcuts");
-    scenario.action("automatic_updates");
-    CHECK(!scenario.app.options().pinned && !scenario.app.options().steam_shortcuts &&
-          !scenario.app.options().automatic_updates);
-    scenario.action("brightness_down");
-    CHECK_EQ(scenario.app.options().brightness, 90);
-    scenario.action("brightness_up");
-    scenario.action("smoothing_down");
-    CHECK_EQ(scenario.app.options().smoothing_ms, 30);
-    scenario.action("smoothing_up");
-    CHECK(scenario.app.options().brightness == 100 && scenario.app.options().smoothing_ms == 40);
-    CHECK_EQ(count(scenario.host, "options"), 4u);
-    scenario.action("recenter");
-    scenario.action("acquire");
-    CHECK(count(scenario.host, "recenter") == 1 && count(scenario.host, "acquire") == 1);
-    scenario.action("toggle");
-    CHECK(count(scenario.host, "close") == 1 && !scenario.app.options().tracking_enabled);
-    scenario.last("send", "hide");
-    scenario.last("send", "input_off");
-    scenario.action("toggle");
-    CHECK(count(scenario.host, "track") == 2 && scenario.app.options().tracking_enabled);
-    CHECK_EQ(count(scenario.host, "save"), 11u);
+    Scenario s(settings);
+    s.step();
+    s.action("input_toggle");
+    assert(s.host.count(Operation::InputToggle) == 1);
+    s.action("autostart");
+    assert(!s.app.options().autostart && s.host.autostarts.size() == 2);
+    s.action("pinned");
+    s.action("steam_shortcuts");
+    s.action("automatic_updates");
+    assert(!s.app.options().pinned && !s.app.options().steam_shortcuts &&
+           !s.app.options().automatic_updates);
+    s.action("brightness_down");
+    assert(s.app.options().brightness == 90);
+    s.action("brightness_up");
+    s.action("smoothing_down");
+    assert(s.app.options().smoothing_ms == 30);
+    s.action("smoothing_up");
+    assert(s.app.options().brightness == 100 && s.app.options().smoothing_ms == 40);
+    assert(s.host.applied.size() == 4);
+    s.action("recenter");
+    s.action("acquire");
+    assert(s.host.recenters == 1 && s.host.acquires == 1);
+    s.action("toggle");
+    assert(s.host.closes == 1 && !s.app.options().tracking_enabled);
+    assert(s.host.count(Operation::Hide) && s.host.count(Operation::InputOff));
+    s.action("toggle");
+    assert(s.host.tracks == 2 && s.app.options().tracking_enabled);
+    assert(s.host.saves.size() == 10);
 }
 
 TEST(application, startup_retry_and_input_release_on_session_failure) {
-    for (const auto kind : {"connection", "runtime"}) {
-        Scenario scenario;
-        scenario.events(R"({"fail":{"track":{"message":"startup not ready","kind":")" +
-                        std::string(kind) + R"("}}})");
-        scenario.app.step(true, true, {});
-        CHECK_EQ(count(scenario.host, "track"), 1u);
-        const auto feedback = scenario.last("send", "tracking_feedback");
-        CHECK_EQ(j::string(j::field(feedback, "state")), "error");
-        CHECK_EQ(j::string(j::field(scenario.last("send", "status"), "message")),
-                 "startup not ready");
-        scenario.events("{}");
-        scenario.host.now += std::string_view(kind) == "connection" ? 4.99 : 14.99;
-        scenario.app.step(true, true, {});
-        CHECK_EQ(count(scenario.host, "track"), 1u);
-        scenario.host.now += .02;
-        scenario.app.step(true, true, {});
-        CHECK_EQ(count(scenario.host, "track"), 2u);
-        scenario.events(R"({"events":[{"op":"pointer_enabled","enabled":true}]})");
-        scenario.report(0);
-        CHECK(j::boolean(j::item(scenario.last("controls"), 1)));
-        scenario.events(
-            R"({"fail":{"step":{"kind":"connection","message":"tracking disconnected"}}})");
-        scenario.report(0x80);
-        CHECK_EQ(count(scenario.host, "close"), 1u);
-        scenario.last("send", "input_off");
-        scenario.events("{}");
-        scenario.report(0, 5.01);
-        CHECK(!j::boolean(j::item(scenario.last("controls"), 1)));
-        CHECK_EQ(count(scenario.host, "track"), 3u);
+    for (bool connection : {true, false}) {
+        Scenario s;
+        auto &host = s.host;
+        host.track_failure = connection
+                                 ? std::make_exception_ptr(ct::ConnectionError("startup not ready"))
+                                 : std::make_exception_ptr(std::runtime_error("startup not ready"));
+        s.step();
+        assert(host.tracks == 1 && host.last<Feedback>().state == "error");
+        assert(host.last_status().message == "startup not ready");
+        host.track_failure = {};
+        host.now += connection ? 4.99 : 14.99;
+        s.step();
+        assert(host.tracks == 1);
+        host.now += .02;
+        s.step();
+        assert(host.tracks == 2);
+        host.pending = {PointerEnabled{true}};
+        s.report(0);
+        assert(host.enabled);
+        host.step_failure = std::make_exception_ptr(ct::ConnectionError("tracking disconnected"));
+        s.report(0x80);
+        assert(host.closes == 1 && host.count(Operation::InputOff));
+        host.step_failure = {};
+        s.report(0, 5.01);
+        assert(!host.enabled && host.tracks == 3);
     }
-    for (const bool restart : {false, true}) {
-        Scenario scenario;
-        scenario.report(0);
-        scenario.events(
-            restart
-                ? R"({"events":[{"op":"action","action":"acquire"}],"fail":{"acquire":{"kind":"connection","message":"native restart failed"}}})"
-                : R"({"events":[{"op":"action","action":"toggle"}],"fail":{"close":{"kind":"runtime","message":"HID restore failed"}}})");
-        scenario.report(0, .21);
-        CHECK_EQ(count(scenario.host, "acquire"), unsigned(restart));
-        CHECK_EQ(count(scenario.host, "close"), 1u);
-        CHECK(j::boolean(j::field(scenario.last("send", "status"), "status_attention")));
-        CHECK_EQ(j::string(scenario.last("log")),
-                 restart ? "native restart failed" : "HID restore failed");
-        scenario.events("{}");
-        scenario.app.close();
-        CHECK_EQ(count(scenario.host, "close"), 1u);
+    for (bool restart : {false, true}) {
+        Scenario s;
+        s.report(0);
+        s.host.acquire_fails = restart;
+        if (!restart)
+            s.host.close_failure = "HID restore failed";
+        s.host.pending = {Action{restart ? "acquire" : "toggle"}};
+        s.report(0, .21);
+        assert(s.host.acquires == unsigned(restart) && s.host.closes == 1);
+        assert(s.host.last_status().status_attention == true);
+        assert(s.host.logs.back() == (restart ? "native restart failed" : "HID restore failed"));
+        s.app.close();
+        assert(s.host.closes == 1);
     }
 }
 
 TEST(application, pointer_capture_rejects_reserved_steam_and_recovers) {
-    Scenario scenario;
-    constexpr auto capture =
-        R"({"events":[{"op":"binding_edit","kind":"capture","action":"ui_control","slot":0}]})";
-    scenario.events(capture);
-    scenario.report(0);
-    scenario.events("{}");
-    scenario.report(0x10000);
-    scenario.report(0);
-    const auto rejected = scenario.last("send", "status");
-    CHECK_EQ(j::string(j::field(rejected, "binding_message")),
-             "Reserved button. Choose a different binding.");
-    CHECK_EQ(scenario.app.options().pointer_buttons, 0x80u);
-    scenario.action("steam_shortcuts");
-    scenario.events(capture);
-    scenario.report(0);
-    scenario.events("{}");
-    scenario.report(0x20000);
-    scenario.report(0);
-    CHECK_EQ(scenario.app.options().pointer_buttons, 0x20000u);
-    scenario.action("steam_shortcuts");
-    CHECK(scenario.app.options().steam_shortcuts);
+    Scenario s;
+    const BindingEdit capture{"capture", BindingAction::Toggle, 0};
+    s.host.pending = {capture};
+    s.report(0);
+    s.report(0x10000);
+    s.report(0);
+    assert(s.host.last_status().binding_message == "Reserved button. Choose a different binding.");
+    assert(s.app.options().pointer_buttons == 0x80u);
+    s.action("steam_shortcuts");
+    s.host.pending = {capture};
+    s.report(0);
+    s.report(0x20000);
+    s.report(0);
+    assert(s.app.options().pointer_buttons == 0x20000u);
+    s.action("steam_shortcuts");
+    assert(s.app.options().steam_shortcuts);
 }
 
 TEST(application, typing_suspends_pointer_and_publishes_health) {
-    Scenario scenario;
-    scenario.events(
-        R"({"events":[{"op":"keyboard_state","time":1100,"visible":true,"gaze_valid":true,"gaze_on_keyboard":true},{"op":"pointer_enabled","enabled":true}]})");
-    scenario.report(0);
-    scenario.events(R"({"keyboard_health":"recovering"})");
-    scenario.report(0x00200000, .21 - .03);
-    CHECK(j::boolean(j::field(scenario.last("send", "keyboard_typing"), "active")));
-    CHECK(!j::boolean(j::item(scenario.last("controls"), 1)));
-    CHECK(j::boolean(j::item(scenario.last("controls"), 2)));
-    scenario.report(0);
-    scenario.report(0, .19);
-    CHECK(j::boolean(j::field(scenario.last("send", "status"), "status_attention")));
-    scenario.report(0, .02);
-    CHECK(!j::boolean(j::field(scenario.last("send", "keyboard_typing"), "active")));
-    CHECK(j::boolean(j::item(scenario.last("controls"), 1)));
+    Scenario s;
+    auto &host = s.host;
+    host.pending = {KeyboardState{1100., true, true, true}, PointerEnabled{true}};
+    s.report(0);
+    assert(host.logs.empty());
+    host.recording = true;
+    host.input.keyboard_health = "recovering";
+    s.report(0x00200000, .18);
+    assert(host.last<KeyboardTyping>().active && !host.enabled && host.typing);
+    assert(host.logs.size() == 1 && host.logs[0].find("keyboard_health") != std::string::npos);
+    s.report(0);
+    s.report(0, .19);
+    assert(host.last_status().status_attention == true);
+    s.report(0, .02);
+    assert(!host.last<KeyboardTyping>().active && host.enabled);
 }
 
 TEST(application, status_utf8_attention_and_origin_preserve_session) {
-    Scenario scenario;
+    Scenario s;
     std::string text;
     for (unsigned i = 0; i < 239; ++i)
         text += "ä";
-    scenario.events("{\"status\":\"" + text + ";\xe2\x80\x94" +
-                    "\",\"input_error\":\"input unavailable\"}");
-    scenario.report(0);
-    auto status = scenario.last("send", "status");
-    CHECK_EQ(j::string(j::field(status, "message")), text + ".");
-    CHECK(j::boolean(j::field(status, "status_attention")));
-    auto previous_controls = j::Value(json_object_get(scenario.last("send", "controls")));
-    scenario.events(
-        R"({"events":[{"op":"origin_changed","transform":[1,0,0,1,0,1,0,0,0,0,1,0]}]})");
-    scenario.app.show_settings();
-    scenario.host.now += .3;
-    scenario.app.step(true, true, {});
-    scenario.last("send", "show_settings");
-    CHECK_EQ(count(scenario.host, "track"), 1u);
-    CHECK_EQ(count(scenario.host, "close"), 0u);
-    CHECK(scenario.last("send", "controls") == previous_controls.get());
-    status = scenario.last("send", "status");
-    CHECK(!j::boolean(j::field(status, "status_attention")));
+    auto &host = s.host;
+    host.status = text + ";\xe2\x80\x94";
+    host.input.error = "input unavailable";
+    s.report(0);
+    assert(host.last_status().message == text + ".");
+    assert(host.last_status().status_attention == true);
+    const auto previous_controls = host.last<Controls>().time;
+    host.input.error.reset();
+    host.pending = {OriginChanged{{1, 0, 0, 1, 0, 1, 0, 0, 0, 0, 1, 0}}};
+    s.app.show_settings();
+    host.now += .3;
+    s.step();
+    assert(host.count(Operation::ShowSettings) && host.tracks == 1 && host.closes == 0);
+    assert(host.last<Controls>().time == previous_controls);
+    assert(host.last_status().status_attention == false);
 }
