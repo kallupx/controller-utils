@@ -164,7 +164,14 @@ def write_archive(directory, destination):
         gzip.GzipFile(filename="", fileobj=output, mode="wb", mtime=0) as compressed,
         tarfile.open(name=destination, fileobj=compressed, mode="w") as archive,
     ):
-        archive.add(directory, arcname=directory.name, filter=normalize)
+        archive.add(directory, arcname=directory.name, recursive=False, filter=normalize)
+        for path in sorted(directory.rglob("*")):
+            archive.add(
+                path,
+                arcname=str(Path(directory.name) / path.relative_to(directory)),
+                recursive=False,
+                filter=normalize,
+            )
 
 
 if __name__ == "__main__":

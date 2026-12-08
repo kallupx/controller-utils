@@ -84,6 +84,10 @@ class Provider final : public vr::IServerTrackedDeviceProvider {
                 !ct::wire::app_input(p.input, t, last,
                                      last ? current.input.session_start : p.input.session_start))
                 continue;
+            if (!std::memchr(p.serial, '\0', sizeof(p.serial))) {
+                release();
+                return;
+            }
             if (last && std::strcmp(p.serial, current.serial) != 0) {
                 release();
                 return;

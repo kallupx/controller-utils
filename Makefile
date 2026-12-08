@@ -4,9 +4,10 @@ ARCH := $(if $(filter aarch64,$(shell uname -m)),linuxarm64,linux64)
 RUFF ?= ruff
 CLANG_FORMAT ?= clang-format
 FORMAT_SOURCES := $(wildcard driver/*.cpp driver/*.h tools/*.cpp src/*/*.js tests/*.cpp tests/*.h tests/*.js src/*/*.cpp src/*/*.h src/*/*/*.cpp src/*/*/*.h)
-CORE := $(filter-out src/app/main.cpp src/app/launch_main.cpp src/ui/renderer.cpp,$(wildcard src/*/*.cpp src/platform/linux/*.cpp))
+UI_CPP := $(filter-out src/ui/messages.cpp src/ui/mesh.cpp,$(wildcard src/ui/*.cpp))
+CORE := $(filter-out src/app/main.cpp src/app/launch_main.cpp $(UI_CPP),$(wildcard src/*/*.cpp src/platform/linux/*.cpp))
 UI_TESTS := button_glyphs dashboard touchpad_glow ui_renderer
-UI_SOURCES := src/ui/renderer.cpp $(addprefix tests/,$(addsuffix _test.cpp,$(UI_TESTS)))
+UI_SOURCES := $(UI_CPP) $(addprefix tests/,$(addsuffix _test.cpp,$(UI_TESTS)))
 UNIT_SOURCES := $(filter-out $(UI_SOURCES),$(wildcard tests/*_test.cpp))
 TEST_MAIN := tests/test_main.cpp
 HOOK_CORE := src/steamvr/ui_gate.cpp src/platform/linux/files.cpp src/platform/linux/process.cpp src/platform/linux/resource.cpp
@@ -88,7 +89,7 @@ build/native/libcontroller_utils.a build/sanitize/libcontroller_utils.a:
 	rm -f $@
 	$(AR) rcsT $@ $^
 
-build/controller-utils: build/native/src/app/main.o build/native/src/ui/renderer.o build/native/libcontroller_utils.a
+build/controller-utils: build/native/src/app/main.o $(addprefix build/native/,$(UI_CPP:.cpp=.o)) build/native/libcontroller_utils.a
 	$(CXX) $(LDFLAGS) $^ -o $@ $(CORE_LIBS) $(UI_LIBS)
 
 build/frame-launcher: build/native/src/app/launch_main.o

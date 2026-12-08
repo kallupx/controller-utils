@@ -37,8 +37,7 @@ jobs:
           version=$(python3 -c 'import json; print(json.load(open("release.json"))["version"])')
           test "$RELEASE_TAG" = "v$version"
           make -j4 frame-optical check-unit
-          python3 -m unittest discover -s tests -p 'test_stage_frame.py'
-          python3 -m unittest discover -s tests -p 'test_frame_update.py'
+          python3 -m unittest tests/test_frame_install.py tests/test_packaging.py tests/test_frame_update.py -v
           mkdir dist
           for channel in stable beta; do
             name="controller-utils-frame-$channel-$version"

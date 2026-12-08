@@ -39,7 +39,7 @@ jobs:
           FRAME_BUILD: ${{ inputs.build_id }}
         run: |
           make -j4 frame-optical check-unit
-          python3 -m unittest discover -s tests -p 'test_stage_frame.py'
+          python3 -m unittest tests/test_frame_install.py tests/test_packaging.py -v
           name="controller-utils-frame-$FRAME_CHANNEL"
           args=()
           if test -n "${FRAME_BUILD:-}"; then args+=(--build-id "$FRAME_BUILD"); fi

@@ -429,7 +429,7 @@ class CameraHook {
         if (release)
             clear(leased, requeues);
         cache_enabled |= scene.has_value();
-        if (std::exchange(want_scene, scene.value_or(true)) && !want_scene)
+        if (std::exchange(want_scene, scene.value_or(want_scene)) && !want_scene)
             clear(pending[false], requeues);
         return true;
     }
@@ -505,15 +505,23 @@ class CameraHook {
         const uint64_t seq = sequence + 1;
         const double time = (group.views[0].time + group.views[1].time) / FrontViews;
         char header[1024];
-        size_t used = snprintf(header, sizeof(header),
-                               "{\"seq\":%llu,\"time\":%.6f,\"exposure\":\"%s\","
-                               "\"storage\":\"udmabuf\",%s\"views\":[",
-                               static_cast<unsigned long long>(seq), time, ir ? "ir" : "scene",
-                               cache_enabled ? "" : "\"scene_control\":1,");
+        size_t used = 0;
+        auto append = [&](int written) {
+            if (written < 0 || static_cast<size_t>(written) >= sizeof(header) - used)
+                return false;
+            used += static_cast<size_t>(written);
+            return true;
+        };
+        bool overflow =
+            !append(snprintf(header, sizeof(header),
+                             "{\"seq\":%llu,\"time\":%.6f,\"exposure\":\"%s\","
+                             "\"storage\":\"udmabuf\",%s\"views\":[",
+                             static_cast<unsigned long long>(seq), time, ir ? "ir" : "scene",
+                             cache_enabled ? "" : "\"scene_control\":1,"));
         std::array<std::pair<Registration *, Registration>, ViewCount> changes;
         size_t changed = 0;
         bool first = true;
-        for (size_t i = 0; i < ViewCount; ++i) {
+        for (size_t i = 0; i < ViewCount && !overflow; ++i) {
             if (!(selected & (1U << i)))
                 continue;
             const auto &view = group.views[i];
@@ -521,9 +529,10 @@ class CameraHook {
             first = false;
             if (!cache_enabled) {
                 descriptors[count++] = view.file->get();
-                used += snprintf(header + used, sizeof(header) - used, "%s[\"%s\",%u,%llu]",
-                                 separator, cameras[i].serial.c_str(), view.stride,
-                                 static_cast<unsigned long long>(view.key.offset));
+                overflow =
+                    !append(snprintf(header + used, sizeof(header) - used, "%s[\"%s\",%u,%llu]",
+                                     separator, cameras[i].serial.c_str(), view.stride,
+                                     static_cast<unsigned long long>(view.key.offset)));
                 continue;
             }
             auto *slot = &registered.front();
@@ -545,13 +554,21 @@ class CameraHook {
             } else {
                 slot->used = stamp;
             }
-            used += snprintf(header + used, sizeof(header) - used, "%s[\"%s\",%u,%llu,%llu,%d]",
-                             separator, cameras[i].serial.c_str(), view.stride,
-                             static_cast<unsigned long long>(view.key.offset),
-                             static_cast<unsigned long long>(slot->id), fd_index);
+            overflow =
+                !append(snprintf(header + used, sizeof(header) - used, "%s[\"%s\",%u,%llu,%llu,%d]",
+                                 separator, cameras[i].serial.c_str(), view.stride,
+                                 static_cast<unsigned long long>(view.key.offset),
+                                 static_cast<unsigned long long>(slot->id), fd_index));
         }
-        header[used++] = ']';
-        header[used++] = '}';
+        overflow |= !append(snprintf(header + used, sizeof(header) - used, "]}"));
+        if (overflow) {
+            while (changed) {
+                const auto &[slot, original] = changes[--changed];
+                *slot = original;
+            }
+            clear(group, requeues);
+            return;
+        }
         alignas(cmsghdr) char control[CMSG_SPACE(ViewCount * sizeof(int))]{};
         iovec body{header, used};
         msghdr packet{};
