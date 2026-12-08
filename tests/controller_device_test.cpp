@@ -125,7 +125,25 @@ int main() {
         state->reports = false;
         auto controller = device(state);
         rejects([&] { controller.enable_imu(); });
-        assert(!controller.changed_imu);
+        assert(!controller.changed_imu && state->menu_resets == 0);
+    }
+    {
+        const auto state = std::make_shared<FakeState>();
+        state->reports = false;
+        state->bluetooth_menu_available = true;
+        state->bluetooth_menu_stuck = true;
+        auto controller = device(state);
+        controller.enable_imu();
+        assert(state->menu_resets == 1 && controller.changed_imu && state->raw);
+        controller.close();
+    }
+    {
+        const auto state = std::make_shared<FakeState>();
+        state->reports = false;
+        state->bluetooth_menu_available = true;
+        auto controller = device(state);
+        rejects([&] { controller.enable_imu(); });
+        assert(state->menu_resets == 1 && !controller.changed_imu);
     }
     {
         const auto root = std::filesystem::temp_directory_path() /

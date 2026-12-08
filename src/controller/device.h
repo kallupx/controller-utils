@@ -22,6 +22,9 @@ class HidTransport {
     virtual bool menu_reports(bool) {
         return false;
     }
+    virtual bool reset_menu_reports() {
+        return false;
+    }
     virtual void close() noexcept = 0;
 };
 
@@ -43,6 +46,7 @@ class LinuxHidTransport final : public HidTransport {
     double now() override;
     void wait(double seconds) override;
     bool menu_reports(bool enabled) override;
+    bool reset_menu_reports() override;
     void close() noexcept override;
 };
 
