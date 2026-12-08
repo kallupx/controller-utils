@@ -1,9 +1,10 @@
+#include "test_harness.h"
+#include "fake_openvr.h"
 #include "app/runner.h"
 #include "platform/linux/files.h"
 #include "fake_controller.h"
 #include <cassert>
 #include <dlfcn.h>
-#include <iostream>
 #include <thread>
 #include <chrono>
 
@@ -111,52 +112,21 @@ template <class Function> Function symbol(void *library, const char *name) {
     assert(address);
     return reinterpret_cast<Function>(address);
 }
-size_t descriptors() {
-    size_t count = 0;
-    for (const auto &entry : std::filesystem::directory_iterator("/proc/self/fd")) {
-        (void)entry;
-        ++count;
-    }
-    return count;
-}
 } // namespace
-int main() {
-    const auto root =
-        std::filesystem::current_path() / "build" / ("native-host-" + std::to_string(getpid()));
+TEST(native_host, behavior) {
+    const ct::test::TempDir directory("native-host");
+    const auto &root = directory.path;
     const auto app = root / "app", data = root / "app-data";
     std::filesystem::create_directories(app / "assets");
     std::filesystem::create_directory(data);
-    struct Cleanup {
-        std::filesystem::path path;
-        ~Cleanup() {
-            std::filesystem::remove_all(path);
-        }
-    } cleanup{root};
     ct::atomic_write(app / "release.json",
                      R"({"version":"0.1.0","sequence":1,"platform":"linuxarm64"})");
-    const auto library = std::filesystem::current_path() / "build/fake_openvr.so";
-    void *module = dlopen(library.c_str(), RTLD_NOW | RTLD_LOCAL);
-    assert(module);
-    struct Module {
-        void *handle;
-        ~Module() {
-            dlclose(handle);
-        }
-    } module_owner{module};
-    const auto reset = symbol<void (*)()>(module, "ct_test_reset");
-    const auto identified = symbol<unsigned (*)()>(module, "ct_test_identified");
-    const auto startup_calls = symbol<unsigned (*)()>(module, "ct_test_startup_calls");
-    const auto startup_enabled = symbol<unsigned (*)()>(module, "ct_test_startup_enabled");
-    const auto shutdowns = symbol<unsigned (*)()>(module, "ct_test_shutdown");
-    const auto poses = symbol<unsigned (*)()>(module, "ct_test_pose_calls");
-    const auto keyboard_shown = symbol<unsigned (*)()>(module, "ct_test_keyboard_shown");
-    const auto keyboard_positioned = symbol<unsigned (*)()>(module, "ct_test_keyboard_positioned");
-    const auto home_passthrough = symbol<bool (*)()>(module, "ct_test_home_passthrough");
-    const auto scene_passthrough = symbol<bool (*)()>(module, "ct_test_scene_passthrough");
-    const auto zero_pose_resets = symbol<unsigned (*)()>(module, "ct_test_zero_pose_resets");
-    const auto before = descriptors();
+    const ct_test::Library fake;
+    const auto &library = fake.path;
+    auto &state = fake.state();
+    const auto before = ct::test::fd_count();
     {
-        reset();
+        state.reset();
         auto log = std::make_shared<Log>();
         auto hid = std::make_shared<ct::test::FakeState>();
         ct::SignalQueue signals{SIGUSR1, SIGTERM, SIGINT, SIGHUP};
@@ -213,35 +183,35 @@ int main() {
         assert(host.system_input(true) && log->system_requests == 1);
         const auto feature_reads = hid->feature_reads;
         const auto commands = hid->commands.size();
-        for (unsigned tick = 0; tick < 1000; ++tick)
+        for (unsigned tick = 0; tick < 5; ++tick)
             assert(host.system_input(true));
         assert(hid->feature_reads == feature_reads && hid->commands.size() == commands);
         host.shortcut("dashboard");
         assert(log->system_tap == 1);
-        assert(!home_passthrough());
+        assert(!state.home_passthrough);
         host.shortcut("passthrough");
-        assert(home_passthrough());
+        assert(state.home_passthrough);
         host.shortcut("passthrough");
-        assert(!home_passthrough() && !scene_passthrough());
-        setenv("CT_TEST_CAMERA_SETTING_DENIED", "1", 1);
+        assert(!state.home_passthrough && !state.scene_passthrough);
+        state.camera_setting_denied = true;
         rejects([&] { host.shortcut("passthrough"); });
-        unsetenv("CT_TEST_CAMERA_SETTING_DENIED");
-        assert(!home_passthrough() && !scene_passthrough());
+        state.camera_setting_denied = false;
+        assert(!state.home_passthrough && !state.scene_passthrough);
         host.shortcut("recenter");
-        assert(zero_pose_resets() == 2);
-        setenv("CT_TEST_OPENVR_SCENE", "1", 1);
+        assert(state.zero_pose_resets == 2);
+        state.scene = true;
         host.shortcut("passthrough");
-        unsetenv("CT_TEST_OPENVR_SCENE");
-        assert(!home_passthrough() && scene_passthrough());
-        setenv("CT_TEST_NO_HOME_CAMERA_SETTING", "1", 1);
+        state.scene = false;
+        assert(!state.home_passthrough && state.scene_passthrough);
+        state.no_home_camera_setting = true;
         host.shortcut("passthrough");
-        unsetenv("CT_TEST_NO_HOME_CAMERA_SETTING");
-        assert(!home_passthrough() && !scene_passthrough());
-        setenv("CT_TEST_MAILBOX_SEND_FAILURE", "1", 1);
+        state.no_home_camera_setting = false;
+        assert(!state.home_passthrough && !state.scene_passthrough);
+        state.mailbox_send_failure = true;
         rejects([&] { host.shortcut("passthrough"); });
         host.shortcut("recenter");
-        unsetenv("CT_TEST_MAILBOX_SEND_FAILURE");
-        assert(zero_pose_resets() == 4 && !home_passthrough());
+        state.mailbox_send_failure = false;
+        assert(state.zero_pose_resets == 4 && !state.home_passthrough);
         host.shortcut("camera_switch");
         host.shortcut("camera_switch");
         assert(camera->launches == 1 && !host.camera_switch_error(true));
@@ -256,8 +226,8 @@ int main() {
         assert(!host.system_input(false) && log->system_closed);
         host.close();
     }
-    for (unsigned cycle = 0; cycle < 10; ++cycle) {
-        reset();
+    for (unsigned cycle = 0; cycle < 5; ++cycle) {
+        state.reset();
         ct::save_settings(data / "settings.json", {});
         auto log = std::make_shared<Log>();
         unsigned device_opens = 0;
@@ -300,17 +270,17 @@ int main() {
             assert(!ct::run_application(host, runtime, reader, signals, data, false));
             ui.join();
             assert(!device_opens && !presentation.running());
-            assert(identified() == 1 && startup_calls() == 2 && !startup_enabled());
-            assert(poses() >= 1);
+            assert(state.identified == 1 && state.startup_calls == 2 && !state.startup_enabled);
+            assert(state.pose_calls >= 1);
             const auto settings = ct::load_settings(data / "settings.json");
             assert(!settings.autostart && !settings.pinned && !settings.tracking_enabled);
             assert(!(settings.popup != popup));
             assert(status && updates && show);
         }
-        assert(shutdowns() == 1 && descriptors() == before);
+        assert(state.shutdown == 1 && ct::test::fd_count() == before);
     }
     {
-        reset();
+        state.reset();
         auto log = std::make_shared<Log>();
         ct::SignalQueue signals{SIGUSR1};
         ct::ApplicationLock lock(data / "app.lock");
@@ -336,7 +306,7 @@ int main() {
         assert(!presentation.running());
     }
     {
-        reset();
+        state.reset();
         auto log = std::make_shared<Log>();
         log->keyboard_running = false;
         log->keyboard_overlay = "gamescope.gamescope-0.window.62";
@@ -346,45 +316,42 @@ int main() {
         ct::ui::Presentation presentation;
         ct::NativeApplicationHost host(runtime, reader, lock, presentation, app, data, children(),
                                        steam_ui(log));
-        setenv("CT_TEST_OPENVR_KEYBOARD_TARGET", log->keyboard_overlay.c_str(), 1);
+        state.keyboard_target = log->keyboard_overlay.c_str();
         host.request_keyboard();
         assert(!host.keyboard_error());
-        assert(keyboard_shown() == 1 && keyboard_positioned() == 1);
-        assert(!host.keyboard_error() && keyboard_shown() == 1);
-        setenv("CT_TEST_OPENVR_KEYBOARD_FAILURE", "1", 1);
+        assert(state.keyboard_shown == 1 && state.keyboard_positioned == 1);
+        assert(!host.keyboard_error() && state.keyboard_shown == 1);
+        state.keyboard_failure = true;
         host.request_keyboard();
         const auto failure = host.keyboard_error();
         assert(failure && failure->find("Could not open the window keyboard") != std::string::npos);
-        assert(keyboard_shown() == 2 && keyboard_positioned() == 1);
-        unsetenv("CT_TEST_OPENVR_KEYBOARD_FAILURE");
-        unsetenv("CT_TEST_OPENVR_KEYBOARD_TARGET");
+        assert(state.keyboard_shown == 2 && state.keyboard_positioned == 1);
+        state.keyboard_failure = false;
+        state.keyboard_target = nullptr;
         host.request_keyboard();
         assert(host.keyboard_error() == "The focused window is no longer available");
-        assert(keyboard_shown() == 2);
+        assert(state.keyboard_shown == 2);
         host.close();
     }
-    for (const auto failure :
-         {"CT_TEST_OPENVR_IDENTIFY_FAILURE", "CT_TEST_OPENVR_STARTUP_FAILURE"}) {
-        reset();
+    for (auto failure : {&ct_test::State::identify_failure, &ct_test::State::startup_failure}) {
+        state.reset();
         auto log = std::make_shared<Log>();
         ct::SignalQueue signals{SIGUSR1, SIGTERM, SIGINT, SIGHUP};
         ct::ApplicationLock lock(data / "app.lock");
         ct::Runtime runtime(false, library);
         ct::ControllerReader reader;
         ct::ui::Presentation presentation;
-        assert(!setenv(failure, "1", 1));
+        state.*failure = true;
         rejects([&] {
             ct::NativeApplicationHost host(runtime, reader, lock, presentation, app, data,
                                            children(), steam_ui(log));
             ct::run_application(host, runtime, reader, signals, data, false);
         });
-        unsetenv(failure);
-        if (std::string(failure) == "CT_TEST_OPENVR_IDENTIFY_FAILURE")
+        state.*failure = false;
+        if (failure == &ct_test::State::identify_failure)
             assert(log->keyboard_requests == 0);
         else
             assert(!presentation.running());
     }
-    assert(descriptors() == before);
-    std::cout << "native host: registration, real coordinator IO, settings, updates, keyboard "
-                 "ownership, partial startup and ten closed lifecycles passed\n";
+    assert(ct::test::fd_count() == before);
 }

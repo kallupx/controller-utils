@@ -41,7 +41,6 @@ class TrackingSessionView {
     virtual std::optional<BodyPoseMessage> step(const std::vector<ControllerInput> &reports) = 0;
     virtual void acquire() = 0;
     virtual void recenter() = 0;
-    virtual void rebase(const RigidPose &delta) = 0;
     virtual json::Value presentation() = 0;
     virtual void close() = 0;
 };

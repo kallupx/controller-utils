@@ -1,3 +1,5 @@
+#include "test_harness.h"
+#include "fake_openvr.h"
 #include "platform/linux/files.h"
 #include "app/settings.h"
 #include "platform/linux/resource.h"
@@ -8,7 +10,6 @@
 #include <cstdlib>
 #include <dlfcn.h>
 #include <filesystem>
-#include <iostream>
 #include <stdexcept>
 #include <string>
 #include <sys/stat.h>
@@ -25,17 +26,9 @@ template <class Function> void rejects(Function function, const std::string &mes
     assert(rejected);
 }
 } // namespace
-int main() {
-    const auto root = std::filesystem::temp_directory_path() /
-                      ("controller-utils-platform-" + std::to_string(getpid()));
-    if (!std::filesystem::create_directory(root))
-        throw std::runtime_error("test directory already exists");
-    struct Cleanup {
-        std::filesystem::path path;
-        ~Cleanup() {
-            std::filesystem::remove_all(path);
-        }
-    } cleanup{root};
+TEST(platform_runtime, behavior) {
+    const ct::test::TempDir directory("platform");
+    const auto &root = directory.path;
     const auto settings = root / "data/settings.json";
     ct::atomic_write(settings, "abc");
     assert(ct::read_file(settings, 3) == "abc");
@@ -109,46 +102,39 @@ int main() {
     rejects([&] { ct::sleep_for(-1); });
     rejects([&] { ct::Runtime runtime(false, "/missing/controller-utils-openvr.so"); },
             "unavailable");
-    const auto library = std::filesystem::absolute("build/fake_openvr.so").string();
-    void *handle = dlopen(library.c_str(), RTLD_NOW | RTLD_LOCAL);
-    assert(handle);
-    const auto reset = reinterpret_cast<void (*)()>(dlsym(handle, "ct_test_reset"));
-    const auto initialized = reinterpret_cast<unsigned (*)()>(dlsym(handle, "ct_test_initialized"));
-    const auto shutdown = reinterpret_cast<unsigned (*)()>(dlsym(handle, "ct_test_shutdown"));
-    const auto type = reinterpret_cast<unsigned (*)()>(dlsym(handle, "ct_test_application_type"));
-    assert(reset && initialized && shutdown && type);
-    const auto reset_address = reinterpret_cast<const void *>(reset);
+    const ct_test::Library fake;
+    const auto &library = fake.path;
+    auto &state = fake.state();
+    const auto reset_address = reinterpret_cast<const void *>(fake.get);
     const auto module = ct::steamvr::Module::loaded(reset_address, library.c_str());
     assert(module.contains(reset_address, 1, true));
     rejects([&] { ct::steamvr::Module::loaded(reset_address, "/wrong/fake_openvr.so"); });
-    reset();
+    state.reset();
     {
         ct::Runtime runtime(false, library);
-        assert(initialized() == 1 && !shutdown() && type() == 3);
+        assert(state.initialized == 1 && !state.shutdown && state.application_type == 3);
         rejects([&] { runtime.path_handle("/user/head"); }, "FnTable:IVRPaths_002");
         rejects([&] { runtime.path_handle(""); }, "empty");
         runtime.close();
         runtime.close();
-        assert(shutdown() == 1);
+        assert(state.shutdown == 1);
         rejects([&] { runtime.head_pose(); }, "closed");
         rejects([&] { runtime.path_handle("/user/head"); }, "closed");
     }
-    reset();
+    state.reset();
     {
         ct::Runtime runtime(true, library);
-        assert(type() == 2 && runtime.overlay);
+        assert(state.application_type == 2 && runtime.overlay);
     }
-    assert(initialized() == 1 && shutdown() == 1);
-    reset();
-    setenv("CT_TEST_OPENVR_INIT_FAILURE", "1", 1);
+    assert(state.initialized == 1 && state.shutdown == 1);
+    state.reset();
+    state.init_failure = true;
     rejects([&] { ct::Runtime runtime(false, library); }, "OpenVR background init: 100");
-    unsetenv("CT_TEST_OPENVR_INIT_FAILURE");
-    assert(initialized() == 1 && !shutdown());
-    reset();
-    setenv("CT_TEST_OPENVR_INTERFACE_FAILURE", "1", 1);
+    state.init_failure = false;
+    assert(state.initialized == 1 && !state.shutdown);
+    state.reset();
+    state.interface_failure = true;
     rejects([&] { ct::Runtime runtime(false, library); }, "IVRSystem_026: 105");
-    unsetenv("CT_TEST_OPENVR_INTERFACE_FAILURE");
-    assert(initialized() == 1 && shutdown() == 1);
-    dlclose(handle);
-    std::cout << "platform/runtime: atomic data, hashing, bounded IO and OpenVR ownership passed\n";
+    state.interface_failure = false;
+    assert(state.initialized == 1 && state.shutdown == 1);
 }

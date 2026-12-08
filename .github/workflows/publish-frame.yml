@@ -36,13 +36,7 @@ jobs:
         run: |
           version=$(python3 -c 'import json; print(json.load(open("release.json"))["version"])')
           test "$RELEASE_TAG" = "v$version"
-          python3 tools/frame_sdk.py build/frame-sdk
-          make -j4 frame-optical build/optical_session_test build/tracked_input_test CPPFLAGS=-Ibuild/frame-sdk
-          if test "$RELEASE_TAG" = v0.3.0; then
-            make -j2 build/frame-legacy-launcher build/frame-legacy-cleanup
-          fi
-          ./build/optical_session_test
-          ./build/tracked_input_test
+          make -j4 frame-optical check-unit
           python3 -m unittest discover -s tests -p 'test_stage_frame.py'
           python3 -m unittest discover -s tests -p 'test_frame_update.py'
           mkdir dist
@@ -54,7 +48,6 @@ jobs:
       - name: Sign Frame packages
         env:
           RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
-          RELEASE_TAG: ${{ github.ref_name }}
           GH_TOKEN: ${{ github.token }}
         run: |
           if test -z "$RELEASE_SIGNING_KEY"; then
@@ -68,13 +61,7 @@ jobs:
           for channel in stable beta; do
             python3 tools/sign_frame_release.py --channel "$channel" --key "$key" dist/controller-utils-frame-"$channel"-*.tar.gz
           done
-          if test "$RELEASE_TAG" = v0.3.0; then
-            gh release download v0.2.0 --pattern 'latest.json' --pattern 'latest.sig' \
-              --pattern 'controller-utils-0.2.0-14-linuxarm64.tar.gz' --dir build/legacy-release
-            python3 tools/build_legacy_bridge.py --reference build/legacy-release --output dist --key "$key"
-          else
-            gh release download v0.3.0 --pattern 'latest.json' --pattern 'latest-stable.json' --dir dist
-          fi
+          gh release download v0.3.0 --pattern 'latest.json' --pattern 'latest-stable.json' --dir dist
       - name: Publish signed release
         env:
           GH_TOKEN: ${{ github.token }}

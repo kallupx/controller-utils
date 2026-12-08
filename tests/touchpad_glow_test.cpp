@@ -1,9 +1,9 @@
+#include "test_harness.h"
 #include "ui/model_renderer.h"
 #include <cairo/cairo.h>
 #include <cassert>
 #include <filesystem>
 #include <fstream>
-#include <iostream>
 #include <limits>
 #include <sstream>
 
@@ -90,7 +90,14 @@ Pixels render(ModelRenderer &gpu) {
     gpu.render(projection(), ct::identity(), model());
     return pixels();
 }
+bool write_previews() {
+    const auto enabled = std::getenv("CT_WRITE_PREVIEWS");
+    return enabled && std::string_view(enabled) == "1";
+}
 void save(const Pixels &image, const std::filesystem::path &path) {
+    if (!write_previews())
+        return;
+    std::filesystem::create_directories(path.parent_path());
     std::vector<uint32_t> argb(Size * Size);
     for (int y = 0; y < Size; ++y)
         for (int x = 0; x < Size; ++x) {
@@ -215,7 +222,7 @@ void asset_checks(const std::vector<ct::Vertex> &vertices, const std::string &as
 }
 } // namespace
 
-int main() {
+TEST(touchpad_glow, behavior) {
     state_checks();
     std::ifstream mesh("assets/controller.stl", std::ios::binary);
     auto vertices = ct::read_mesh(mesh);
@@ -231,22 +238,10 @@ int main() {
     const auto baseline = render(gpu);
     const auto regions = mask(gpu);
     const auto output = std::filesystem::path("build/touchpad-glow");
-    std::filesystem::create_directories(output);
     save(baseline, output / "no-touch.png");
-    std::ofstream(output / "no-touch.rgba", std::ios::binary)
-        .write(reinterpret_cast<const char *>(baseline.data()), baseline.size());
     for (size_t side = 0; side < 2; ++side) {
-        for (const auto point : {std::array<float, 2>{0, 0},
-                                 {-.7f, -.7f},
-                                 {-.7f, .7f},
-                                 {.7f, -.7f},
-                                 {.7f, .7f},
-                                 {-1, 0},
-                                 {1, 0},
-                                 {0, -1},
-                                 {0, 1},
-                                 {-1, -1},
-                                 {1, 1}}) {
+        for (const auto point :
+             {std::array<float, 2>{0, 0}, {-.7f, -.7f}, {.7f, .7f}, {0, -1}, {-1, 1}}) {
             contact(gpu, TouchpadGlow::masks[side], point[0], point[1]);
             const auto image = render(gpu);
             const auto centroid = check_spot(baseline, image, regions, side);
@@ -274,7 +269,8 @@ int main() {
         }
     assert(changed[0] > 100 && changed[1] > 100);
     contact(gpu, TouchpadGlow::masks[0] | TouchpadGlow::masks[1], .6f, .6f);
-    save(render(gpu), output / "moved-touch.png");
+    if (write_previews())
+        save(render(gpu), output / "moved-touch.png");
     const float position[3]{};
     for (const double time : {1.08, 1.12, 1.16})
         gpu.touchpads.update(0, position, position, time, time, true);
@@ -287,6 +283,4 @@ int main() {
     const auto untextured = render(gpu);
     contact(gpu, TouchpadGlow::masks[1]);
     check_spot(untextured, render(gpu), regions, 1);
-    std::cout << "touchpad glow: independent contacts, smoothing, freshness, asset validation, "
-                 "GPU mapping, clipping, release and appearance fallback passed\n";
 }

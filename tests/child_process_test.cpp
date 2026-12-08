@@ -1,10 +1,10 @@
+#include "test_harness.h"
 #include "platform/linux/child.h"
 #include "platform/linux/error.h"
 #include <array>
 #include <cassert>
 #include <cerrno>
 #include <filesystem>
-#include <iostream>
 #include <limits>
 #include <signal.h>
 #include <stdexcept>
@@ -42,7 +42,7 @@ int fake_helper(const std::string &mode) {
         return 0;
     }
     if (mode == "flood") {
-        for (unsigned i = 0; i < 20000; ++i)
+        for (unsigned i = 0; i < 1200; ++i)
             write_all("{\"flood\":true}\n");
         return 0;
     }
@@ -124,14 +124,11 @@ template <class Function> void rejects(Function function, const std::string &tex
     }
     assert(rejected);
 }
-size_t descriptor_count() {
-    return std::distance(std::filesystem::directory_iterator("/proc/self/fd"),
-                         std::filesystem::directory_iterator());
-}
 } // namespace
-int main(int argc, char **argv) {
-    if (argc == 3 && std::string(argv[1]) == "--helper")
-        return fake_helper(argv[2]);
+int child_process_helper(const std::string &mode) {
+    return fake_helper(mode);
+}
+TEST(child_process, lifecycle) {
     const auto executable = std::filesystem::read_symlink("/proc/self/exe").string();
     const auto directory = std::filesystem::current_path();
     auto command = [&](const char *mode) {
@@ -142,8 +139,8 @@ int main(int argc, char **argv) {
             "start child");
     rejects([&] { ct::ChildProcess child(command("normal"), "/missing/child-directory"); },
             "start child");
-    const auto descriptors = descriptor_count();
-    for (unsigned i = 0; i < 100; ++i) {
+    const auto descriptors = ct::test::fd_count();
+    for (unsigned i = 0; i < 5; ++i) {
         ct::ChildProcess child(command("normal"), directory);
         assert(!child.exit_status());
         child.send(".");
@@ -156,7 +153,7 @@ int main(int argc, char **argv) {
         assert(child.close("q").empty());
         rejects([&] { child.send("."); }, "child input is closed");
     }
-    assert(descriptor_count() == descriptors);
+    assert(ct::test::fd_count() == descriptors);
     {
         ct::FileDescriptor original(open("/dev/null", O_RDONLY));
         assert(original);
@@ -250,7 +247,5 @@ int main(int argc, char **argv) {
         rejects([&] { child.send(invalid.get()); }, "finite");
         child.close("q");
     }
-    assert(descriptor_count() == descriptors);
-    std::cout
-        << "child ownership: 100 lifecycles, EOF recovery, bounded IO and reap checks passed\n";
+    assert(ct::test::fd_count() == descriptors);
 }

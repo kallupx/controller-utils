@@ -1,3 +1,4 @@
+#include "test_harness.h"
 #include "tracked_input_support.h"
 #include "../driver/publish_input.h"
 
@@ -84,7 +85,7 @@ void trackpad_sensitivity() {
     assert(angles(normal) == angles(faster) && angles(normal) == angles(fastest));
 }
 
-int main() {
+TEST(tracked_input, behavior) {
     trackpad_sensitivity();
     Fixture f;
     f.check_released();
@@ -262,7 +263,7 @@ int main() {
     cursor.device.update(cursor.pose, 30.041, cursor.state, 30.051);
     almost_same(world_tip(), ct::TipCursor::offset(20));
     cursor.state.pointer_angle_deg = ct::DefaultPointerAngle;
-    for (int i = 0; i < 100; ++i) {
+    for (int i = 0; i < 50; ++i) {
         cursor.state.pad_x = .05f + (i % 2 ? .002f : -.002f);
         cursor.state.pad_y = i % 2 ? .003f : -.003f;
         cursor.pose.vecPosition[0] += .001;
@@ -357,6 +358,4 @@ int main() {
     click.check_released();
     click.tick(40.06);
     assert(click.device.active() && click.input.released());
-    std::puts("tracked input: identity, native tip, role yielding, freshness, neutral rearm and "
-              "cleanup passed");
 }

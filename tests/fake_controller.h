@@ -23,6 +23,7 @@ struct FakeState {
     uint8_t opcode = 0;
     int restoration_error = 0;
     int receive_error = 0;
+    unsigned reads_before_error = 0;
     std::deque<std::vector<uint8_t>> pending;
     std::vector<std::array<uint8_t, 64>> commands;
 };
@@ -62,9 +63,13 @@ class FakeTransport final : public ct::HidTransport {
         return result;
     }
     std::optional<std::vector<uint8_t>> receive(double timeout) override {
-        if (state->receive_error)
-            throw std::system_error(state->receive_error, std::generic_category());
+        if (state->receive_error) {
+            if (!state->reads_before_error)
+                throw std::system_error(state->receive_error, std::generic_category());
+            --state->reads_before_error;
+        }
         if (!state->pending.empty()) {
+            state->time += .001;
             auto packet = std::move(state->pending.front());
             state->pending.pop_front();
             return packet;

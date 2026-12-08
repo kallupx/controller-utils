@@ -1,6 +1,7 @@
 #include "application.h"
 #include "platform/linux/error.h"
 #include "platform/linux/resource.h"
+#include "tracking/math.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -490,7 +491,7 @@ void Application::step(bool awake, bool connected, const std::vector<ControllerI
             }
         } else if (name == "origin_changed") {
             if (session_)
-                session_->rebase(json::numbers<12>(json::field(event.get(), "transform")));
+                validate_pose(json::numbers<12>(json::field(event.get(), "transform")));
         } else if (name == "action")
             restart = action(event.get()) || restart;
     }

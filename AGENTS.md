@@ -23,15 +23,15 @@ Match CI (`.github/workflows/checks.yml`):
 
 ```sh
 make check-format
-make -j$(nproc) all build/frame-legacy-launcher build/frame-legacy-cleanup
-make check
+make -j$(nproc) all
+make -j$(nproc) check
 make -j$(nproc) check-sanitize
 ```
 
 - `make format` formats Python (`ruff`) and C++/JS (`clang-format`).
 - Headset binaries target Linux ARM64; `tools/stage_frame.py --channel stable` enforces `GLIBC <= 2.39`.
 - `tools/frame_*.py` and `packaging/frame_install.py` target Python 3.12 (`ruff.toml`).
-- Standalone `Makefile` targets (`driver_controllerutils_native.so`, `frame_input_hook.so`, `dashboard_test`, `tracked_input_test`) list header dependencies manually. Update them when adding new headers.
+- C++ object rules generate header dependencies automatically. The native suites are `build/unit_tests` and `build/ui_tests`.
 
 ## Code Style & Conventions
 

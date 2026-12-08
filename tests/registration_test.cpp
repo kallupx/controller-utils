@@ -1,14 +1,14 @@
+#include "test_harness.h"
 #include "app/registration.h"
 #include "platform/linux/files.h"
 #include "platform/linux/records.h"
 #include "platform/json.h"
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-parameter"
-#include "fake_openvr_interfaces.h"
+#include "fake_openvr.h"
 #pragma GCC diagnostic pop
 #include <cassert>
 #include <fstream>
-#include <iostream>
 #include <sys/wait.h>
 
 namespace {
@@ -126,7 +126,7 @@ void no_pending(const fs::path &path) {
         assert(entry.path().filename().string().find(".pending-") != 0);
 }
 } // namespace
-int main() {
+TEST(registration, behavior) {
     const auto root = fs::canonical("build") / ("registration-" + std::to_string(getpid()));
     {
         Fixture f(root);
@@ -238,5 +238,4 @@ int main() {
         assert(f.api.calls == 0);
         assert(chmod(f.home.c_str(), 0700) == 0);
     }
-    std::cout << "Native registration and rollback checks passed\n";
 }

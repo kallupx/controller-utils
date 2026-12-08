@@ -1,3 +1,4 @@
+#include "test_harness.h"
 #include "app/settings.h"
 #include "interaction/bindings.h"
 #include <cassert>
@@ -41,7 +42,7 @@ bool held(const BindingResult &result, Action action) {
 }
 } // namespace
 
-int main() {
+TEST(bindings, behavior) {
     const auto legacy = json::parse(
         R"({"brightness":100,"smoothing_ms":20,"pointer_buttons":131200,"steam_shortcuts":false})");
     const auto migrated = Settings::from_json(legacy.get());

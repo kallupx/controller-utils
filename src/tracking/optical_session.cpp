@@ -96,10 +96,6 @@ void OpticalSession::recenter() {
     if (!guide.started)
         guide.finish(raw_time());
 }
-void OpticalSession::rebase(const RigidPose &delta) {
-    validate_pose(delta);
-    // Optical poses use raw space. The renderer already applies the standing transform.
-}
 void OpticalSession::update_options(const Settings &options) {
     if (lit && options.brightness != settings.brightness)
         device->enable_ir(options.brightness);

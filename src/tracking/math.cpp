@@ -75,16 +75,6 @@ void validate_pose(const RigidPose &pose) {
         std::abs(dot(axes[1], axes[2])) > .001 || dot(cross(axes[0], axes[1]), axes[2]) < .999)
         throw std::invalid_argument("pose rotation must be right-handed and orthonormal");
 }
-RigidPose axes_transform(const Vector3 &x, const Vector3 &z, const Vector3 &position) {
-    if (!finite(x) || !finite(z) || !finite(position))
-        throw std::invalid_argument("invalid rigid frame");
-    if (std::abs(dot(x, x) - 1) > 1e-4 || std::abs(dot(z, z) - 1) > 1e-4 ||
-        std::abs(dot(x, z)) > 1e-4)
-        throw std::invalid_argument("rigid axes must be orthonormal");
-    const auto y = cross(z, x);
-    return {x[0], y[0],        z[0], position[0], x[1], y[1],
-            z[1], position[1], x[2], y[2],        z[2], position[2]};
-}
 Vector3 transform_point(const RigidPose &pose, const Vector3 &point) {
     validate_pose(pose);
     if (!finite(point))

@@ -1,11 +1,11 @@
+#include "test_harness.h"
 #include "ui/mesh.h"
 #include <cassert>
 #include <fstream>
-#include <iostream>
 #include <limits>
 #include <sstream>
 
-int main() {
+TEST(mesh, behavior) {
     std::ifstream file("assets/controller.stl", std::ios::binary);
     const auto vertices = ct::read_mesh(file);
     assert(vertices.size() == 150000);
@@ -108,6 +108,4 @@ int main() {
         }
         assert(rejected);
     }
-    std::cout << "controller mesh: CAD dimensions, unchanged styled geometry, appearance matching "
-                 "and malformed input checks passed\n";
 }

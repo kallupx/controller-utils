@@ -1,8 +1,8 @@
+#include "test_harness.h"
 #include "interaction/pose_math.h"
 #include <cassert>
-#include <iostream>
 
-int main() {
+TEST(pose_math, behavior) {
     ct::Matrix pose = {0, 1, 0, 0, -1, 0, 0, 0, 0, 0, 1, 0, 1, 2, 3, 1};
     const ct::Point point = {.1f, .2f, .3f};
     const auto restored = ct::transform(ct::inverse_rigid(pose), ct::transform(pose, point));
@@ -72,6 +72,4 @@ int main() {
                 }
     assert(!ct::fit_model_quad({0, 0, -.1f}, .1f, eyes));
     assert(ct::fit_model_quad({0, 0, -.3f}, .1f, eyes)->width > fitted->width);
-    std::cout << "renderer pose math: rotation, translation, inverse, scale and reflection "
-                 "rejection passed\n";
 }

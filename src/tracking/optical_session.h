@@ -79,7 +79,6 @@ class OpticalSession final : public TrackingSessionView {
     std::optional<BodyPoseMessage> step(const std::vector<ControllerInput> &reports) override;
     void acquire() override;
     void recenter() override;
-    void rebase(const RigidPose &delta) override;
     json::Value presentation() override;
     void close() override;
 };

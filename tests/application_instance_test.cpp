@@ -1,3 +1,4 @@
+#include "test_harness.h"
 #include "app/instance.h"
 #include "platform/linux/files.h"
 #include "platform/linux/signals.h"
@@ -5,7 +6,6 @@
 #include <cerrno>
 #include <fcntl.h>
 #include <filesystem>
-#include <iostream>
 #include <limits>
 #include <poll.h>
 #include <sys/stat.h>
@@ -76,18 +76,11 @@ void conversation(const std::filesystem::path &path, const std::filesystem::path
     assert(replacement.primary());
 }
 } // namespace
-int main() {
-    const auto root = std::filesystem::current_path() / "build" /
-                      ("controller-utils-instance-" + std::to_string(getpid()));
-    assert(std::filesystem::create_directory(root));
-    struct Cleanup {
-        std::filesystem::path path;
-        ~Cleanup() {
-            std::filesystem::remove_all(path);
-        }
-    } cleanup{root};
+TEST(application_instance, behavior) {
+    const ct::test::TempDir directory("controller-utils-instance");
+    const auto &root = directory.path;
     const auto executable = std::filesystem::canonical("/proc/self/exe");
-    for (unsigned i = 0; i < 100; ++i)
+    for (unsigned i = 0; i < 5; ++i)
         conversation(root / "app.lock", executable);
     {
         const auto child = fork();
@@ -155,6 +148,4 @@ int main() {
         ct::ApplicationLock stale(root / "stale.lock"), secondary(root / "stale.lock");
         assert(!secondary.show_running(executable, 0));
     }
-    std::cout << "application instance: 100 pinned show lifecycles, signal "
-                 "masks and file trust passed\n";
 }

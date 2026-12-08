@@ -1,10 +1,10 @@
+#include "test_harness.h"
 #include "steamvr/ui_gate.h"
 #include "steamvr/code.h"
 #include "steamvr/image.h"
 #include <cassert>
 #include <cstring>
 #include <elf.h>
-#include <iostream>
 #include <stdexcept>
 #include <string>
 
@@ -83,7 +83,7 @@ template <class F> void rejects(F fn) {
     assert(failed);
 }
 } // namespace
-int main() {
+TEST(resilience_gates, behavior) {
     using namespace ct::steamvr;
     auto first = image(0x1100);
     auto second = image(0x1400, 0x80);
@@ -187,5 +187,4 @@ int main() {
                                              context_hash.c_str(), beam_register}});
         });
     }
-    std::cout << "gate discovery relocation and rejection passed\n";
 }

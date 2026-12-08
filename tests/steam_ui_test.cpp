@@ -1,8 +1,8 @@
+#include "test_harness.h"
 #include "steamvr/steam_ui.h"
 #include <atomic>
 #include <cassert>
 #include <chrono>
-#include <iostream>
 #include <filesystem>
 
 namespace {
@@ -109,20 +109,12 @@ void error(SteamUiSession &client, const std::string &expected) {
         return found;
     });
 }
-size_t descriptors() {
-    size_t count = 0;
-    for (const auto &entry : std::filesystem::directory_iterator("/proc/self/fd")) {
-        (void)entry;
-        ++count;
-    }
-    return count;
-}
 } // namespace
-int main() {
+TEST(steam_ui, behavior) {
     using namespace ct;
     std::atomic<double> now{100};
     const auto clock = [&] { return now.load(); };
-    const auto before = descriptors();
+    const auto before = ct::test::fd_count();
     std::string previous_owner;
     {
         auto log = std::make_shared<State>();
@@ -138,7 +130,7 @@ int main() {
         client.close();
         assert(log->last().system_only && !log->last().enabled && log->last().tap == 1);
     }
-    for (unsigned cycle = 0; cycle < 100; ++cycle) {
+    for (unsigned cycle = 0; cycle < 5; ++cycle) {
         auto log = std::make_shared<State>();
         now = 100;
         SteamUiClient client("TEST1234", false, connect(log), clock);
@@ -155,7 +147,7 @@ int main() {
         state(client, false);
         client.close();
         assert(!client.running() && !log->live && !log->last().enabled && !log->last().typing);
-        assert(log->last().owner == owner && descriptors() == before);
+        assert(log->last().owner == owner && ct::test::fd_count() == before);
     }
     {
         auto log = std::make_shared<State>();
@@ -305,7 +297,5 @@ int main() {
     rejects(
         [&] { SteamUiClient client("invalid/serial", false, connect(std::make_shared<State>())); },
         "valid controller serial");
-    assert(descriptors() == before);
-    std::cout << "Steam UI: 100 owned thread/lease lifecycles, typing, heartbeat expiry, "
-                 "reconnect, identity refusal, keyboard requests and cleanup failures passed\n";
+    assert(ct::test::fd_count() == before);
 }

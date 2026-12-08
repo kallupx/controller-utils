@@ -1,3 +1,4 @@
+#include "test_harness.h"
 #include "steamvr/shortcuts.h"
 #include "steamvr/module.h"
 #include <cassert>
@@ -52,7 +53,7 @@ template <class Function> void rejects(Function function, const std::string &exp
 }
 } // namespace
 
-int main() {
+TEST(native_shortcuts, behavior) {
     {
         struct Fixture {
             char name[19] = "16CHmdSystemLatest";

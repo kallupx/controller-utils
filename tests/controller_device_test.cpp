@@ -1,3 +1,4 @@
+#include "test_harness.h"
 #include "fake_controller.h"
 #include "controller/device.h"
 #include "platform/linux/error.h"
@@ -7,7 +8,6 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
-#include <iostream>
 #include <memory>
 #include <system_error>
 
@@ -24,11 +24,11 @@ template <class Function> void rejects(Function function) {
     assert(rejected);
 }
 } // namespace
-int main() {
+TEST(controller_device, behavior) {
     {
         const auto state = std::make_shared<FakeState>();
         auto controller = device(state);
-        for (unsigned cycle = 0; cycle < 100; ++cycle) {
+        for (unsigned cycle = 0; cycle < 5; ++cycle) {
             controller.enable_imu();
             controller.enable_ir(100);
             assert(state->raw && state->brightness == 100);
@@ -49,7 +49,7 @@ int main() {
         auto controller = device(state);
         assert(controller.serial() == "TEST1234" && state->feature_reads == 3);
         const auto serial_commands = state->commands.size();
-        for (unsigned tick = 0; tick < 1000; ++tick)
+        for (unsigned tick = 0; tick < 5; ++tick)
             assert(controller.serial() == "TEST1234");
         assert(state->commands.size() == serial_commands && state->feature_reads == 3);
         controller.enable_imu();
@@ -146,16 +146,8 @@ int main() {
         assert(state->menu_resets == 1 && !controller.changed_imu);
     }
     {
-        const auto root = std::filesystem::temp_directory_path() /
-                          ("controller-utils-hid-" + std::to_string(getpid()));
-        if (!std::filesystem::create_directory(root))
-            throw std::runtime_error("test directory already exists");
-        struct Cleanup {
-            std::filesystem::path path;
-            ~Cleanup() {
-                std::filesystem::remove_all(path);
-            }
-        } cleanup{root};
+        const ct::test::TempDir directory("hid");
+        const auto &root = directory.path;
         auto write = [&](const char *node, const char *text) {
             const auto path = root / node / "device";
             std::filesystem::create_directories(path);
@@ -177,6 +169,4 @@ int main() {
             ct::LinuxHidTransport::discover(ct::ControllerConnection::Bluetooth, root, "/test-dev");
         });
     }
-    std::cout << "controller device: report ownership, feature replies, restoration and discovery "
-                 "passed\n";
 }

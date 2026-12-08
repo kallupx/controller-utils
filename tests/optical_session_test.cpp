@@ -1,9 +1,59 @@
-#include "session_replay.h"
+#include "test_harness.h"
+#include "fake_controller.h"
+#include "platform/linux/child.h"
 #include "tracking/optical_session.h"
 #include <cassert>
 #include <fcntl.h>
+#include <netinet/in.h>
 
 namespace {
+class Runtime final : public ct::RuntimeView {
+  public:
+    bool awake = true;
+    ct::RigidPose head{1, 0, 0, 0, 0, 1, 0, 1.6, 0, 0, 1, 0};
+    std::optional<unsigned> dashboard_pointer;
+    bool cursor_available = false, cursor_active = false;
+    std::string serial(uint32_t index) override {
+        return index == 0 ? "HEADSET" : "controllerutils-sc26-input-TEST1234";
+    }
+    std::optional<ct::RigidPose> head_pose(int = 1) override {
+        return awake ? std::optional<ct::RigidPose>(head) : std::nullopt;
+    }
+    std::optional<unsigned> primary_dashboard_device() override {
+        return dashboard_pointer;
+    }
+    bool set_menu_cursor(ct::MenuCursor mode) override {
+        cursor_active = mode == ct::MenuCursor::Touchpad && cursor_available;
+        return cursor_active;
+    }
+};
+
+struct FilterState {
+    std::vector<ct::FilterEvent> pending;
+    bool stopped = false, confirm = true, enabled = false;
+};
+class FakeSteamUi final : public ct::SteamUiSession {
+    FilterState &state;
+
+  public:
+    explicit FakeSteamUi(FilterState &state) : state(state) {}
+    bool running() const override {
+        return !state.stopped;
+    }
+    void send(const ct::FilterRequest &request) override {
+        state.enabled = request.enabled;
+        if (state.confirm)
+            state.pending.emplace_back(ct::FilterState{request.enabled, request.enabled ? 0 : -1,
+                                                       "TEST1234", ct::monotonic_time(), "off"});
+    }
+    std::vector<ct::FilterEvent> poll() override {
+        return std::exchange(state.pending, {});
+    }
+    void close() override {
+        state.stopped = true;
+    }
+};
+
 int64_t micros = 100000000;
 int pair_fd[2]{}, gate_fd[2]{}, beam_fd[2]{};
 int input_connect_error = 0;
@@ -50,12 +100,24 @@ class Camera final : public ct::ChildChannel {
 } // namespace
 extern "C" int __real_clock_gettime(clockid_t, timespec *);
 extern "C" int __wrap_clock_gettime(clockid_t id, timespec *out) {
-    if (id != CLOCK_MONOTONIC && id != CLOCK_MONOTONIC_RAW)
+    if (!ct::test::wrap_optical || (id != CLOCK_MONOTONIC && id != CLOCK_MONOTONIC_RAW))
         return __real_clock_gettime(id, out);
     *out = {micros / 1000000, (micros % 1000000) * 1000};
     return 0;
 }
-extern "C" int __wrap_connect(int fd, const sockaddr *addr, socklen_t) {
+extern "C" int __real_connect(int, const sockaddr *, socklen_t);
+extern "C" int __wrap_connect(int fd, const sockaddr *addr, socklen_t size) {
+    if (ct::test::debugger_port && addr->sa_family == AF_INET && size == sizeof(sockaddr_in)) {
+        auto endpoint = *reinterpret_cast<const sockaddr_in *>(addr);
+        if (endpoint.sin_port == htons(8080) &&
+            endpoint.sin_addr.s_addr == htonl(INADDR_LOOPBACK)) {
+            endpoint.sin_port = htons(ct::test::debugger_port);
+            return __real_connect(fd, reinterpret_cast<const sockaddr *>(&endpoint), size);
+        }
+    }
+    if (!ct::test::wrap_optical)
+        return __real_connect(fd, addr, size);
+
     assert(addr->sa_family == AF_UNIX);
     const auto &socket = *reinterpret_cast<const sockaddr_un *>(addr);
     if (std::strstr(socket.sun_path + 1, ".beam.")) {
@@ -71,11 +133,12 @@ extern "C" int __wrap_connect(int fd, const sockaddr *addr, socklen_t) {
     }
     return dup3(gate ? gate_fd[0] : pair_fd[0], fd, O_CLOEXEC) < 0 ? -1 : 0;
 }
-int main() {
+TEST(optical_session, acquisition_input_and_resume) {
+    const ct::test::ScopedWrapOptical wrap;
     assert(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, pair_fd) == 0);
     assert(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, gate_fd) == 0);
     assert(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, beam_fd) == 0);
-    session_replay::Runtime runtime;
+    Runtime runtime;
     runtime.dashboard_pointer = 3;
     auto hid = std::make_shared<ct::test::FakeState>();
     auto device =
@@ -84,10 +147,7 @@ int main() {
         "HEADSET", {1, "TEST1234", {{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}}, {}}, {0, .01, -.02}, false};
     Camera *camera{};
     std::optional<ct::TrackingCalibration> saved;
-    auto filter = std::make_shared<session_replay::ChildState>();
-    auto log = ct::json::parse("[]");
-    auto *events = log.get();
-    double stamp = 0;
+    FilterState filter;
     const auto make_camera =
         [&](const std::vector<std::string> &args) -> std::unique_ptr<ct::ChildChannel> {
         assert(args.front() == "/usr/bin/python3" &&
@@ -97,7 +157,7 @@ int main() {
         return child;
     };
     const auto make_filter = [&](const std::string &, bool) {
-        return std::make_unique<session_replay::SteamUi>(filter, stamp, events);
+        return std::make_unique<FakeSteamUi>(filter);
     };
     ct::OpticalSession session(runtime, device, cal, {}, "/test", make_camera, make_filter,
                                [&](const auto &value) { saved = value; });
@@ -121,7 +181,7 @@ int main() {
         micros += 5000;
         if (!stalled)
             report.report.sensor_tick += 5000;
-        report.received = stamp = ct::monotonic_time();
+        report.received = ct::monotonic_time();
         session.controls(report, ui, false);
         auto pose = session.step({report});
         receive();
@@ -167,11 +227,11 @@ int main() {
         assert(step());
     assert(!(packet.input.flags & 1));
     input_connect_error = ECONNREFUSED;
-    filter->confirm = false;
+    filter.confirm = false;
     for (int i = 0; i < 160; ++i)
         assert(step());
     assert(!(packet.input.flags & 1));
-    filter->confirm = true;
+    filter.confirm = true;
     for (int i = 0; i < 40; ++i)
         assert(step());
     assert(!(packet.input.flags & 1));
@@ -188,6 +248,19 @@ int main() {
     assert(step() && step() && packet.input.trigger > .5);
     report.report.triggers[1] = 0;
     assert(step() && step() && packet.input.trigger == 0);
+    const auto pressure = [&](double force) {
+        report.report.buttons = 0x02200000;
+        report.report.left_pad[2] = report.report.right_pad[2] = force;
+        assert(step() && step());
+        assert((packet.input.buttons & 80u) == 80u);
+        assert(bool(packet.input.buttons & 32u) == bool(packet.input.buttons & 128u));
+        return bool(packet.input.buttons & 32u);
+    };
+    assert(!pressure(.09));
+    assert(pressure(.14));
+    assert(pressure(.09));
+    assert(!pressure(.06));
+    report.report.left_pad[2] = report.report.right_pad[2] = 0;
     ct::BindingResult remapped;
     remapped.held.set(ct::binding_index(ct::BindingAction::Select));
     remapped.click = 0x80 | 0x100;
@@ -206,11 +279,11 @@ int main() {
     for (int i = 0; i < 120; ++i)
         assert(step());
     assert(hid->bluetooth_menu_active);
-    filter->confirm = false;
+    filter.confirm = false;
     for (int i = 0; i < 160; ++i)
         assert(step());
     assert(!hid->bluetooth_menu_active && !(packet.input.flags & 1));
-    filter->confirm = true;
+    filter.confirm = true;
     ui = false;
     assert(step() && step() && !(packet.input.flags & 1));
     input_connect_error = 0;
@@ -241,22 +314,6 @@ int main() {
     int32_t target;
     assert(recv(beam_fd[1], &target, sizeof(target), 0) == sizeof(target) && target == 3);
     assert((packet.input.flags & 3) == 3 && (packet.input.buttons & 16u));
-    const auto pressure = [&](double force) {
-        report.report.right_pad[2] = force;
-        ct::BindingResult actions;
-        if (force >= (packet.input.trigger > .5 ? .075 : .12)) {
-            actions.held.set(ct::binding_index(ct::BindingAction::Select));
-            actions.click = 0x400000;
-        }
-        session.binding_input(actions);
-        for (int i = 0; i < 3; ++i)
-            assert(step());
-        return packet.input.trigger > .5;
-    };
-    assert(!pressure(.09));
-    assert(pressure(.14));
-    assert(pressure(.09));
-    assert(!pressure(.06));
     remapped = {};
     remapped.held.set(ct::binding_index(ct::BindingAction::Secondary));
     remapped.held.set(ct::binding_index(ct::BindingAction::Back));
@@ -343,8 +400,6 @@ int main() {
     for (int i = 0; i < 31; ++i)
         recovered = step();
     assert(recovered && ct::distance(recovered->position, pose->position) < .03);
-    session.rebase(ct::rigid_pose({1, 0, 0, 0}, {1, 0, 0}));
-    assert(step() && session.acquired() && camera->restarts == 0);
     const auto command_count = hid->commands.size();
     stalled = true;
     for (int i = 0; i < 25; ++i)
@@ -354,24 +409,19 @@ int main() {
     for (int i = 0; i < 10; ++i)
         step();
 
-    auto last_filter_enabled = [&] {
-        return ct::json::boolean(ct::json::field(
-            ct::json::item(ct::json::item(events, ct::json::array_size(events) - 1), 1),
-            "enabled"));
-    };
     gate_ready = false;
     for (int i = 0; i < 110; ++i)
         step();
-    assert(!(packet.input.flags & 1) && !last_filter_enabled());
+    assert(!(packet.input.flags & 1) && !filter.enabled);
     gate_ready = true;
     for (int i = 0; i < 175; ++i)
         step();
-    assert((packet.input.flags & 1) && last_filter_enabled());
-    filter->pending.push_back(
-        ct::json::parse(R"({"op":"input_filter_error","error":"Steam UI restarted"})"));
+    assert((packet.input.flags & 1) && filter.enabled);
+    filter.pending.emplace_back(ct::FilterError{"Steam UI restarted"});
+    assert(step() && session.input_state().error == "Steam UI restarted");
     for (int i = 0; i < 4; ++i)
         step();
-    assert(!(packet.input.flags & 1) && !last_filter_enabled() && !filter->stopped);
+    assert(!(packet.input.flags & 1) && !filter.enabled && !filter.stopped);
     for (int i = 0; i < 175; ++i)
         step();
     assert(packet.input.flags & 1);

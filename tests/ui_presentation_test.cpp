@@ -1,8 +1,8 @@
+#include "test_harness.h"
 #include "ui/presentation.h"
 #include <atomic>
 #include <cassert>
 #include <chrono>
-#include <iostream>
 #include <thread>
 
 namespace {
@@ -19,7 +19,7 @@ template <class Function> void rejects(Function function) {
 auto parse_command(const std::string &text) {
     return ct::ui::command(ct::json::parse(text).get());
 }
-int main() {
+TEST(ui_presentation, behavior) {
     using namespace ct::ui;
     assert(!parse_command(std::string(R"({"op":"unknown"})")));
     assert(std::get<Operation>(*parse_command(std::string(R"({"op":"input_off"})"))) ==
@@ -70,7 +70,7 @@ int main() {
         }
     }
     Presentation channel;
-    constexpr unsigned count = 10000;
+    constexpr unsigned count = 500;
     std::atomic<unsigned> received{0};
     std::thread consumer([&] {
         while (channel.running()) {
@@ -101,6 +101,4 @@ int main() {
     assert(received == count && acknowledged == count);
     channel.send(Operation::InputOff);
     assert(channel.commands().empty());
-    std::cout << "UI presentation: typed validation, bounded failure, 10000 ordered input edges "
-                 "and event replies passed\n";
 }

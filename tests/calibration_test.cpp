@@ -1,8 +1,8 @@
+#include "test_harness.h"
 #include "tracking/calibration.h"
 #include "platform/linux/files.h"
 #include <cassert>
 #include <cmath>
-#include <iostream>
 #include <limits>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -18,16 +18,10 @@ template <class Function> void rejects(Function function) {
     assert(rejected);
 }
 } // namespace
-int main() {
-    const auto root =
-        std::filesystem::current_path() / "build" / ("calibration-" + std::to_string(getpid()));
+TEST(calibration, behavior) {
+    const ct::test::TempDir directory("calibration");
+    const auto &root = directory.path;
     std::filesystem::create_directories(root);
-    struct Cleanup {
-        std::filesystem::path path;
-        ~Cleanup() {
-            std::filesystem::remove_all(path);
-        }
-    } cleanup{root};
     auto first = ct::controller_calibration(root, "HEADSET-A", "GAMEPAD-A");
     assert(!first.gyro_calibrated && first.body.controller_serial == "GAMEPAD-A");
     assert(first.emitter == (ct::Vector3{0, -.0004572075, .0087}));
@@ -67,9 +61,4 @@ int main() {
             break;
         }
     }
-    ct::ControllerReport report{};
-    report.acceleration = {0, 0, 9.80665};
-    report.angular_velocity = {.0001, -.0002, .0003};
-    std::cout << "Controller calibration: fresh devices, independent storage, headset changes, "
-                 "safe paths and stationary IMU measurement passed\n";
 }

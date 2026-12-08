@@ -1,9 +1,9 @@
+#include "test_harness.h"
 #include "ui/body_pose.h"
 #include "platform/json.h"
 #include <cassert>
-#include <iostream>
 
-int main() {
+TEST(body_pose, behavior) {
     ct::BodyPose pose;
     assert(!pose.fresh(.01));
     const std::string input =
@@ -55,6 +55,4 @@ int main() {
     assert(native.in_standing(origin).model[12] == 5);
     origin[12] = -2;
     assert(native.in_standing(origin).model[12] == -1 && native.model[12] == 1);
-    std::cout << "body pose: raw origin changes, quaternion, freshness, ordering and malformed "
-                 "input checks passed\n";
 }

@@ -105,6 +105,14 @@ function harness({menu = dispatchSource, system = systemSource} = {}) {
     nav.m_rgGamepadInputSources[0].m_NavController = nav;
     const renew = (enabled = true, changed = {}) =>
         context.filter({serial, owner, enabled, ...changed});
+    const typing = (touches = 3) => renew(false, {typing : true, touches, held : false});
+    const stopTyping = (held = false) => renew(true, {typing : false, touches : 0, held});
+    const waitForRecovery = () => {
+        for (let i = 0; i < 10; ++i) {
+            typing(1);
+            advance(200);
+        }
+    };
     const button = (down, code, source = 1, index = 2) => {
         // The real physical source updates this before calling the wrapped dispatch.
         const state = nav.m_rgGamepadInputSources[0].m_rgControllers.get(index);
@@ -172,6 +180,9 @@ function harness({menu = dispatchSource, system = systemSource} = {}) {
         keyboardModes,
         windowStreams,
         renew,
+        typing,
+        stopTyping,
+        waitForRecovery,
         button,
         advance,
         mountKeyboard,
@@ -182,7 +193,15 @@ function harness({menu = dispatchSource, system = systemSource} = {}) {
     };
 }
 
-{
+function test(name, fn) {
+    try {
+        fn();
+    } catch (error) {
+        throw new Error(name, {cause : error});
+    }
+}
+
+test("menu and system reject unknown dispatchers independently", () => {
     // A changed method of a familiar length must still fail closed. The other path can
     // acquire its own lease when its dispatcher is known.
     const unknownMenu = dispatchSource.replace("Suppressing ", "suppressing ");
@@ -203,18 +222,18 @@ function harness({menu = dispatchSource, system = systemSource} = {}) {
                   /Unsupported Steam system button dispatcher/);
     assert.equal(Object.hasOwn(source, "OnSystemButtonPress"), false);
     assert.equal(system.renew().active, true);
-}
+});
 
-{
+test("simulated system button passes through", () => {
     const h = harness(), source = h.nav.m_rgGamepadInputSources[0];
     assert.equal(h.renew(true, {systemOnly : true, tap : 0}).active, true);
     source.OnSystemButtonPress(27); // Steam's keyboard-simulated button still passes through.
     assert.deepEqual(h.delivered.map(event => event.type),
                      [ "vgp_onbuttondown", "vgp_onbuttonup" ]);
     assert.deepEqual(h.systemSourceTypes, [ 3, 1 ]);
-}
+});
 
-{
+test("physical system lease, tap replay, owner and expiry", () => {
     const h = harness(), source = h.nav.m_rgGamepadInputSources[0];
     const system = (enabled = true, tap = 0, changed = {}) =>
         h.renew(enabled, {systemOnly : true, tap, owner : 'system-owner', ...changed});
@@ -242,89 +261,86 @@ function harness({menu = dispatchSource, system = systemSource} = {}) {
     assert.equal(Object.hasOwn(h.nav, 'OnButtonActionInternal'), false);
     source.OnSystemButtonPress(27, 2);
     assert.equal(h.delivered.length, 6);
-}
-{
+});
+
+test("system releases on serial change", () => {
     const h = harness(), source = h.nav.m_rgGamepadInputSources[0];
     h.renew(true, {systemOnly : true, tap : 0});
     h.controllers[0].strSerialNumber = 'OTHER';
     source.OnSystemButtonPress(27, 2);
     assert.equal(h.delivered.length, 2);
     assert.equal(Object.hasOwn(source, 'OnSystemButtonPress'), false);
-}
-{
+});
+
+test("system prototype replacement is rejected", () => {
     const h = harness(), source = h.nav.m_rgGamepadInputSources[0];
     Object.getPrototypeOf(source).OnSystemButtonPress = function changed() {};
     assert.throws(() => h.renew(true, {systemOnly : true, tap : 0}), /Unsupported/);
-}
+});
 
-{
+test("malformed system leases are rejected", () => {
     const h = harness();
     for (const fields of [{systemOnly : 'true'}, {systemOnly : true, tap : -1},
                           {systemOnly : true, tap : 0x100000000}, {systemOnly : true, tap : true},
                           {systemOnly : true, keyboard : true, tap : 0}, {tap : 1}])
         assert.throws(() => h.renew(true, fields), /Invalid/);
-}
+});
 
-{
+test("live analog replies keep the keyboard healthy", () => {
     const h = harness(), input = h.mountKeyboard();
     h.renew();
-    const typing = () => h.renew(false, {typing : true, touches : 3, held : false});
-    assert.equal(typing().keyboardWatch, true);
+    assert.equal(h.typing().keyboardWatch, true);
     assert.equal(Object.hasOwn(input.m_AnalogCallbacks, 'Dispatch'), false);
     assert.equal(Object.hasOwn(h.nav, 'OnButtonActionInternal'), false);
     for (let i = 0; i < 15; ++i) {
         input.m_AnalogCallbacks.Dispatch(19, 2, .3, .4);
         input.m_AnalogCallbacks.Dispatch(21, 2, -.3, -.4);
         h.advance(200);
-        typing();
+        h.typing();
     }
     assert.equal(h.keyboardModes.length, 1);
-    h.renew(true, {typing : false, touches : 0, held : false});
+    h.stopTyping();
     h.advance(100);
     assert.deepEqual(h.keyboard, []);
     assert.equal(input.m_AnalogCallbacks.listeners.size, 0);
-}
+});
 
-{
+test("silent keyboard requests stream recovery", () => {
     const h = harness(), input = h.mountKeyboard();
     h.renew();
-    const typing = (touches = 3) => h.renew(false, {typing : true, touches, held : false});
-    typing();
+    h.typing();
     for (let i = 0; i < 10; ++i) {
         h.advance(200);
-        typing();
+        h.typing();
     }
     assert.equal(h.keyboardModes.length, 2);
     assert.deepEqual(h.windowStreams, [ true, true ]);
     assert.deepEqual(h.keyboard, []);
-    typing(0);
+    h.typing(0);
     h.advance(200);
-    typing(0);
+    h.typing(0);
     assert.deepEqual(h.keyboard, []);
-    h.renew(true, {typing : false, touches : 0, held : true});
+    h.stopTyping(true);
     assert.deepEqual(h.keyboard, []);
     assert.equal(input.m_AnalogCallbacks.listeners.size, 0);
-}
+});
 
-{
+test("release after recovery reopens the same keyboard", () => {
     const h = harness(), input = h.mountKeyboard();
     h.renew();
-    for (let i = 0; i < 10; ++i) {
-        h.renew(false, {typing : true, touches : 1, held : false});
-        h.advance(200);
-    }
-    h.renew(true, {typing : false, touches : 0, held : false});
+    h.waitForRecovery();
+    h.stopTyping();
     assert.deepEqual(h.keyboard, [ 'hide' ]);
     h.advance(80);
     assert.deepEqual(h.keyboard, [ 'hide', 'reopen' ]);
     h.advance(2000);
     assert.deepEqual(h.keyboard, [ 'hide', 'reopen' ]);
     assert.equal(input.m_AnalogCallbacks.listeners.size, 0);
-}
+});
 
-{
+test("keyboard action leaves the watch to expire", () => {
     const h = harness(), input = h.mountKeyboard();
-    h.renew(false, {typing : true, touches : 2, held : false});
+    h.typing(2);
     const watch = h.context.__controllerutilsKeyboardWatchV1;
     h.renew(false,
             {keyboard : true, actionOnly : true, serial : 'keyboard-shortcut', owner : 'shortcut'});
@@ -338,49 +354,46 @@ function harness({menu = dispatchSource, system = systemSource} = {}) {
     for (const changed
              of [{typing : 1}, {typing : true}, {touches : 4}, {touches : .5}, {held : 1}])
         assert.throws(() => h.renew(true, changed), /Invalid/);
-}
+});
 
-{
+test("switching keyboard inputs retires the old listener", () => {
     const h = harness(), first = h.mountKeyboard();
-    h.renew(false, {typing : true, touches : 2, held : false});
+    h.typing(2);
     const second = h.mountKeyboard();
-    h.renew(false, {typing : true, touches : 2, held : false});
+    h.typing(2);
     assert.equal(first.m_AnalogCallbacks.listeners.size, 0);
     assert.equal(second.m_AnalogCallbacks.listeners.size, 1);
     h.controllers.splice(0);
-    h.renew(false, {typing : true, touches : 2, held : false});
+    h.typing(2);
     assert.equal(second.m_AnalogCallbacks.listeners.size, 0);
     assert.deepEqual(h.keyboard, []);
-}
+});
 
-{
+test("different keyboard ref cancels reopen", () => {
     const h = harness(), input = h.mountKeyboard();
     for (let i = 0; i < 10; ++i) {
-        h.renew(false, {typing : true, touches : 3, held : false});
+        h.typing(3);
         input.m_AnalogCallbacks.Dispatch(19, 2, .2, .4);
         input.m_AnalogCallbacks.Dispatch(21, 7, .2, .4);
         h.advance(200);
     }
-    h.renew(true, {typing : false, touches : 0, held : false});
+    h.stopTyping();
     h.keyboardComponent.props.VirtualKeyboardManager.m_currentVirtualKeyboardRef = {};
     h.advance(80);
     assert.deepEqual(h.keyboard, [ 'hide' ]);
-}
+});
 
-{
+test("missing manager action prevents reopening", () => {
     const h = harness();
     h.mountKeyboard();
     delete h.keyboardComponent.props.VirtualKeyboardManager.ShowVirtualKeyboard;
-    for (let i = 0; i < 10; ++i) {
-        h.renew(false, {typing : true, touches : 1, held : false});
-        h.advance(200);
-    }
-    h.renew(true, {typing : false, touches : 0, held : false});
+    h.waitForRecovery();
+    h.stopTyping();
     h.advance(80);
     assert.deepEqual(h.keyboard, []);
-}
+});
 
-{
+test("keyboard action leaves menu lease owned and expiring", () => {
     const h = harness();
     h.renew();
     const lease = h.context.__controllerutilsInputFilterV1;
@@ -402,17 +415,17 @@ function harness({menu = dispatchSource, system = systemSource} = {}) {
     for (const changed of [{actionOnly : 1}, {actionOnly : true},
                            {actionOnly : true, keyboard : true, enabled : true}])
         assert.throws(() => h.renew(false, changed), /Invalid/);
-}
+});
 
-{
+test("keyboard action works without input stores", () => {
     const h = harness();
     delete h.context.ControllerStore;
     delete h.context.FocusNavController;
     assert.equal(h.renew(false, {keyboard : true, actionOnly : true}).active, false);
     assert.deepEqual(h.keyboard, [ 'show' ]);
-}
+});
 
-{
+test("focused Steam window opens its own keyboard", () => {
     const h = harness();
     h.nav.m_ActiveContext = {
         m_activeWindow :
@@ -421,9 +434,9 @@ function harness({menu = dispatchSource, system = systemSource} = {}) {
     assert.equal(h.renew(true, {keyboard : true}).active, true);
     assert.deepEqual(h.keyboard, [ "focused" ]);
     h.renew(false);
-}
+});
 
-{
+test("Steam overlay routes to Steam keyboard", () => {
     const h = harness();
     h.context.vrGamepadInput = {
         FocusedVROverlayOwnedBySteam : true,
@@ -432,9 +445,9 @@ function harness({menu = dispatchSource, system = systemSource} = {}) {
     const result = h.renew(false, {keyboard : true, actionOnly : true});
     assert.equal(result.keyboardOverlay, undefined);
     assert.deepEqual(h.keyboard, [ 'show' ]);
-}
+});
 
-{
+test("foreign overlay returns its target without opening Steam keyboard", () => {
     const h = harness();
     h.renew();
     const lease = h.context.__controllerutilsInputFilterV1;
@@ -451,9 +464,9 @@ function harness({menu = dispatchSource, system = systemSource} = {}) {
     assert.deepEqual(h.keyboard, []);
     assert.equal(h.context.__controllerutilsInputFilterV1, lease);
     h.renew(false);
-}
+});
 
-{
+test("foreign overlay keys are validated", () => {
     for (const target of ['', 'x'.repeat(256), 'window\n', 'window\0', null]) {
         const h = harness();
         h.context.vrGamepadInput = {
@@ -464,9 +477,9 @@ function harness({menu = dispatchSource, system = systemSource} = {}) {
                       /Focused window keyboard is unavailable/);
         assert.deepEqual(h.keyboard, []);
     }
-}
+});
 
-{
+test("menu lease suppresses and restores physical analog input", () => {
     const h = harness(), input = h.mountKeyboard();
     const down = input.m_ButtonDownCallbacks, up = input.m_ButtonUpCallbacks,
           analog = input.m_AnalogCallbacks;
@@ -503,9 +516,9 @@ function harness({menu = dispatchSource, system = systemSource} = {}) {
     assert.equal(analog.calls.length, 3);
     h.advance(1001);
     assert.equal(down.Dispatch, original);
-}
+});
 
-{
+test("keyboard replacement restores patched dispatchers", () => {
     const h = harness();
     h.renew();
     const first = h.mountKeyboard(), original = first.m_AnalogCallbacks.Dispatch;
@@ -518,9 +531,9 @@ function harness({menu = dispatchSource, system = systemSource} = {}) {
     assert.equal(Object.hasOwn(second.m_AnalogCallbacks, "Dispatch"), true);
     h.renew(false);
     assert.equal(Object.hasOwn(second.m_AnalogCallbacks, "Dispatch"), false);
-}
+});
 
-{
+test("keyboard request activation and errors", () => {
     const h = harness();
     assert.equal(h.renew().active, true);
     assert.equal(h.renew(true, {keyboard : true}).active, true);
@@ -533,9 +546,9 @@ function harness({menu = dispatchSource, system = systemSource} = {}) {
     assert.throws(() => h.renew(true, {keyboard : "true"}), /Invalid/);
     h.context.g_PopupManager.GetPopupForVROverlayKey = () => undefined;
     assert.throws(() => h.renew(true, {keyboard : true}), /keyboard is unavailable/);
-}
+});
 
-{
+test("menu lease suppresses only the physical controller", () => {
     const h = harness();
     assert.equal(h.renew().active, true);
     h.button(true, 1);
@@ -555,8 +568,9 @@ function harness({menu = dispatchSource, system = systemSource} = {}) {
     h.button(true, 1);
     h.button(false, 1);
     assert.equal(h.delivered.length, 8);
-}
-{
+});
+
+test("menu waits for idle and renews expiry", () => {
     const h = harness();
     h.button(true, 1);
     assert.equal(h.renew().active, false);
@@ -570,8 +584,9 @@ function harness({menu = dispatchSource, system = systemSource} = {}) {
     h.advance(100);
     assert.equal(Object.hasOwn(h.nav, "OnButtonActionInternal"), false);
     assert.equal(h.context.__controllerutilsInputFilterV1, undefined);
-}
-{
+});
+
+test("menu releases on serial mismatch", () => {
     const h = harness();
     h.renew();
     h.controllers[0].strSerialNumber = "ANOTHER";
@@ -579,8 +594,9 @@ function harness({menu = dispatchSource, system = systemSource} = {}) {
     assert.equal(h.delivered.length, 1);
     assert.equal(Object.hasOwn(h.nav, "OnButtonActionInternal"), false);
     assert.equal(h.renew().active, false);
-}
-{
+});
+
+test("menu tracks index changes and removal", () => {
     const h = harness();
     h.renew();
     h.controllers[0].nControllerIndex = 4;
@@ -590,8 +606,9 @@ function harness({menu = dispatchSource, system = systemSource} = {}) {
     h.controllers.length = 0;
     assert.equal(h.renew().active, false);
     assert.equal(Object.hasOwn(h.nav, "OnButtonActionInternal"), false);
-}
-{
+});
+
+test("menu retains another dispatch owner", () => {
     const h = harness();
     h.renew();
     const other = () => "new owner";
@@ -599,19 +616,21 @@ function harness({menu = dispatchSource, system = systemSource} = {}) {
     assert.equal(h.renew().active, false);
     assert.equal(h.nav.OnButtonActionInternal, other);
     assert.throws(() => h.renew(), /dispatch owner/);
-}
-{
+});
+
+test("another menu owner can renew after expiry", () => {
     const h = harness();
     h.renew();
     assert.throws(() => h.renew(false, {owner : "other"}), /Another/);
     assert.equal(Object.hasOwn(h.nav, "OnButtonActionInternal"), true);
     h.advance(1000);
     assert.equal(h.renew(true, {owner : "other"}).active, true);
-}
-{
+});
+
+test("menu prototype replacement is rejected", () => {
     const h = harness();
     Object.getPrototypeOf(h.nav).OnButtonActionInternal = function changedVersion() {};
     assert.throws(() => h.renew(), /Unsupported/);
     assert.equal(Object.hasOwn(h.nav, "OnButtonActionInternal"), false);
-}
+});
 console.log("steam input filter JS lifecycle tests passed");
