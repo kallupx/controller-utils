@@ -1,7 +1,13 @@
 // Evaluated only in Steam's SharedJSContext. No raw input-source state is changed.
-(function controllerutilsInputFilter(request) {
+(function controllerutilsInputFilterV2(request) {
     "use strict";
+    const installed = globalThis.__ctFilter;
+    if (typeof installed === "function" && installed !== controllerutilsInputFilterV2 &&
+        installed.name === controllerutilsInputFilterV2.name)
+        return installed(request);
     const key = "__controllerutilsInputFilterV1";
+    const systemKey = "__controllerutilsSystemInputV1";
+    const watchKey = "__controllerutilsKeyboardWatchV1";
     const name = "OnButtonActionInternal";
     const now = () => performance.now();
     const inactive = reason => ({active : false, index : -1, serial : request.serial, reason});
@@ -22,20 +28,45 @@
                                        request.tap < 0 || request.tap > 0xffffffff)))
         throw new Error("Invalid controller input lease request");
 
-    const controllerIndex = () => {
-        const all = globalThis.ControllerStore?.GetControllers();
-        if (!Array.isArray(all))
+    if (installed !== controllerutilsInputFilterV2) {
+        globalThis[key]?.close();
+        globalThis[systemKey]?.close();
+        globalThis[watchKey]?.close();
+        globalThis.__ctFilter = controllerutilsInputFilterV2;
+    }
+
+    const controllerIndex = serial => {
+        try {
+            const all = globalThis.ControllerStore?.GetControllers();
+            if (!Array.isArray(all))
+                return -1;
+            let index = -1, seen = 0, duplicates = 0;
+            for (let i = 0; i < all.length; ++i) {
+                if (!(i in all))
+                    continue;
+                const c = all[i], candidate = c.nControllerIndex;
+                const valid = Number.isInteger(candidate) && candidate >= 0 && candidate < 16;
+                if (valid) {
+                    const bit = 1 << candidate;
+                    duplicates |= seen & bit;
+                    seen |= bit;
+                }
+                if (c.strSerialNumber === serial && c.eControllerType === 10 &&
+                    c.bBluetooth === true && !c.bRemoteDevice) {
+                    if (index >= 0 || !valid)
+                        return -1;
+                    index = candidate;
+                }
+            }
+            return index >= 0 && !(duplicates & (1 << index)) ? index : -1;
+        } catch (_) {
             return -1;
-        const matches =
-            all.filter(c => c.strSerialNumber === request.serial && c.eControllerType === 10 &&
-                            c.bBluetooth === true && !c.bRemoteDevice);
-        if (matches.length !== 1)
-            return -1;
-        const index = matches[0].nControllerIndex;
-        return Number.isInteger(index) && index >= 0 && index < 16 &&
-                       all.filter(c => c.nControllerIndex === index).length === 1
-                   ? index
-                   : -1;
+        }
+    };
+    const renew = lease => {
+        lease.deadline = now() + 1000;
+        clearTimeout(lease.timer);
+        lease.timer = setTimeout(() => lease.close(), 1000);
     };
     // Steam Client public beta 1796257707 rebundled both dispatchers without changing how they
     // handle input. Check each dispatcher independently since they serve different input paths.
@@ -54,9 +85,9 @@
                                    text.length === length && hash === expected);
     };
     if (request.systemOnly) {
-        const systemKey = "__controllerutilsSystemInputV1";
         let system = globalThis[systemKey];
-        if (system?.active && (system.deadline <= now() || controllerIndex() !== system.index))
+        const index = request.enabled || system?.active ? controllerIndex(request.serial) : -1;
+        if (system?.active && (system.deadline <= now() || index !== system.index))
             system.close();
         if (system?.active && (system.owner !== request.owner || system.serial !== request.serial))
             throw new Error("Another controller owns Steam button input");
@@ -65,7 +96,6 @@
                 system.close();
             return inactive("");
         }
-        const index = controllerIndex();
         if (index < 0)
             return inactive("Bluetooth Steam Controller is disconnected or ambiguous");
         const sources = globalThis.FocusNavController?.m_rgGamepadInputSources?.filter(
@@ -88,7 +118,6 @@
                 !reviewed(original, systemDispatchers))
                 throw new Error("Unsupported Steam system button dispatcher");
             const priorTap = system?.owner === request.owner ? system.tap : request.tap;
-            let timer;
             system = {
                 owner : request.owner,
                 serial : request.serial,
@@ -98,13 +127,13 @@
                 active : true,
                 deadline : 0,
                 close() {
-                    clearTimeout(timer);
+                    clearTimeout(this.timer);
                     if (source.OnSystemButtonPress === this.wrapper)
                         delete source.OnSystemButtonPress;
                     this.active = false;
                 },
                 wrapper(button, controller) {
-                    if (now() >= system.deadline || controllerIndex() !== index) {
+                    if (now() >= system.deadline || controllerIndex(request.serial) !== index) {
                         system.close();
                         return original.apply(this, arguments);
                     }
@@ -113,11 +142,6 @@
                         return;
                     }
                     return original.apply(this, arguments);
-                },
-                renew() {
-                    this.deadline = now() + 1000;
-                    clearTimeout(timer);
-                    timer = setTimeout(() => this.close(), 1000);
                 },
                 tapButton() {
                     const hint = nav.m_nSystemKeyAppIDHint;
@@ -133,7 +157,7 @@
                                   {value : system.wrapper, writable : true, configurable : true});
             globalThis[systemKey] = system;
         }
-        system.renew();
+        renew(system);
         if (request.tap > system.tap) {
             system.tap = request.tap;
             system.tapButton();
@@ -177,15 +201,23 @@
         const window =
             globalThis.g_PopupManager?.GetPopupForVROverlayKey("valve.steam.gamepadui.keyboard")
                 ?.window;
-        for (const element of [...(window?.document?.querySelectorAll('[role="grid"]') || [])]
-                 .slice(0, 8)) {
+        const cached = controllerutilsInputFilterV2.keyboard;
+        if (cached && cached.window === window && cached.element.isConnected &&
+            cached.element.ownerDocument === window.document && cached.component.m_trackpadInput)
+            return cached;
+        controllerutilsInputFilterV2.keyboard = undefined;
+        const grids = window?.document?.querySelectorAll('[role="grid"]');
+        for (let i = 0; grids && i < grids.length && i < 8; ++i) {
+            const element = grids[i];
             let fiber = element[Object.keys(element).find(key => key.startsWith("__reactFiber$"))];
             for (let depth = 0; fiber && depth < 60; fiber = fiber.return, ++depth)
-                if (fiber.stateNode?.m_trackpadInput)
-                    return {component : fiber.stateNode, window};
+                if (fiber.stateNode?.m_trackpadInput) {
+                    const keyboard = {component : fiber.stateNode, window, element};
+                    controllerutilsInputFilterV2.keyboard = keyboard;
+                    return keyboard;
+                }
         }
     };
-    const watchKey = "__controllerutilsKeyboardWatchV1";
     const syncTyping = () => {
         let watch = globalThis[watchKey];
         if (watch && (watch.owner !== request.owner || watch.serial !== request.serial))
@@ -200,17 +232,8 @@
         }
         if (!watch && !request.typing)
             return false;
-        const controllers = globalThis.ControllerStore?.GetControllers();
-        const matches = controllers?.filter(c => c.strSerialNumber === request.serial &&
-                                                 c.eControllerType === 10 &&
-                                                 c.bBluetooth === true && !c.bRemoteDevice);
-        if (matches?.length !== 1) {
-            watch?.close();
-            return false;
-        }
-        const index = matches[0].nControllerIndex;
-        if (!Number.isInteger(index) || index < 0 || index >= 16 ||
-            controllers.filter(c => c.nControllerIndex === index).length !== 1) {
+        const index = controllerIndex(request.serial);
+        if (index < 0) {
             watch?.close();
             return false;
         }
@@ -229,7 +252,6 @@
                 if (controller === index && (pad === 19 || pad === 21))
                     watch.samples.set(pad, now());
             });
-            let timer;
             watch = {
                 owner : request.owner,
                 serial : request.serial,
@@ -242,13 +264,8 @@
                 lastRepair : -Infinity,
                 pending : false,
                 state : "starting",
-                renew() {
-                    this.deadline = now() + 1000;
-                    clearTimeout(timer);
-                    timer = setTimeout(() => this.close(), 1000);
-                },
                 close() {
-                    clearTimeout(timer);
+                    clearTimeout(this.timer);
                     registration.Unregister();
                     if (globalThis[watchKey] === this)
                         delete globalThis[watchKey];
@@ -264,10 +281,10 @@
                 }
             };
             globalThis[watchKey] = watch;
-            watch.renew();
+            renew(watch);
             watch.rearm();
-        }
-        watch.renew();
+        } else
+            renew(watch);
         const pads = [ 19, 21 ].filter((pad, i) => request.touches & 1 << i);
         const missing =
             request.typing && pads.some(pad => now() - (watch.samples.get(pad) ?? -Infinity) > 350);
@@ -329,14 +346,7 @@
     const store = globalThis.ControllerStore;
     if (!nav || !store || typeof store.GetControllers !== "function")
         throw new Error("Steam controller input context is unavailable");
-    const identity = () => {
-        try {
-            return controllerIndex();
-        } catch (_) {
-            return -1;
-        }
-    };
-    const index = identity();
+    const index = controllerIndex(request.serial);
     const keyboardSource = () => keyboardComponent()?.component.m_trackpadInput;
     if (lease && (lease.nav !== nav || lease.index !== index || nav[name] !== lease.wrapper ||
                   !nav.m_rgGamepadInputSources?.includes(lease.source))) {
@@ -360,7 +370,6 @@
         // Do not swallow releases for button-down events delivered before acquisition.
         if (!active || Object.values(active).some(Boolean))
             return inactive("Release buttons and pads to enable controller menu input");
-        let timer;
         lease = {
             owner : request.owner,
             serial : request.serial,
@@ -385,21 +394,32 @@
                     throw new Error("Unexpected Steam keyboard input listener");
                 const originals = dispatchers.map(callbacks => callbacks.Dispatch);
                 const positions = new Map();
-                const wrappers = dispatchers.map((callbacks, kind) => function(...args) {
-                    if (now() >= lease.deadline || identity() !== index) {
-                        lease.close();
-                        return originals[kind].apply(this, args);
-                    }
-                    const selected =
-                        kind === 2 ? args[1] === index : args[1] === 1 && args[2] === index;
-                    if (selected && kind === 2)
-                        positions.set(args[0], args);
-                    // Native typing has a separate listener from navigation. Keep releases
-                    // balanced.
-                    if (selected && kind !== 1)
-                        return;
-                    return originals[kind].apply(this, args);
-                });
+                const wrappers =
+                    dispatchers.map((callbacks, kind) => function(pad, sourceOrIndex, controller) {
+                        if (now() >= lease.deadline ||
+                            (kind === 2 ? !source.m_rgControllers?.has(index)
+                                        : controllerIndex(lease.serial) !== index)) {
+                            lease.close();
+                            return originals[kind].apply(this, arguments);
+                        }
+                        const selected = kind === 2 ? sourceOrIndex === index
+                                                    : sourceOrIndex === 1 && controller === index;
+                        if (selected && kind === 2 && (pad === 19 || pad === 21)) {
+                            let position = positions.get(pad);
+                            if (!position) {
+                                position = [];
+                                positions.set(pad, position);
+                            }
+                            position.length = arguments.length;
+                            for (let i = 0; i < position.length; ++i)
+                                position[i] = arguments[i];
+                        }
+                        // Native typing has a separate listener from navigation. Keep releases
+                        // balanced.
+                        if (selected && kind !== 1)
+                            return;
+                        return originals[kind].apply(this, arguments);
+                    });
                 dispatchers.forEach(
                     (callbacks, kind) => Object.defineProperty(
                         callbacks, "Dispatch",
@@ -416,7 +436,7 @@
                         if (replay)
                             input.EnableAnalogInputMessages(true);
                         const controller = input.m_rgControllers.get(index);
-                        if (replay && identity() === index)
+                        if (replay && controllerIndex(lease.serial) === index)
                             for (const pad of [19, 21]) {
                                 if (!controller?.activeButtons[pad])
                                     continue;
@@ -432,7 +452,7 @@
                     originals[1].call(up, pad, 1, index);
             },
             close() {
-                clearTimeout(timer);
+                clearTimeout(this.timer);
                 if (nav[name] === this.wrapper)
                     delete nav[name];
                 if (globalThis[key] === this)
@@ -441,7 +461,7 @@
                 this.keyboardGate = undefined;
             },
             wrapper(...args) {
-                if (now() >= lease.deadline || identity() !== index ||
+                if (now() >= lease.deadline || controllerIndex(lease.serial) !== index ||
                     !nav.m_rgGamepadInputSources.includes(source)) {
                     lease.close();
                     return original.apply(this, args);
@@ -451,17 +471,12 @@
                     return;
                 return original.apply(this, args);
             },
-            renew() {
-                this.deadline = now() + 1000;
-                clearTimeout(timer);
-                timer = setTimeout(() => this.close(), 1000);
-            }
         };
         Object.defineProperty(nav, name,
                               {value : lease.wrapper, writable : true, configurable : true});
         globalThis[key] = lease;
     }
-    lease.renew();
+    renew(lease);
     lease.syncKeyboard();
     return {active : true, index, serial : request.serial, reason : ""};
 })

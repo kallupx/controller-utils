@@ -15,6 +15,7 @@ class Image {
     std::vector<Elf64_Shdr> sections_;
     Elf64_Shdr names_{};
     Elf64_Ehdr header_{};
+    mutable std::optional<Elf64_Shdr> text_;
     template <class T> T read(size_t offset) const {
         T value;
         std::memcpy(&value, bytes(offset, sizeof(T)), sizeof(T));
@@ -24,6 +25,60 @@ class Image {
         if (offset > bytes_.size() || size > bytes_.size() - offset)
             throw std::runtime_error("Truncated native image");
         return bytes_.data() + offset;
+    }
+
+    static bool overlaps(uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
+        return a < d && c < b;
+    }
+    const char *padding_bytes(const Elf64_Phdr &segment, uintptr_t address, size_t size,
+                              size_t tail_page = 0) const {
+        const auto delta = address - segment.p_vaddr;
+        const auto last = address + size;
+        if (delta > bytes_.size() - segment.p_offset ||
+            size > bytes_.size() - segment.p_offset - delta)
+            return nullptr;
+        const auto file = segment.p_offset + delta;
+        const auto file_end = file + size;
+        if (tail_page &&
+            (overlaps(file, file_end, 0, sizeof(Elf64_Ehdr)) ||
+             overlaps(file, file_end, header_.e_phoff,
+                      header_.e_phoff + size_t(header_.e_phnum) * sizeof(Elf64_Phdr)) ||
+             overlaps(file, file_end, header_.e_shoff,
+                      header_.e_shoff + size_t(header_.e_shnum) * sizeof(Elf64_Shdr))))
+            return nullptr;
+        for (const auto &section : sections_) {
+            if (((section.sh_flags & SHF_ALLOC) && (tail_page || section.sh_size) &&
+                 overlaps(address, last, section.sh_addr, section.sh_addr + section.sh_size)) ||
+                (tail_page && section.sh_type != SHT_NOBITS &&
+                 overlaps(file, file_end, section.sh_offset, section.sh_offset + section.sh_size)))
+                return nullptr;
+        }
+        const uint64_t mask = tail_page ? tail_page - 1 : 0;
+        for (const auto &other : segments_) {
+            if (&other == &segment || (tail_page && !other.p_memsz))
+                continue;
+            const auto end = other.p_vaddr + other.p_memsz;
+            if (end > UINT64_MAX - mask ||
+                overlaps(address, last, other.p_vaddr & ~mask, (end + mask) & ~mask))
+                return nullptr;
+        }
+        const auto *data = bytes_.data() + file;
+        return std::all_of(data, data + size, [](char byte) { return byte == 0; }) ? data : nullptr;
+    }
+    static bool valid_page_size(size_t size) {
+        return size == 4096 || size == 16384 || size == 65536;
+    }
+    const char *tail_bytes(const Elf64_Phdr &segment, uintptr_t address, size_t size,
+                           size_t page_size) const {
+        if ((segment.p_flags & (PF_R | PF_W | PF_X)) != (PF_R | PF_X) ||
+            segment.p_memsz != segment.p_filesz ||
+            segment.p_offset % page_size != segment.p_vaddr % page_size)
+            return nullptr;
+        const auto end = segment.p_vaddr + segment.p_memsz;
+        if (end > UINT64_MAX - (page_size - 1) || address < end ||
+            address + size > ((end + page_size - 1) & ~(uint64_t(page_size) - 1)))
+            return nullptr;
+        return padding_bytes(segment, address, size, page_size);
     }
 
   public:
@@ -107,90 +162,38 @@ class Image {
         return bytes(match->p_offset + address - match->p_vaddr, size);
     }
     const char *mapped_tail(uintptr_t address, size_t size, size_t page_size) const {
-        if ((page_size != 4096 && page_size != 16384 && page_size != 65536) || !size ||
-            address > UINTPTR_MAX - size)
+        if (!valid_page_size(page_size) || !size || address > UINTPTR_MAX - size)
             throw std::runtime_error("Invalid native mapped tail");
-        const auto last = address + size;
-        auto overlaps = [](uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
-            return a < d && c < b;
-        };
         const char *result = nullptr;
-        for (const auto &segment : segments_) {
-            if ((segment.p_flags & (PF_R | PF_W | PF_X)) != (PF_R | PF_X) ||
-                segment.p_memsz != segment.p_filesz ||
-                segment.p_offset % page_size != segment.p_vaddr % page_size)
-                continue;
-            const uint64_t end = segment.p_vaddr + segment.p_memsz;
-            if (end > UINT64_MAX - (page_size - 1))
-                continue;
-            const auto rounded = (end + page_size - 1) & ~(uint64_t(page_size) - 1);
-            if (address < end || last > rounded || address < segment.p_vaddr)
-                continue;
-            const auto delta = address - segment.p_vaddr;
-            if (segment.p_offset > bytes_.size() || delta > bytes_.size() - segment.p_offset ||
-                size > bytes_.size() - segment.p_offset - delta)
-                continue;
-            const auto file = segment.p_offset + delta;
-            const auto file_end = file + size;
-            bool occupied =
-                overlaps(file, file_end, 0, sizeof(Elf64_Ehdr)) ||
-                overlaps(file, file_end, header_.e_phoff,
-                         header_.e_phoff + size_t(header_.e_phnum) * sizeof(Elf64_Phdr)) ||
-                overlaps(file, file_end, header_.e_shoff,
-                         header_.e_shoff + size_t(header_.e_shnum) * sizeof(Elf64_Shdr));
-            for (const auto &section : sections_) {
-                if ((section.sh_flags & SHF_ALLOC) &&
-                    overlaps(address, last, section.sh_addr, section.sh_addr + section.sh_size))
-                    occupied = true;
-                if (section.sh_type != SHT_NOBITS && overlaps(file, file_end, section.sh_offset,
-                                                              section.sh_offset + section.sh_size))
-                    occupied = true;
+        for (const auto &segment : segments_)
+            if (const auto *data = tail_bytes(segment, address, size, page_size)) {
+                if (result)
+                    throw std::runtime_error("Ambiguous native mapped tail");
+                result = data;
             }
-            for (const auto &other : segments_) {
-                if (&other == &segment || !other.p_memsz)
-                    continue;
-                const auto other_end = other.p_vaddr + other.p_memsz;
-                if (other_end > UINT64_MAX - (page_size - 1)) {
-                    occupied = true;
-                    continue;
-                }
-                const auto begin = other.p_vaddr & ~(uint64_t(page_size) - 1);
-                const auto finish = (other_end + page_size - 1) & ~(uint64_t(page_size) - 1);
-                if (overlaps(address, last, begin, finish))
-                    occupied = true;
-            }
-            const auto *data = bytes_.data() + file;
-            if (occupied || !std::all_of(data, data + size, [](char byte) { return byte == 0; }))
-                continue;
-            if (result)
-                throw std::runtime_error("Ambiguous native mapped tail");
-            result = data;
-        }
         if (!result)
             throw std::runtime_error("Native mapped tail is unavailable");
         return result;
     }
-    std::optional<uintptr_t> find_unique(const std::vector<uint8_t> &pattern) const {
-        const auto text = section(".text");
-        if (!(text.sh_flags & SHF_EXECINSTR) || (text.sh_flags & SHF_WRITE) || pattern.empty())
+    std::optional<uintptr_t> find_unique(const void *pattern, size_t size) const {
+        if (!text_)
+            text_ = section(".text");
+        const auto &text = *text_;
+        if (!(text.sh_flags & SHF_EXECINSTR) || (text.sh_flags & SHF_WRITE) || !size)
             throw std::runtime_error("Invalid native code section");
         const auto data = at(text.sh_addr, text.sh_size, true);
         std::optional<uintptr_t> result;
-        for (size_t i = 0; i <= text.sh_size && pattern.size() <= text.sh_size - i; i += 4)
-            if (!std::memcmp(data + i, pattern.data(), pattern.size())) {
+        for (size_t i = 0; i <= text.sh_size && size <= text.sh_size - i; i += 4)
+            if (!std::memcmp(data + i, pattern, size)) {
                 if (result)
                     throw std::runtime_error("Ambiguous native instruction signature");
                 result = text.sh_addr + i;
             }
         return result;
     }
-    uintptr_t unique(const std::vector<uint8_t> &pattern) const {
-        const auto result = find_unique(pattern);
-        if (!result)
-            throw std::runtime_error("Native instruction signature is unavailable");
-        return *result;
-    }
-    uintptr_t padding(bool after_plt, size_t size) const {
+    uintptr_t padding(bool after_plt, size_t size, size_t page_size = 4096) const {
+        if (!size || (!after_plt && !valid_page_size(page_size)))
+            throw std::runtime_error("Invalid native instruction padding range");
         const auto plt = after_plt ? section(".plt") : Elf64_Shdr{};
         for (const auto &segment : segments_) {
             if (segment.p_flags != (PF_R | PF_X) || segment.p_memsz != segment.p_filesz)
@@ -202,24 +205,11 @@ class Image {
                 continue;
             const auto first = after_plt ? plt.sh_addr + plt.sh_size : end;
             const auto start = (first + 64 + 15) & ~uintptr_t(15);
-            const auto last = (end + 4095) & ~uintptr_t(4095);
+            const auto last = after_plt ? end : (end + 4095) & ~uintptr_t(4095);
             if (start > last || size > last - start)
                 continue;
-            bool occupied = false;
-            for (const auto &section : sections_)
-                if ((section.sh_flags & SHF_ALLOC) && section.sh_size &&
-                    section.sh_addr < start + size && start < section.sh_addr + section.sh_size)
-                    occupied = true;
-            for (const auto &other : segments_)
-                if (&other != &segment && other.p_vaddr < start + size &&
-                    start < other.p_vaddr + other.p_memsz)
-                    occupied = true;
-            const auto delta = start - segment.p_vaddr;
-            if (segment.p_offset > bytes_.size() || delta > bytes_.size() - segment.p_offset ||
-                size > bytes_.size() - segment.p_offset - delta)
-                continue;
-            const auto data = bytes(segment.p_offset + delta, size);
-            if (!occupied && std::all_of(data, data + size, [](char byte) { return !byte; }))
+            if (after_plt ? padding_bytes(segment, start, size)
+                          : tail_bytes(segment, start, size, page_size))
                 return start;
         }
         throw std::runtime_error("No safe native instruction padding");

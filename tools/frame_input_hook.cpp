@@ -5,6 +5,7 @@
 #include "steamvr/compatibility.h"
 #include "steamvr/optical_socket.h"
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <fcntl.h>
@@ -84,16 +85,22 @@ class Gate {
         double last = 0;
         while (true) {
             pollfd status{peer ? peer.get() : listener.get(), POLLIN, 0};
-            if (poll(&status, 1, 50) < 0) {
+            const int timeout =
+                peer ? int(std::ceil(std::max(0., last + .60 - ct::monotonic_time()) * 1000)) : -1;
+            const auto ready = poll(&status, 1, timeout);
+            if (ready < 0) {
                 if (errno == EINTR)
                     continue;
                 break;
             }
             if (!peer) {
+                if (!(status.revents & POLLIN))
+                    break;
                 peer.reset(accept4(listener.get(), nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC));
                 if (peer && !ct::optical::same_user(peer.get()))
                     peer.reset();
-                last = ct::monotonic_time();
+                if (peer)
+                    last = ct::monotonic_time();
                 continue;
             }
             if (status.revents & POLLIN) {
@@ -108,7 +115,7 @@ class Gate {
                     }
                 }
             }
-            if (status.revents || ct::monotonic_time() - last > .60) {
+            if (status.revents || ct::monotonic_time() >= last + .60) {
                 set_index(-1);
                 peer.reset();
             }

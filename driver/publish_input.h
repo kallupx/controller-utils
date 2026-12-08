@@ -37,6 +37,6 @@ inline void publish_input(TrackedInput &tracked, const wire::AppInput &app_input
     controls.scroll_y = app_input.scroll_y;
     controls.scroll_touch = app_input.buttons & 64u;
     controls.scroll_click = app_input.buttons & 128u;
-    tracked.update(body, app_input.pose_time, controls, time);
+    tracked.update_validated(body, app_input.pose_time, controls, time);
 }
 } // namespace ct
