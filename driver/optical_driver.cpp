@@ -13,13 +13,13 @@ double now() {
 class Provider final : public vr::IServerTrackedDeviceProvider {
     ct::FileDescriptor listener, peer;
     std::unique_ptr<ct::TrackedInput> tracked;
-    ct::wire::AppInput input{};
+    ct::optical::Packet current;
     double last = 0;
     void release() {
         if (tracked)
             tracked->yield();
         peer.reset();
-        input = {};
+        current = {};
         last = 0;
     }
 
@@ -70,13 +70,13 @@ class Provider final : public vr::IServerTrackedDeviceProvider {
             const auto n = recv(peer.get(), &p, sizeof(p), MSG_TRUNC | MSG_DONTWAIT);
             if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
                 break;
-            if (n != sizeof(p) || !p.read_header()) {
+            if (n < 0 || !p.read_header(size_t(n))) {
                 release();
                 return;
             }
             if (!std::isfinite(p.input.session_start) || p.input.session_start <= 0 ||
                 !ct::wire::app_input(p.input, t, last,
-                                     last ? input.session_start : p.input.session_start))
+                                     last ? current.input.session_start : p.input.session_start))
                 continue;
             try {
                 if (!tracked->register_device(p.serial)) {
@@ -87,15 +87,15 @@ class Provider final : public vr::IServerTrackedDeviceProvider {
                 release();
                 return;
             }
-            input = p.input;
-            last = input.time;
-            ct::publish_input(*tracked, input, t);
+            current = p;
+            last = current.input.time;
+            ct::publish_input(*tracked, current.input, t, current.trackpad_sensitivity_percent);
             updated = true;
         }
         if (updated)
             return;
         if (last && t - last <= .15)
-            ct::publish_input(*tracked, input, t);
+            ct::publish_input(*tracked, current.input, t, current.trackpad_sensitivity_percent);
         else
             tracked->yield();
     }

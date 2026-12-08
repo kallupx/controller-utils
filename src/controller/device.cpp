@@ -162,6 +162,11 @@ bool LinuxHidTransport::menu_reports(bool enabled) {
     }
     return bool(menu_.socket);
 }
+bool LinuxHidTransport::reset_menu_reports() {
+    if (!bluetooth_ || menu_.socket)
+        return false;
+    return reset_bluetooth_reports(descriptor_.get());
+}
 void LinuxHidTransport::close() noexcept {
     menu_reports(false);
     descriptor_.reset();
@@ -246,7 +251,11 @@ std::vector<ControllerInput> ControllerDevice::collect(double duration) {
 void ControllerDevice::enable_imu() {
     cleanup.imu_disabled_behavior_verified.reset();
     collect(.1);
-    const auto baseline = collect(.25);
+    auto baseline = collect(.25);
+    if (baseline.size() < 10 && transport_->reset_menu_reports()) {
+        collect(.15);
+        baseline = collect(.25);
+    }
     if (baseline.size() < 10)
         throw std::runtime_error("controller is asleep or not reporting");
     std::set<uint64_t> ticks;

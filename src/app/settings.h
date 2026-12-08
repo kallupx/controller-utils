@@ -1,6 +1,7 @@
 #pragma once
 #include "interaction/bindings.h"
 #include "interaction/pointer_angle.h"
+#include "interaction/trackpad_sensitivity.h"
 #include "platform/json.h"
 #include "ui/popup_settings.h"
 #include <cstdint>
@@ -10,6 +11,7 @@ namespace ct {
 struct Settings {
     int brightness = 100, smoothing_ms = 20;
     int pointer_angle_deg = DefaultPointerAngle;
+    int trackpad_sensitivity_percent = DefaultTrackpadSensitivity;
     bool tracking_enabled = true, autostart = true, pinned = true;
     uint32_t pointer_buttons = 0x80;
     Bindings bindings;

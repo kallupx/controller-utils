@@ -86,7 +86,7 @@ void pointer_angle_slider() {
         const double x = ray[12] - distance * ray[8], y = ray[13] - distance * ray[9];
         // The panel is one metre away. Its roll couples vertical ray drift into slider X.
         constexpr double sin_roll = .342020143, cos_roll = .939692621;
-        return std::array{float((Dashboard::angle_start + Dashboard::angle_end) / 2. +
+        return std::array{float((Dashboard::slider_start + Dashboard::slider_end) / 2. +
                                 500 * (x * cos_roll + y * sin_roll)),
                           float(Dashboard::angle_row + Dashboard::card_height / 2. +
                                 500 * (x * sin_roll - y * cos_roll))};
@@ -96,10 +96,10 @@ void pointer_angle_slider() {
         pose[13] = pose[14] = 0;
         return pose;
     };
-    assert(dashboard.pointer_angle_deg == ct::DefaultPointerAngle);
+    assert(dashboard.pointer_angle.value == ct::DefaultPointerAngle);
     applied = -20;
     sync_angle(applied);
-    assert(dashboard.pointer_angle_deg == -20);
+    assert(dashboard.pointer_angle.value == -20);
     const std::array<Dashboard::MouseSource, 2> sources{{{3, 0}, {4, 1}}};
     for (size_t index = 0; index < sources.size(); ++index) {
         const auto source = sources[index], other = sources[1 - index];
@@ -108,64 +108,123 @@ void pointer_angle_slider() {
         const auto center = project(pose);
         mouse(vr::VREvent_MouseMove, source, center);
         mouse(vr::VREvent_MouseButtonDown, source, center);
-        assert(dashboard.angle_drag && applied == initial && changes.size() == index);
-        assert(std::abs(dashboard.pointer_angle_deg) <= 1);
+        assert(dashboard.slider_drag && applied == initial && changes.size() == index);
+        assert(std::abs(dashboard.pointer_angle.value) <= 1);
 
         pose[12] = index == 0 ? .12f : -.12f;
         const auto point = project(pose);
         mouse(vr::VREvent_MouseMove, source, point);
-        const int selected = dashboard.pointer_angle_deg;
+        const int selected = dashboard.pointer_angle.value;
         assert((index == 0 ? selected : -selected) >= 10 && std::abs(selected) < 25);
-        const auto edge = std::array{float(Dashboard::angle_end), point[1]};
+        const auto edge = std::array{float(Dashboard::slider_end), point[1]};
         mouse(vr::VREvent_MouseMove, other, edge);
         mouse(vr::VREvent_MouseButtonUp, other, edge);
         cancel(vr::VREvent_FocusLeave, other.first);
         sync_angle(initial);
-        assert(dashboard.angle_drag && dashboard.pointer_angle_deg == selected);
+        assert(dashboard.slider_drag && dashboard.pointer_angle.value == selected);
         for (int repeat = 0; repeat < 100; ++repeat) {
             const auto position = project(pose);
             assert(position == point);
             mouse(vr::VREvent_MouseMove, source, position);
-            assert(applied == initial && dashboard.pointer_angle_deg == selected);
+            assert(applied == initial && dashboard.pointer_angle.value == selected);
         }
         mouse(vr::VREvent_MouseButtonUp, source, point);
         const auto released = project(pose);
-        assert(!dashboard.angle_drag && applied == selected && changes.size() == index + 1);
+        assert(!dashboard.slider_drag && applied == selected && changes.size() == index + 1);
         assert(std::abs(released[0] - point[0]) > 10 && std::abs(released[1] - point[1]) > 20);
         sync_angle(initial);
-        assert(dashboard.pointer_angle_deg == selected);
+        assert(dashboard.pointer_angle.value == selected);
         sync_angle(selected);
-        assert(!dashboard.pending_pointer_angle);
+        assert(!dashboard.pointer_angle.pending);
     }
     const auto mouse_pointer = Dashboard::MouseSource{vr::k_unTrackedDeviceIndexInvalid, 0};
     for (const auto type : {vr::VREvent_FocusLeave, vr::VREvent_OverlayHidden,
                             vr::VREvent_Modal_Cancel, vr::VREvent_DashboardDeactivated}) {
         const auto y = float(Dashboard::angle_row + Dashboard::card_height / 2);
         const int initial = applied;
-        const auto x = float(initial < 0 ? Dashboard::angle_end : Dashboard::angle_start);
+        const auto x = float(initial < 0 ? Dashboard::slider_end : Dashboard::slider_start);
         mouse(vr::VREvent_MouseButtonDown, mouse_pointer, {x, y});
-        assert(dashboard.angle_drag && applied == initial &&
-               dashboard.pointer_angle_deg != initial);
-        const int selected = dashboard.pointer_angle_deg;
+        assert(dashboard.slider_drag && applied == initial &&
+               dashboard.pointer_angle.value != initial);
+        const int selected = dashboard.pointer_angle.value;
         const auto count = changes.size();
         cancel(type, mouse_pointer.first);
-        assert(!dashboard.angle_drag && applied == selected && changes.size() == count + 1);
+        assert(!dashboard.slider_drag && applied == selected && changes.size() == count + 1);
         mouse(vr::VREvent_MouseButtonUp, mouse_pointer, {x, y});
         assert(changes.size() == count + 1);
         sync_angle(selected);
     }
     const auto y = float(Dashboard::angle_row + Dashboard::card_height / 2);
-    const auto x = float(Dashboard::angle_end);
+    const auto x = float(Dashboard::slider_end);
     mouse(vr::VREvent_MouseMove, sources[0], {x, y});
     mouse(vr::VREvent_MouseButtonDown, sources[0], {x, y});
-    assert(dashboard.angle_drag);
+    assert(dashboard.slider_drag);
     dashboard.render(false);
-    assert(!dashboard.angle_drag && applied == ct::MaxPointerAngle);
+    assert(!dashboard.slider_drag && applied == ct::MaxPointerAngle);
     const std::array app_tab{100.f, 387.f};
     mouse(vr::VREvent_MouseMove, sources[1], app_tab);
     mouse(vr::VREvent_MouseButtonDown, sources[1], app_tab);
     mouse(vr::VREvent_MouseButtonUp, sources[1], app_tab);
-    assert(dashboard.page == 2 && !dashboard.angle_drag);
+    assert(dashboard.page == 2 && !dashboard.slider_drag);
+}
+void trackpad_sensitivity_slider() {
+    QueuedOverlay overlay;
+    std::vector<int> changes;
+    Dashboard dashboard(&overlay, [&](ct::ui::Event event) {
+        const auto json = ct::ui::event_json(event);
+        assert(ct::json::string(ct::json::field(json.get(), "op")) == "trackpad_sensitivity");
+        changes.push_back(ct::json::integer(ct::json::field(json.get(), "percent")));
+    });
+    assert(dashboard.trackpad_sensitivity.value == 100);
+    const auto mouse = [&](vr::EVREventType type, float x, float y, unsigned device = 3) {
+        vr::VREvent_t event{};
+        event.eventType = type;
+        event.trackedDeviceIndex = device;
+        event.data.mouse = {x, y, vr::VRMouseButton_Left, 0};
+        overlay.queue.push_back(event);
+        dashboard.events();
+    };
+    mouse(vr::VREvent_MouseMove, 100, 245);
+    mouse(vr::VREvent_MouseButtonDown, 100, 245);
+    mouse(vr::VREvent_MouseButtonUp, 100, 245);
+    assert(dashboard.page == 1);
+    const auto sync = [&](const std::string &sensitivity) {
+        assert(accept_text(
+            dashboard,
+            std::string(
+                R"({"op":"status","message":"","pointer_label":"R4","enabled":true,"binding_capture":false,"steam_shortcuts":true,"autostart":true,"pinned":true,"brightness":100,"smoothing_ms":20,"pointer_buttons":128)") +
+                sensitivity + "}"));
+    };
+    sync("");
+    assert(dashboard.trackpad_sensitivity.value == 100);
+    const float y = Dashboard::sensitivity_row + 62;
+    const float start = Dashboard::slider_start, end = Dashboard::slider_end;
+    const float one = start + (end - start) / 3, one_and_half = start + (end - start) * 2 / 3;
+    mouse(vr::VREvent_MouseMove, one, y);
+    mouse(vr::VREvent_MouseButtonDown, one, y);
+    mouse(vr::VREvent_MouseMove, one_and_half, y);
+    mouse(vr::VREvent_MouseButtonUp, one_and_half, y, 4);
+    sync("");
+    assert(dashboard.trackpad_sensitivity.value == 150 && changes.empty());
+    mouse(vr::VREvent_MouseButtonUp, one_and_half, y);
+    sync("");
+    assert(dashboard.trackpad_sensitivity.value == 150 && (changes == std::vector<int>{150}));
+    sync(R"(,"trackpad_sensitivity_percent":150)");
+    assert(!dashboard.trackpad_sensitivity.pending);
+    const auto click = [&](float x) {
+        mouse(vr::VREvent_MouseMove, x, y);
+        mouse(vr::VREvent_MouseButtonDown, x, y);
+        mouse(vr::VREvent_MouseButtonUp, x, y);
+    };
+    click(end);
+    sync(R"(,"trackpad_sensitivity_percent":200)");
+    click(start);
+    sync(R"(,"trackpad_sensitivity_percent":50)");
+    click(one);
+    sync("");
+    assert((changes == std::vector<int>{150, 200, 50, 100}));
+    assert(!dashboard.trackpad_sensitivity.pending && dashboard.trackpad_sensitivity.value == 100);
+    assert(dashboard.pointer_angle.value == ct::DefaultPointerAngle);
 }
 void popup_dropdowns() {
     using namespace ct::ui;
@@ -400,7 +459,7 @@ void dashboard_scroll_and_previews() {
             tab == 0
                 ? std::array{Dashboard::first_row, Dashboard::second_row, Dashboard::smoothing_row}
             : tab == 1
-                ? std::array{Dashboard::first_row, Dashboard::second_row, Dashboard::angle_row}
+                ? std::array{Dashboard::first_row, Dashboard::angle_row, Dashboard::sensitivity_row}
                 : std::array{Dashboard::first_row, Dashboard::second_row, Dashboard::version_row};
         for (const auto row : rows) {
             assert(pixel(start, Dashboard::content_right - 4, row + Dashboard::card_height - 1) ==
@@ -818,6 +877,7 @@ int main() {
     try {
         pointer_handoff();
         pointer_angle_slider();
+        trackpad_sensitivity_slider();
         popup_dropdowns();
         popup_motion();
         popup_side_bounds();

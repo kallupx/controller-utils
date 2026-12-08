@@ -192,9 +192,21 @@ int main() {
     optical::Packet packet;
     packet.version = 1;
     packet.input.pointer_angle_deg = 1;
-    assert(!packet.read_header());
+    constexpr size_t legacy_size = 24 + sizeof(wire::AppInput);
+    assert(!packet.read_header(legacy_size));
     packet.input.pointer_angle_deg = 0;
-    assert(packet.read_header() && packet.input.pointer_angle_deg == DefaultPointerAngle);
+    assert(packet.read_header(legacy_size) &&
+           packet.input.pointer_angle_deg == DefaultPointerAngle &&
+           packet.trackpad_sensitivity_percent == 100);
+    packet.version = optical::Packet::PointerAngleVersion;
+    packet.input.pointer_angle_deg = 0;
+    assert(packet.read_header(legacy_size) && packet.input.pointer_angle_deg == 0 &&
+           packet.trackpad_sensitivity_percent == 100);
+    packet.version = optical::Packet::Version;
+    packet.trackpad_sensitivity_percent = 200;
+    assert(!packet.read_header(legacy_size) && packet.read_header(sizeof(packet)));
+    packet.trackpad_sensitivity_percent = 151;
+    assert(!packet.read_header(sizeof(packet)));
     InputControls confirmed;
     confirmed.activate = false;
     input = bridge_input(10, 10.1, std::nullopt, confirmed, true);

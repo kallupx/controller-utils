@@ -118,4 +118,31 @@ BluetoothReports acquire_bluetooth_reports(int hid, uint8_t report_id) {
     result.id = report_id;
     return result;
 }
+
+bool reset_bluetooth_reports(int hid) {
+    const auto device = device_component(hid);
+    sd_bus *raw = nullptr;
+    if (device.empty() || sd_bus_open_system(&raw) < 0)
+        return false;
+    std::unique_ptr<sd_bus, decltype(&sd_bus_unref)> bus(raw, sd_bus_unref);
+    if (sd_bus_set_method_call_timeout(raw, 150000) < 0)
+        return false;
+    bool reset = false;
+    for (const std::string_view uuid :
+         {"100f6c7a-1735-4313-b402-38567131e5f3", "100f6c7c-1735-4313-b402-38567131e5f3"}) {
+        const auto path = report_path(raw, device, uuid);
+        if (path.empty())
+            continue;
+        sd_bus_message *response = nullptr;
+        if (sd_bus_call_method(raw, Bluez, path.c_str(), Characteristic, "AcquireNotify", nullptr,
+                               &response, "a{sv}", 0) < 0)
+            continue;
+        Message reply(response, sd_bus_message_unref);
+        int fd = -1;
+        uint16_t mtu = 0;
+        if (sd_bus_message_read(response, "hq", &fd, &mtu) > 0 && fd >= 0)
+            reset = true;
+    }
+    return reset;
+}
 } // namespace ct

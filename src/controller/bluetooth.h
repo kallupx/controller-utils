@@ -13,4 +13,6 @@ struct BluetoothReports {
 
 // Triton sends state through its Valve GATT service while this notification socket is open.
 BluetoothReports acquire_bluetooth_reports(int hid, uint8_t report_id);
+// Clear any persisted Valve GATT notification state so reports return to hidraw.
+bool reset_bluetooth_reports(int hid);
 } // namespace ct

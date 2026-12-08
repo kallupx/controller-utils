@@ -640,7 +640,11 @@ std::optional<BodyPoseMessage> OpticalSession::step(const std::vector<Controller
                                     settings.pointer_angle_deg);
         if (cursor_only)
             packet.input.flags |= wire::TouchpadCursor;
-        const ssize_t n = send(driver.get(), &packet, sizeof(packet), MSG_NOSIGNAL);
+        packet.trackpad_sensitivity_percent = settings.trackpad_sensitivity_percent;
+        // Keep the default cursor compatible with a driver that only reads version 2.
+        if (packet.trackpad_sensitivity_percent == DefaultTrackpadSensitivity)
+            packet.version = optical::Packet::PointerAngleVersion;
+        const ssize_t n = send(driver.get(), &packet, packet.size(), MSG_NOSIGNAL);
         if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK)
             throw std::runtime_error("Optical driver disconnected.");
         sent = now;

@@ -27,8 +27,9 @@ struct Dashboard {
     static constexpr int smoothing_row = settings_heading + section_heading_height,
                          popup_size_y = smoothing_row + row_pitch,
                          popup_position_y = popup_size_y + row_pitch;
-    static constexpr int angle_row = second_row, angle_start = 856, angle_end = inner_right - 14;
-    static constexpr int navigation_heading = angle_row + card_height + padding,
+    static constexpr int angle_row = second_row, sensitivity_row = third_row;
+    static constexpr int slider_start = 856, slider_end = inner_right - 14;
+    static constexpr int navigation_heading = sensitivity_row + card_height + padding,
                          shortcuts_row = navigation_heading + section_heading_height,
                          navigation_row = shortcuts_row + row_pitch,
                          keyboard_row = navigation_row + row_pitch;
@@ -38,7 +39,8 @@ struct Dashboard {
                          troubleshooting_heading = automatic_updates_row + card_height + padding,
                          debug_logging_row = troubleshooting_heading + section_heading_height,
                          debug_log_row = debug_logging_row + row_pitch;
-    static constexpr char angle_slider[] = "pointer_angle";
+    static constexpr char angle_slider[] = "pointer_angle",
+                          sensitivity_slider[] = "trackpad_sensitivity";
     static constexpr int picker_width = 244, popup_x = inner_right - picker_width,
                          popup_w = picker_width, popup_item_h = control_height;
     static constexpr int alignment_gap = 16,
@@ -67,18 +69,27 @@ struct Dashboard {
     bool steam_shortcuts = true;
     std::string pointer_label = "R4";
     int brightness = 100, smoothing = 20, page = 0, pointer_buttons = 0x80;
-    int pointer_angle_deg = ct::DefaultPointerAngle;
+    struct Slider {
+        const char *action;
+        int row, min, max, step, value;
+        std::optional<int> pending = {};
+    };
+    Slider pointer_angle{angle_slider,        angle_row, ct::MinPointerAngle,
+                         ct::MaxPointerAngle, 1,         ct::DefaultPointerAngle};
+    Slider trackpad_sensitivity{sensitivity_slider,          sensitivity_row,
+                                ct::MinTrackpadSensitivity,  ct::MaxTrackpadSensitivity,
+                                ct::TrackpadSensitivityStep, ct::DefaultTrackpadSensitivity};
     ct::ui::PopupSettings popup;
     const char *open_dropdown = nullptr;
     float mouse_x = 0, mouse_y = 0;
     using MouseSource = std::pair<vr::TrackedDeviceIndex_t, uint32_t>;
-    struct AngleDrag {
+    struct SliderDrag {
         MouseSource source;
+        Slider *slider;
         int initial;
     };
     std::optional<MouseSource> mouse_source;
-    std::optional<AngleDrag> angle_drag;
-    std::optional<int> pending_pointer_angle;
+    std::optional<SliderDrag> slider_drag;
     std::array<double, 4> scroll{};
     ct::Bindings bindings;
     std::optional<ct::BindingAction> editing_binding;
@@ -228,12 +239,8 @@ struct Dashboard {
         enabled = next->enabled;
         brightness = int(next->brightness);
         smoothing = int(next->smoothing);
-        if (pending_pointer_angle == next->pointer_angle_deg)
-            pending_pointer_angle.reset();
-        if (!angle_drag && !pending_pointer_angle) {
-            dirty |= pointer_angle_deg != next->pointer_angle_deg;
-            pointer_angle_deg = next->pointer_angle_deg;
-        }
+        sync_slider(pointer_angle, next->pointer_angle_deg);
+        sync_slider(trackpad_sensitivity, next->trackpad_sensitivity_percent);
         dirty |= popup != next->popup;
         popup = next->popup;
         autostart = next->autostart;
@@ -507,9 +514,10 @@ struct Dashboard {
             if (scroll_offset() < scroll_limit(page) && y >= view_bottom - scroll_button_height)
                 return scroll_down;
         }
-        if (in_view && page == 1 && x >= angle_start - 14 && x <= angle_end + 14 &&
-            content_y >= angle_row && content_y < angle_row + card_height)
-            return angle_slider;
+        if (in_view && page == 1 && x >= slider_start - 14 && x <= slider_end + 14)
+            for (const auto *slider : {&pointer_angle, &trackpad_sensitivity})
+                if (content_y >= slider->row && content_y < slider->row + card_height)
+                    return slider->action;
         if (page == bindings_tab) {
             const char *result = nullptr;
             binding_buttons([&](const Button &b) {
@@ -558,32 +566,42 @@ struct Dashboard {
             return !update->busy;
         return true;
     }
-    void adjust_pointer_angle(float x) {
-        if (!std::isfinite(x))
-            return;
-        const float ratio = (std::clamp(x, float(angle_start), float(angle_end)) - angle_start) /
-                            (angle_end - angle_start);
-        const int degrees =
-            ct::MinPointerAngle + std::lround(ratio * (ct::MaxPointerAngle - ct::MinPointerAngle));
-        if (degrees != pointer_angle_deg) {
-            pointer_angle_deg = degrees;
-            dirty = true;
+    void sync_slider(Slider &slider, int value) {
+        if (slider.pending == value)
+            slider.pending.reset();
+        if ((!slider_drag || slider_drag->slider != &slider) && !slider.pending) {
+            dirty |= slider.value != value;
+            slider.value = value;
         }
     }
-    void finish_angle_drag() {
-        if (!angle_drag)
+    void adjust_slider(float x) {
+        if (!std::isfinite(x))
             return;
-        const int initial = angle_drag->initial;
-        angle_drag.reset();
-        // The same native pose drives the laser and its hit test. Leave its pitch in place
-        // while previewing the value, then publish the final selection when capture ends.
-        if (pointer_angle_deg != initial) {
-            pending_pointer_angle = pointer_angle_deg;
-            emit(ct::ui::PointerAngle{pointer_angle_deg});
+        auto &slider = *slider_drag->slider;
+        const float ratio = (std::clamp(x, float(slider_start), float(slider_end)) - slider_start) /
+                            (slider_end - slider_start);
+        const int steps = (slider.max - slider.min) / slider.step;
+        const int value = slider.min + std::lround(ratio * steps) * slider.step;
+        dirty |= slider.value != value;
+        slider.value = value;
+    }
+    void finish_slider_drag() {
+        if (!slider_drag)
+            return;
+        auto &slider = *slider_drag->slider;
+        const int initial = slider_drag->initial;
+        slider_drag.reset();
+        // Keep the native pointer steady while it previews either slider.
+        if (slider.value != initial) {
+            slider.pending = slider.value;
+            if (&slider == &pointer_angle)
+                emit(ct::ui::PointerAngle{slider.value});
+            else
+                emit(ct::ui::TrackpadSensitivity{slider.value});
         }
     }
     void cancel_pointer() {
-        finish_angle_drag();
+        finish_slider_drag();
         dirty |= hovered != nullptr || pressed != nullptr || open_dropdown != nullptr;
         hovered = pressed = open_dropdown = nullptr;
         mouse_source.reset();
@@ -620,7 +638,7 @@ struct Dashboard {
         return true;
     }
     void scroll_by(double distance) {
-        if (!std::isfinite(distance) || pressed == angle_slider)
+        if (!std::isfinite(distance) || slider_drag)
             return;
         const int previous = scroll_offset();
         scroll[page] = std::clamp(scroll[page] + distance, 0., double(scroll_limit(page)));
@@ -635,9 +653,9 @@ struct Dashboard {
         if (type == vr::VREvent_FocusLeave || type == vr::VREvent_Modal_Cancel ||
             type == vr::VREvent_OverlayHidden || type == vr::VREvent_DashboardDeactivated) {
             cancel_binding_capture();
-            if (type != vr::VREvent_FocusLeave || !angle_drag ||
+            if (type != vr::VREvent_FocusLeave || !slider_drag ||
                 event.trackedDeviceIndex == vr::k_unTrackedDeviceIndexInvalid ||
-                event.trackedDeviceIndex == angle_drag->source.first)
+                event.trackedDeviceIndex == slider_drag->source.first)
                 cancel_pointer();
             return nullptr;
         }
@@ -650,7 +668,7 @@ struct Dashboard {
             type != vr::VREvent_MouseButtonUp)
             return nullptr;
         const MouseSource source{event.trackedDeviceIndex, event.data.mouse.cursorIndex};
-        if (angle_drag && angle_drag->source != source)
+        if (slider_drag && slider_drag->source != source)
             return nullptr;
         if (event.eventType == vr::VREvent_MouseMove) {
             // OpenVR supplies panel coordinates, the texture flip is not an input transform.
@@ -660,10 +678,10 @@ struct Dashboard {
             const auto next = hit(mouse_x, mouse_y);
             dirty |= next != hovered;
             hovered = next;
-            if (angle_drag)
-                adjust_pointer_angle(mouse_x);
+            if (slider_drag)
+                adjust_slider(mouse_x);
         } else if (type == vr::VREvent_MouseButtonDown &&
-                   event.data.mouse.button == vr::VRMouseButton_Left && !angle_drag) {
+                   event.data.mouse.button == vr::VRMouseButton_Left && !slider_drag) {
             if (mouse_source != source) {
                 mouse_x = event.data.mouse.x;
                 mouse_y = event.data.mouse.y;
@@ -672,14 +690,16 @@ struct Dashboard {
             }
             pressed = hovered;
             dirty |= pressed != nullptr;
-            if (pressed == angle_slider) {
-                angle_drag = AngleDrag{source, pointer_angle_deg};
-                adjust_pointer_angle(mouse_x);
-            }
+            for (auto *slider : {&pointer_angle, &trackpad_sensitivity})
+                if (pressed == slider->action) {
+                    slider_drag = SliderDrag{source, slider, slider->value};
+                    adjust_slider(mouse_x);
+                    break;
+                }
         } else if (type == vr::VREvent_MouseButtonUp &&
                    event.data.mouse.button == vr::VRMouseButton_Left) {
-            finish_angle_drag();
-            const auto action = pressed == hovered && pressed != angle_slider ? hovered : nullptr;
+            const auto action = pressed == hovered && !slider_drag ? hovered : nullptr;
+            finish_slider_drag();
             dirty |= pressed != nullptr;
             pressed = nullptr;
             if (action == scroll_up || action == scroll_down) {
@@ -950,6 +970,18 @@ struct Dashboard {
     static void section_title(cairo_t *c, int y, const char *label) {
         text(c, content_x, y + 22, label, 25, 0xb8bcbf);
     }
+    void paint_slider(cairo_t *c, const Slider &slider, const std::string &label) const {
+        const int span = slider_end - slider_start;
+        const double knob =
+            slider_start + span * double(slider.value - slider.min) / (slider.max - slider.min);
+        centered(c, slider_start, slider.row + 8, span, 38, label, 22);
+        const int track_y = slider.row + 62;
+        rectangle(c, slider_start, track_y - 3, span, 6, 0x67707b);
+        rectangle(c, slider_start, track_y - 3, knob - slider_start, 6, 0x1a9fff);
+        color(c, hovered == slider.action || pressed == slider.action ? 0xffffff : 0xdcdedf);
+        cairo_arc(c, knob, track_y, 11, 0, 6.283185307);
+        cairo_fill(c);
+    }
     void paint_controls(cairo_t *c) const {
         const auto toggle = binding_text(ct::BindingAction::Toggle, true);
         row(c, first_row, "Control Steam UI",
@@ -957,20 +989,19 @@ struct Dashboard {
             : toggle == "Unbound" ? "Use this switch to turn on."
                                   : "Use " + toggle + " or this switch to turn on.");
         row(c, angle_row, "Pointer angle", "Adjusts the aim for the laser and pad cursor.", 528);
-        const double knob = angle_start + (angle_end - angle_start) *
-                                              double(pointer_angle_deg - ct::MinPointerAngle) /
-                                              (ct::MaxPointerAngle - ct::MinPointerAngle);
-        const auto angle_label = std::to_string(std::abs(pointer_angle_deg)) + "°" +
-                                 (pointer_angle_deg < 0   ? " down"
-                                  : pointer_angle_deg > 0 ? " up"
-                                                          : "");
-        centered(c, angle_start, angle_row + 8, angle_end - angle_start, 38, angle_label, 22);
-        const int track_y = angle_row + 62;
-        rectangle(c, angle_start, track_y - 3, angle_end - angle_start, 6, 0x67707b);
-        rectangle(c, angle_start, track_y - 3, knob - angle_start, 6, 0x1a9fff);
-        color(c, hovered == angle_slider || pressed == angle_slider ? 0xffffff : 0xdcdedf);
-        cairo_arc(c, knob, track_y, 11, 0, 6.283185307);
-        cairo_fill(c);
+        const int degrees = pointer_angle.value;
+        const auto angle_label = std::to_string(std::abs(degrees)) + "°" +
+                                 (degrees < 0   ? " down"
+                                  : degrees > 0 ? " up"
+                                                : "");
+        paint_slider(c, pointer_angle, angle_label);
+        row(c, sensitivity_row, "Trackpad sensitivity",
+            "Adjusts cursor speed when swiping the right pad.", 528);
+        const int percent = trackpad_sensitivity.value;
+        std::string sensitivity_label = std::to_string(percent / 100);
+        if (percent % 100)
+            sensitivity_label += "." + std::to_string(percent % 100 / 10);
+        paint_slider(c, trackpad_sensitivity, sensitivity_label + "×");
         section_title(c, navigation_heading, "Navigation and typing");
         row(c, shortcuts_row, "[Steam] shortcuts",
             "Recenter, take screenshots, and control passthrough.");
@@ -1199,7 +1230,7 @@ struct Dashboard {
         if ((capturing || capture_pending) &&
             (!head_valid || !api->IsDashboardVisible() || !api->IsActiveDashboardOverlay(panel)))
             cancel_binding_capture();
-        if (angle_drag &&
+        if (slider_drag &&
             (!head_valid || !api->IsDashboardVisible() || !api->IsActiveDashboardOverlay(panel)))
             cancel_pointer();
         if (!icon_ready) {

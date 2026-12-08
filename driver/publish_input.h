@@ -3,7 +3,8 @@
 #include "steamvr/protocol.h"
 
 namespace ct {
-inline void publish_input(TrackedInput &tracked, const wire::AppInput &app_input, double time) {
+inline void publish_input(TrackedInput &tracked, const wire::AppInput &app_input, double time,
+                          int trackpad_sensitivity_percent) {
     vr::DriverPose_t body{};
     body.qWorldFromDriverRotation.w = body.qDriverFromHeadRotation.w = 1;
     body.qRotation = {app_input.orientation[0], app_input.orientation[1], app_input.orientation[2],
@@ -19,6 +20,7 @@ inline void publish_input(TrackedInput &tracked, const wire::AppInput &app_input
     controls.activate = !(app_input.flags & 4u);
     controls.cursor_only = app_input.flags & wire::TouchpadCursor;
     controls.pointer_angle_deg = app_input.pointer_angle_deg;
+    controls.trackpad_sensitivity_percent = trackpad_sensitivity_percent;
     controls.trigger = app_input.trigger;
     controls.grip = app_input.grip;
     controls.stick_x = app_input.stick_x;

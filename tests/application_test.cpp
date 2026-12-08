@@ -167,6 +167,36 @@ int main() {
         ct::Application app(
             host, {}, true, [&] { return host.now; }, [&] { return host.now + 1000; });
         app.step(true, true, {});
+        current = j::parse("{}");
+        auto events = json_object_new_array();
+        json_object_array_add(events,
+                              ct::ui::event_json(ct::ui::TrackpadSensitivity{150}).release());
+        json_object_object_add(current.get(), "events", events);
+        host.current = current.get();
+        app.step(true, true, {});
+        app.step(true, true, {});
+        assert(app.options().trackpad_sensitivity_percent == 150);
+        assert(count(host, "track") == 1 && count(host, "save") == 2 &&
+               count(host, "options") == 1);
+        for (const auto name : {"save", "options", "send"}) {
+            bool forwarded = false;
+            for (size_t i = 0; i < j::array_size(host.trace.get()); ++i) {
+                const auto row = j::item(host.trace.get(), i);
+                if (j::string(j::item(row, 1)) != name)
+                    continue;
+                if (auto percent = j::find(j::item(row, 2), "trackpad_sensitivity_percent"))
+                    forwarded |= j::integer(percent) == 150;
+            }
+            assert(forwarded);
+        }
+    }
+    {
+        app_replay::Host host;
+        auto current = j::parse("{}");
+        host.current = current.get();
+        ct::Application app(
+            host, {}, true, [&] { return host.now; }, [&] { return host.now + 1000; });
+        app.step(true, true, {});
         current =
             j::parse(R"({"events":[{"op":"popup_settings","popup_size":0,"popup_position":1}]})");
         host.current = current.get();
@@ -407,9 +437,14 @@ int main() {
     for (
         const auto event :
         {R"({"op":"pointer_enabled","enabled":1})",
-         R"({"op":"pointer_enabled","enabled":true,"extra":true})", R"({"op":"pointer_enabled"})",
-         R"({"op":"pointer_angle","degrees":31})", R"({"op":"pointer_angle","degrees":-12.5})",
+         R"({"op":"pointer_enabled","enabled":true,"extra":true})",
+         R"({"op":"pointer_enabled"})",
+         R"({"op":"pointer_angle","degrees":31})",
+         R"({"op":"pointer_angle","degrees":-12.5})",
          R"({"op":"pointer_angle","degrees":0,"extra":null})",
+         R"({"op":"trackpad_sensitivity","percent":49})",
+         R"({"op":"trackpad_sensitivity","percent":155})",
+         R"({"op":"trackpad_sensitivity","percent":150.5})",
          R"({"op":"popup_settings","popup_size":4,"popup_position":0})",
          R"({"op":"popup_settings","popup_size":2,"popup_position":-1})",
          R"({"op":"popup_settings","popup_size":null,"popup_position":0})",

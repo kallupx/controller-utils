@@ -22,7 +22,7 @@ void save_settings(const std::filesystem::path &path, const Settings &options) {
 Settings Settings::from_json(json_object *value) {
     if (!value || json_object_get_type(value) != json_type_object)
         throw std::invalid_argument("invalid saved settings");
-    constexpr std::array<const char *, 12> names{"brightness",
+    constexpr std::array<const char *, 13> names{"brightness",
                                                  "smoothing_ms",
                                                  "tracking_enabled",
                                                  "autostart",
@@ -31,6 +31,7 @@ Settings Settings::from_json(json_object *value) {
                                                  "steam_shortcuts",
                                                  "automatic_updates",
                                                  "pointer_angle_deg",
+                                                 "trackpad_sensitivity_percent",
                                                  "popup_size",
                                                  "popup_position",
                                                  "bindings"};
@@ -61,6 +62,13 @@ Settings Settings::from_json(json_object *value) {
         if (!valid_pointer_angle(degrees))
             throw std::invalid_argument("invalid pointer angle");
         result.pointer_angle_deg = int(degrees);
+    }
+    json_object *sensitivity = nullptr;
+    if (json_object_object_get_ex(value, "trackpad_sensitivity_percent", &sensitivity)) {
+        const auto percent = json::integer(sensitivity);
+        if (!valid_trackpad_sensitivity(percent))
+            throw std::invalid_argument("invalid trackpad sensitivity");
+        result.trackpad_sensitivity_percent = int(percent);
     }
     auto flag = [&](const char *name, bool current) {
         json_object *field = nullptr;
@@ -108,6 +116,9 @@ json::Value Settings::to_json() const {
     json_object_object_add(result.get(), "smoothing_ms", json_object_new_int(smoothing_ms));
     json_object_object_add(result.get(), "pointer_angle_deg",
                            json_object_new_int(pointer_angle_deg));
+    if (trackpad_sensitivity_percent != DefaultTrackpadSensitivity)
+        json_object_object_add(result.get(), "trackpad_sensitivity_percent",
+                               json_object_new_int(trackpad_sensitivity_percent));
     if (popup != ui::PopupSettings{})
         popup.write(result.get());
     json_object_object_add(result.get(), "tracking_enabled",

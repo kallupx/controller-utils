@@ -168,6 +168,8 @@ GateLayout resolve_gate_layout(GateKind kind, const std::string &bytes) {
                  "274ec840321f1525d5747ee8c3292852111e7d5059a13534f854542e50858de8"},
                 {0xc38, 8256, "b78a9ee5aa4e18e1237ac6f8d292e024dae968e045dc4c15ceb51b139cbe428a",
                  "274ec840321f1525d5747ee8c3292852111e7d5059a13534f854542e50858de8"},
+                {0xc38, 8256, "3ddd92bb1250dacb7563e26d7165f6157f34b2c5f29de3cb38a7abf96b31a89f",
+                 "274ec840321f1525d5747ee8c3292852111e7d5059a13534f854542e50858de8"},
                 {0xbcc, 8116, "5b095a997f7fc6d06c29da69988d62a17f7c94fd0882440a79c1d742e85422fb",
                  "d9018d435580f9b9ac0daba202718e8a9222866cb16e3c0144be1f8a4cb21e71", 19}});
 }

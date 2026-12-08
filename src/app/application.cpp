@@ -463,6 +463,20 @@ void Application::step(bool awake, bool connected, const std::vector<ControllerI
                     session_->update_options(options_);
                 last_status_ = 0;
             }
+        } else if (name == "trackpad_sensitivity") {
+            exact_fields(event.get(), {"op", "percent"}, "invalid trackpad sensitivity event");
+            const auto percent = json::integer(json::field(event.get(), "percent"));
+            if (!valid_trackpad_sensitivity(percent))
+                throw std::invalid_argument("invalid trackpad sensitivity");
+            if (percent != options_.trackpad_sensitivity_percent) {
+                auto next = options_;
+                next.trackpad_sensitivity_percent = int(percent);
+                host_.save(next);
+                options_ = next;
+                if (session_)
+                    session_->update_options(options_);
+                last_status_ = 0;
+            }
         } else if (name == "popup_settings") {
             exact_fields(event.get(), {"op", "popup_size", "popup_position"},
                          "invalid tracking popup settings event");

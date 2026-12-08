@@ -1,6 +1,7 @@
 #pragma once
 #include "interaction/pointer_angle.h"
 #include "interaction/pointer_math.h"
+#include "interaction/trackpad_sensitivity.h"
 
 namespace ct {
 // Move only the native Pointer action pose. The tracked device's real pose stays
@@ -28,7 +29,7 @@ struct TipCursor {
         motion.reset();
     }
     Matrix update(const Matrix &body, float x, float y, double time, bool touch, bool held,
-                  int degrees) {
+                  int degrees, int sensitivity_percent = DefaultTrackpadSensitivity) {
         const auto base = offset(degrees);
         if (!touch) {
             touching = false;
@@ -52,8 +53,9 @@ struct TipCursor {
         if (!active)
             return base;
         const auto delta = motion.update(x, y, time, touch);
+        const float gain = .7f * (sensitivity_percent / 100.f);
         for (int i = 0; i < 2; ++i)
-            angle[i] = std::clamp(angle[i] + delta[i] * .7f, -1.2f, 1.2f);
+            angle[i] = std::clamp(angle[i] + delta[i] * gain, -1.2f, 1.2f);
         const float cy = std::cos(angle[0]), sy = std::sin(angle[0]);
         const float cp = std::cos(angle[1]), sp = std::sin(angle[1]);
         // Positive pad X/Y turns the fixed world ray right/up. Rotation is

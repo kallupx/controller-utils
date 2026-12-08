@@ -1,4 +1,5 @@
 #include "tracked_input_support.h"
+#include "../driver/publish_input.h"
 
 struct Fixture {
     Host host;
@@ -26,7 +27,65 @@ struct Fixture {
     }
 };
 
+void trackpad_sensitivity() {
+    Fixture normal, faster, fastest;
+    ct::wire::AppInput sample{};
+    sample.flags = 3;
+    sample.orientation[0] = 1;
+    const auto publish = [&](Fixture &fixture, int gain) {
+        ct::publish_input(fixture.device, sample, sample.time, gain);
+    };
+    const auto send = [&](double time) {
+        sample.time = sample.pose_time = time;
+        publish(normal, 100);
+        publish(faster, 150);
+        publish(fastest, 200);
+    };
+    const auto angles = [](const Fixture &fixture) {
+        const auto &tip = fixture.input.tip.m;
+        return std::array{std::atan2(tip[2][0], tip[0][0]), std::atan2(-tip[1][2], tip[1][1])};
+    };
+    send(5.);
+    assert(angles(normal) == angles(faster) && angles(normal) == angles(fastest));
+
+    sample.buttons = 16u | 64u;
+    send(5.01);
+    sample.pad_x = .05f;
+    send(5.02);
+    assert(angles(normal) == angles(faster) && angles(normal) == angles(fastest));
+
+    sample.pad_x = .25f;
+    sample.pad_y = .15f;
+    sample.scroll_y = .30f;
+    send(5.03);
+    const auto initial = angles(normal), raised = angles(faster), doubled = angles(fastest);
+    const float filtered = (1 - .006f / std::hypot(.20f, .15f)) * -std::expm1(-.01 / .012);
+    assert(std::abs(initial[0] - .20f * filtered * .7f) < 1e-6f);
+    assert(std::abs(initial[1] - .15f * filtered * .7f) < 1e-6f);
+    for (size_t i = 0; i < initial.size(); ++i) {
+        assert(std::abs(raised[i] - 1.5f * initial[i]) < 1e-6f);
+        assert(std::abs(doubled[i] - 2.f * initial[i]) < 1e-6f);
+    }
+    assert(normal.input.values == faster.input.values &&
+           normal.input.values == fastest.input.values);
+
+    // A gain edit changes future motion, even during a swipe, without moving the current cursor.
+    publish(faster, 200);
+    assert(angles(faster) == raised);
+    sample.time = sample.pose_time = 5.04;
+    sample.pad_x = .32f;
+    publish(faster, 200);
+    publish(fastest, 200);
+    const auto next = angles(faster), next_fastest = angles(fastest);
+    for (size_t i = 0; i < next.size(); ++i)
+        assert(std::abs((next[i] - raised[i]) - (next_fastest[i] - doubled[i])) < 1e-6f);
+    sample.buttons = 0;
+    send(5.05);
+    assert(angles(normal) == angles(faster) && angles(normal) == angles(fastest));
+}
+
 int main() {
+    trackpad_sensitivity();
     Fixture f;
     f.check_released();
     assert(f.host.serial == "controllerutils-sc26-input-TEST1234");

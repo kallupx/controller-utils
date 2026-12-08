@@ -102,6 +102,17 @@ int main() {
     ct::OpticalSession session(runtime, device, cal, {}, "/test", make_camera, make_filter,
                                [&](const auto &value) { saved = value; });
     ct::optical::Packet packet{};
+    const auto receive = [&] {
+        ct::optical::Packet next{};
+        while (const auto size = recv(pair_fd[1], &next, sizeof(next), MSG_TRUNC)) {
+            if (size < 0) {
+                assert(errno == EAGAIN || errno == EWOULDBLOCK);
+                break;
+            }
+            assert(next.read_header(size));
+            packet = next;
+        }
+    };
     ct::ControllerInput report{};
     report.report.acceleration = {0, 9.80665, 0};
     report.report.angular_velocity[1] = .004;
@@ -113,9 +124,7 @@ int main() {
         report.received = stamp = ct::monotonic_time();
         session.controls(report, ui, false);
         auto pose = session.step({report});
-        ct::optical::Packet next{};
-        while (recv(pair_fd[1], &next, sizeof(next), 0) == sizeof(next))
-            packet = next;
+        receive();
         int32_t index;
         if (gate_ready)
             while (recv(gate_fd[1], &index, sizeof(index), 0) == sizeof(index)) {
@@ -218,8 +227,9 @@ int main() {
     for (int i = 0; i < 4; ++i)
         assert(step());
     assert((packet.input.flags & 3) == 3);
-    assert(packet.version == ct::optical::Packet::Version &&
-           packet.input.pointer_angle_deg == ct::DefaultPointerAngle);
+    assert(packet.version == ct::optical::Packet::PointerAngleVersion &&
+           packet.input.pointer_angle_deg == ct::DefaultPointerAngle &&
+           packet.trackpad_sensitivity_percent == 100);
     ct::Settings options;
     options.pointer_angle_deg = 0;
     session.update_options(options);
@@ -266,9 +276,18 @@ int main() {
         assert(step());
     assert(runtime.cursor_active && (packet.input.flags & ct::wire::TouchpadCursor));
     options.pointer_angle_deg = -24;
+    options.trackpad_sensitivity_percent = 150;
+    report.report.right_pad[0] = .25;
     session.update_options(options);
     assert(step() && step() && packet.input.pointer_angle_deg == -24 &&
            (packet.input.flags & ct::wire::TouchpadCursor));
+    assert(packet.version == ct::optical::Packet::Version &&
+           packet.trackpad_sensitivity_percent == 150 && packet.input.pad_x == .25f);
+    options.trackpad_sensitivity_percent = 100;
+    session.update_options(options);
+    assert(step() && step() && packet.version == ct::optical::Packet::PointerAngleVersion &&
+           packet.trackpad_sensitivity_percent == 100 && packet.input.pad_x == .25f);
+    report.report.right_pad[0] = 0;
     runtime.dashboard_pointer.reset();
     for (int i = 0; i < 3; ++i)
         assert(step());
@@ -455,9 +474,7 @@ int main() {
             report.report.sensor_tick += 5000;
             report.received = ct::monotonic_time();
             const auto result = waking.step({report});
-            ct::optical::Packet next{};
-            while (recv(pair_fd[1], &next, sizeof(next), 0) == sizeof(next))
-                packet = next;
+            receive();
             return result;
         };
         camera->emit("ready", ct::raw_time());
