@@ -6,10 +6,12 @@
 #include <cerrno>
 #include <filesystem>
 #include <limits>
+#include <poll.h>
 #include <signal.h>
 #include <stdexcept>
 #include <string>
 #include <fcntl.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 
 namespace {
@@ -29,6 +31,10 @@ int fake_helper(const std::string &mode) {
         write_all("{\"partial\":true}");
         return 0;
     }
+    if (mode == "nonfinite") {
+        write_all("{\"value\":1e999}\n");
+        return 0;
+    }
     if (mode == "invalid") {
         write_all("invalid JSON\n");
         return 0;
@@ -39,6 +45,13 @@ int fake_helper(const std::string &mode) {
     }
     if (mode == "oversized") {
         write_all(std::string(ct::ChildProcess::MessageLimit, 'x'));
+        return 0;
+    }
+    if (mode == "padded") {
+        const std::string frame =
+            "{}" + std::string(ct::ChildProcess::MessageLimit - 3, ' ') + '\n';
+        for (unsigned i = 0; i < 3; ++i)
+            write_all(frame);
         return 0;
     }
     if (mode == "flood") {
@@ -175,6 +188,15 @@ TEST(child_process, lifecycle) {
         assert(child.exit_status());
     }
     {
+        ct::ChildProcess child(command("padded"), directory);
+        rejects([&] { child.close(""); }, "child cleanup output exceeded limit");
+        assert(child.exit_status());
+    }
+    {
+        ct::ChildProcess child(command("nonfinite"), directory);
+        rejects([&] { child.close(""); }, "finite");
+    }
+    {
         ct::ChildProcess child(command("stall"), directory);
         rejects([&] { child.send(std::string(1024 * 1024, 'x')); }, "child input stalled");
         child.close("");
@@ -246,6 +268,22 @@ TEST(child_process, lifecycle) {
                                json_object_new_double(std::numeric_limits<double>::infinity()));
         rejects([&] { child.send(invalid.get()); }, "finite");
         child.close("q");
+    }
+    {
+        pid_t abandoned = -1;
+        ct::FileDescriptor lifetime;
+        {
+            ct::ChildProcess child(command("stall"), directory);
+            abandoned = child.pid();
+            lifetime.reset(int(syscall(SYS_pidfd_open, abandoned, 0)));
+            assert(lifetime);
+        }
+        pollfd exited{lifetime.get(), POLLIN, 0};
+        assert(poll(&exited, 1, 2000) == 1);
+        ct::ChildProcess next(command("normal"), directory);
+        assert(waitpid(abandoned, nullptr, WNOHANG) == -1 && errno == ECHILD);
+        next.close("q");
+        assert(next.exit_status() && WIFEXITED(*next.exit_status()));
     }
     assert(ct::test::fd_count() == descriptors);
 }

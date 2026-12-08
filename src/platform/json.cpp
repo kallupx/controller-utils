@@ -40,19 +40,26 @@ std::string encode(json_object *object, size_t limit) {
         throw std::invalid_argument("JSON message size exceeded");
     return {text, size};
 }
-Value parse(const std::string &text, size_t limit) {
-    if (text.empty() || text.size() > limit ||
-        text.size() > size_t(std::numeric_limits<int>::max()))
-        throw std::invalid_argument("JSON message size exceeded");
-    std::unique_ptr<json_tokener, decltype(&json_tokener_free)> parser(json_tokener_new(),
-                                                                       json_tokener_free);
+Tokener tokener() {
+    Tokener parser(json_tokener_new(), json_tokener_free);
     if (!parser)
         throw std::bad_alloc();
     json_tokener_set_flags(parser.get(), JSON_TOKENER_STRICT | JSON_TOKENER_VALIDATE_UTF8);
-    Value result(json_tokener_parse_ex(parser.get(), text.data(), int(text.size())));
-    if (json_tokener_get_error(parser.get()) != json_tokener_success ||
-        json_tokener_get_parse_end(parser.get()) != text.size() || !result)
+    return parser;
+}
+Value parse(std::string_view text, size_t limit) {
+    return parse(tokener().get(), text, limit);
+}
+Value parse(json_tokener *parser, std::string_view text, size_t limit) {
+    if (text.empty() || text.size() > limit ||
+        text.size() > size_t(std::numeric_limits<int>::max()))
+        throw std::invalid_argument("JSON message size exceeded");
+    json_tokener_reset(parser);
+    Value result(json_tokener_parse_ex(parser, text.data(), int(text.size())));
+    if (json_tokener_get_error(parser) != json_tokener_success ||
+        json_tokener_get_parse_end(parser) != text.size() || !result)
         throw std::invalid_argument("invalid JSON message");
+    validate(result.get(), 0);
     return result;
 }
 json_object *find(json_object *object, const char *key) {
@@ -84,12 +91,6 @@ int64_t integer(json_object *object) {
         throw std::invalid_argument("expected JSON integer");
     return json_object_get_int64(object);
 }
-uint64_t unsigned_integer(json_object *object) {
-    if (!object || json_object_get_type(object) != json_type_int ||
-        json_object_get_int64(object) < 0)
-        throw std::invalid_argument("expected unsigned JSON integer");
-    return json_object_get_uint64(object);
-}
 bool boolean(json_object *object) {
     if (!object || json_object_get_type(object) != json_type_boolean)
         throw std::invalid_argument("expected JSON boolean");
@@ -110,8 +111,28 @@ json_object *item(json_object *object, size_t index) {
         throw std::out_of_range("array index out of range");
     return json_object_array_get_idx(object, index);
 }
-std::optional<double> optional_number(json_object *object) {
-    return object ? std::optional<double>(number(object)) : std::nullopt;
+void set(json_object *object, const char *key, Value value) {
+    if (json_object_object_add(object, key, value.get()))
+        throw std::bad_alloc();
+    value.release();
+}
+void set(json_object *object, const char *key, bool value) {
+    set(object, key, Value(json_object_new_boolean(value)));
+}
+void set(json_object *object, const char *key, int value) {
+    set(object, key, Value(json_object_new_int(value)));
+}
+void set(json_object *object, const char *key, uint64_t value) {
+    set(object, key, Value(json_object_new_uint64(value)));
+}
+void set(json_object *object, const char *key, double value) {
+    set(object, key, Value(json_object_new_double(value)));
+}
+void set(json_object *object, const char *key, std::string_view value) {
+    if (value.size() > size_t(std::numeric_limits<int>::max()))
+        throw std::invalid_argument("JSON string size exceeded");
+    set(object, key,
+        Value(json_object_new_string_len(value.empty() ? "" : value.data(), int(value.size()))));
 }
 json_object *value(std::optional<double> number) {
     return number ? json_object_new_double(*number) : nullptr;

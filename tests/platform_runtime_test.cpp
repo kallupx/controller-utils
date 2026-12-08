@@ -1,5 +1,6 @@
 #include "test_harness.h"
 #include "fake_openvr.h"
+#include "platform/linux/process.h"
 #include "platform/linux/files.h"
 #include "app/settings.h"
 #include "platform/linux/resource.h"
@@ -137,4 +138,16 @@ TEST(platform_runtime, behavior) {
     rejects([&] { ct::Runtime runtime(false, library); }, "IVRSystem_026: 105");
     state.interface_failure = false;
     assert(state.initialized == 1 && state.shutdown == 1);
+}
+
+TEST(platform_runtime, mappings_keep_paths_from_owned_input) {
+    const auto copy = [] {
+        auto mappings =
+            ct::process_mappings("1000-2000 r-xp 00001000 00:01 123   /file path.so (deleted)\n"
+                                 "2000-3000 rw-s 00000000 00:00 0");
+        assert(mappings.size() == 2 && mappings[1].path.empty());
+        return mappings.front();
+    }();
+    assert(copy.path == "/file path.so (deleted)" && copy.offset == 4096 && copy.inode == 123);
+    assert(copy.contains(0x1fff, 1) && !copy.contains(0x1fff, 2));
 }

@@ -6,8 +6,12 @@
 #include <string>
 #include <string_view>
 #include <sys/ioctl.h>
+#include <systemd/sd-bus.h>
 
 namespace ct {
+void BusUnref::operator()(sd_bus *bus) const {
+    sd_bus_unref(bus);
+}
 namespace {
 using Message = std::unique_ptr<sd_bus_message, decltype(&sd_bus_message_unref)>;
 constexpr char Bluez[] = "org.bluez";
@@ -27,7 +31,18 @@ std::string device_component(int hid) {
     return path + "/";
 }
 
-std::string report_path(sd_bus *bus, const std::string &device, std::string_view uuid) {
+constexpr std::array<std::string_view, 2> ReportUuids{"100f6c7a-1735-4313-b402-38567131e5f3",
+                                                      "100f6c7c-1735-4313-b402-38567131e5f3"};
+std::unique_ptr<sd_bus, BusUnref> open_bus() {
+    sd_bus *raw = nullptr;
+    if (sd_bus_open_system(&raw) < 0)
+        return {};
+    std::unique_ptr<sd_bus, BusUnref> bus(raw);
+    if (sd_bus_set_method_call_timeout(raw, 150000) < 0)
+        return {};
+    return bus;
+}
+std::array<std::string, 2> report_paths(sd_bus *bus, const std::string &device) {
     sd_bus_message *raw = nullptr;
     if (sd_bus_call_method(bus, Bluez, "/", "org.freedesktop.DBus.ObjectManager",
                            "GetManagedObjects", nullptr, &raw, "") < 0)
@@ -35,7 +50,8 @@ std::string report_path(sd_bus *bus, const std::string &device, std::string_view
     Message reply(raw, sd_bus_message_unref);
     if (sd_bus_message_enter_container(raw, 'a', "{oa{sa{sv}}}") <= 0)
         return {};
-    std::string match;
+    std::array<std::string, 2> matches;
+    std::array<bool, 2> duplicate{};
     while (sd_bus_message_enter_container(raw, 'e', "oa{sa{sv}}") > 0) {
         const char *object = nullptr;
         if (sd_bus_message_read(raw, "o", &object) <= 0)
@@ -62,11 +78,11 @@ std::string report_path(sd_bus *bus, const std::string &device, std::string_view
                             const char *value = nullptr;
                             if (sd_bus_message_read(raw, "v", "s", &value) <= 0)
                                 return {};
-                            if (value == uuid) {
-                                if (!match.empty())
-                                    return {};
-                                match = path;
-                            }
+                            for (size_t i = 0; i < ReportUuids.size(); ++i)
+                                if (value == ReportUuids[i]) {
+                                    duplicate[i] |= !matches[i].empty();
+                                    matches[i] = path;
+                                }
                         } else if (sd_bus_message_skip(raw, "v") < 0)
                             return {};
                         if (sd_bus_message_exit_container(raw) < 0)
@@ -85,7 +101,17 @@ std::string report_path(sd_bus *bus, const std::string &device, std::string_view
         if (sd_bus_message_exit_container(raw) < 0)
             return {};
     }
-    return match;
+    for (size_t i = 0; i < matches.size(); ++i)
+        if (duplicate[i])
+            matches[i].clear();
+    return matches;
+}
+Message acquire_notify(sd_bus *bus, const std::string &path) {
+    sd_bus_message *response = nullptr;
+    if (!path.empty())
+        sd_bus_call_method(bus, Bluez, path.c_str(), Characteristic, "AcquireNotify", nullptr,
+                           &response, "a{sv}", 0);
+    return Message(response, sd_bus_message_unref);
 }
 } // namespace
 
@@ -93,24 +119,17 @@ BluetoothReports acquire_bluetooth_reports(int hid, uint8_t report_id) {
     if (report_id != 0x45 && report_id != 0x47)
         return {};
     const auto device = device_component(hid);
-    sd_bus *raw = nullptr;
-    if (device.empty() || sd_bus_open_system(&raw) < 0)
+    if (device.empty())
         return {};
     BluetoothReports result;
-    result.bus.reset(raw);
-    if (sd_bus_set_method_call_timeout(raw, 150000) < 0)
+    result.bus = open_bus();
+    if (!result.bus)
         return {};
-    const auto path = report_path(raw, device,
-                                  report_id == 0x45 ? "100f6c7a-1735-4313-b402-38567131e5f3"
-                                                    : "100f6c7c-1735-4313-b402-38567131e5f3");
-    sd_bus_message *response = nullptr;
-    if (path.empty() || sd_bus_call_method(raw, Bluez, path.c_str(), Characteristic,
-                                           "AcquireNotify", nullptr, &response, "a{sv}", 0) < 0)
-        return {};
-    Message reply(response, sd_bus_message_unref);
+    const auto paths = report_paths(result.bus.get(), device);
+    const auto reply = acquire_notify(result.bus.get(), paths[report_id == 0x47]);
     int fd = -1;
     uint16_t mtu = 0;
-    if (sd_bus_message_read(response, "hq", &fd, &mtu) <= 0 || mtu < 48)
+    if (!reply || sd_bus_message_read(reply.get(), "hq", &fd, &mtu) <= 0 || mtu < 48)
         return {};
     result.socket.reset(fcntl(fd, F_DUPFD_CLOEXEC, 3));
     if (!result.socket)
@@ -121,26 +140,17 @@ BluetoothReports acquire_bluetooth_reports(int hid, uint8_t report_id) {
 
 bool reset_bluetooth_reports(int hid) {
     const auto device = device_component(hid);
-    sd_bus *raw = nullptr;
-    if (device.empty() || sd_bus_open_system(&raw) < 0)
+    if (device.empty())
         return false;
-    std::unique_ptr<sd_bus, decltype(&sd_bus_unref)> bus(raw, sd_bus_unref);
-    if (sd_bus_set_method_call_timeout(raw, 150000) < 0)
+    const auto bus = open_bus();
+    if (!bus)
         return false;
     bool reset = false;
-    for (const std::string_view uuid :
-         {"100f6c7a-1735-4313-b402-38567131e5f3", "100f6c7c-1735-4313-b402-38567131e5f3"}) {
-        const auto path = report_path(raw, device, uuid);
-        if (path.empty())
-            continue;
-        sd_bus_message *response = nullptr;
-        if (sd_bus_call_method(raw, Bluez, path.c_str(), Characteristic, "AcquireNotify", nullptr,
-                               &response, "a{sv}", 0) < 0)
-            continue;
-        Message reply(response, sd_bus_message_unref);
+    for (const auto &path : report_paths(bus.get(), device)) {
+        const auto reply = acquire_notify(bus.get(), path);
         int fd = -1;
         uint16_t mtu = 0;
-        if (sd_bus_message_read(response, "hq", &fd, &mtu) > 0 && fd >= 0)
+        if (reply && sd_bus_message_read(reply.get(), "hq", &fd, &mtu) > 0 && fd >= 0)
             reset = true;
     }
     return reset;

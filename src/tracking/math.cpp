@@ -4,48 +4,11 @@
 #include <stdexcept>
 
 namespace ct {
-double dot(const Vector3 &a, const Vector3 &b) {
-    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-}
-double dot(const Quaternion &a, const Quaternion &b) {
-    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
-}
-double norm(const Vector3 &value) {
-    return std::sqrt(dot(value, value));
-}
-double distance(const Vector3 &a, const Vector3 &b) {
-    return std::hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
-}
-Vector3 cross(const Vector3 &a, const Vector3 &b) {
-    return {a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]};
-}
-Vector3 add(const Vector3 &a, const Vector3 &b) {
-    return {a[0] + b[0], a[1] + b[1], a[2] + b[2]};
-}
-Vector3 subtract(const Vector3 &a, const Vector3 &b) {
-    return {a[0] - b[0], a[1] - b[1], a[2] - b[2]};
-}
-Vector3 scale(const Vector3 &value, double factor) {
-    return {value[0] * factor, value[1] * factor, value[2] * factor};
-}
 bool finite(const Vector3 &value) {
     return std::all_of(value.begin(), value.end(), [](double v) { return std::isfinite(v); });
 }
 bool finite(const Quaternion &value) {
     return std::all_of(value.begin(), value.end(), [](double v) { return std::isfinite(v); });
-}
-Quaternion multiply(const Quaternion &a, const Quaternion &b) {
-    const auto [w, x, y, z] = a;
-    const auto [v, i, j, k] = b;
-    return {w * v - x * i - y * j - z * k, w * i + x * v + y * k - z * j,
-            w * j - x * k + y * v + z * i, w * k + x * j - y * i + z * v};
-}
-Quaternion conjugate(const Quaternion &value) {
-    return {value[0], -value[1], -value[2], -value[3]};
-}
-Vector3 rotate(const Quaternion &q, const Vector3 &value) {
-    const auto result = multiply(multiply(q, {0, value[0], value[1], value[2]}), conjugate(q));
-    return {result[1], result[2], result[3]};
 }
 Quaternion integrate(const Quaternion &q, const Vector3 &angular_velocity, double dt) {
     if (!(dt > 0 && dt < .05) || !std::isfinite(dt) || !finite(q) || !finite(angular_velocity) ||
@@ -123,6 +86,15 @@ RigidPose rigid_pose(const Quaternion &q, const Vector3 &position) {
             2 * (x * y + z * w),     1 - 2 * (x * x + z * z), 2 * (y * z - x * w),     position[1],
             2 * (x * z - y * w),     2 * (y * z + x * w),     1 - 2 * (x * x + y * y), position[2]};
 }
+Quaternion interpolate(const Quaternion &first, const Quaternion &second, double a, double cosine) {
+    Quaternion q{};
+    for (size_t k = 0; k < 4; ++k)
+        q[k] = (1 - a) * first[k] + a * second[k] * (cosine >= 0 ? 1 : -1);
+    const double magnitude = std::sqrt(dot(q, q));
+    for (auto &value : q)
+        value /= magnitude;
+    return q;
+}
 void PoseHistory::add(double timestamp, const std::optional<RigidPose> &pose) {
     if (!std::isfinite(timestamp) || (!samples.empty() && timestamp <= samples.back().time))
         throw std::invalid_argument("head-pose time must increase");
@@ -130,32 +102,32 @@ void PoseHistory::add(double timestamp, const std::optional<RigidPose> &pose) {
         samples.clear();
         return;
     }
-    validate_pose(*pose);
     samples.push_back({timestamp, *pose, quaternion(*pose)});
     if (samples.size() > 256)
         samples.pop_front();
 }
 std::optional<RigidPose> PoseHistory::at(double timestamp) const {
+    if (const auto sample = interpolate_at(timestamp))
+        return rigid_pose(sample->orientation, sample->position);
+    return {};
+}
+std::optional<PoseHistory::Interpolated> PoseHistory::interpolate_at(double timestamp) const {
     if (!std::isfinite(timestamp))
         throw std::invalid_argument("invalid camera exposure time");
-    for (size_t i = 1; i < samples.size(); ++i) {
+    if (samples.size() < 2 || timestamp < samples.front().time || timestamp > samples.back().time)
+        return {};
+    for (size_t i = samples.size() - 1; i > 0; --i) {
         const auto &first = samples[i - 1], &second = samples[i];
-        if (timestamp < first.time || timestamp > second.time)
+        if (timestamp < first.time || (timestamp == first.time && i > 1))
             continue;
         const double cosine = dot(first.orientation, second.orientation);
-        if (second.time - first.time > .05 || std::abs(cosine) < std::cos(std::acos(-1.) / 8) ||
+        if (second.time - first.time > .05 || std::abs(cosine) < CosPiOverEight ||
             distance(translation(first.pose), translation(second.pose)) > .2)
             return {};
         const double a = (timestamp - first.time) / (second.time - first.time);
-        Quaternion q{};
-        for (size_t k = 0; k < 4; ++k)
-            q[k] =
-                (1 - a) * first.orientation[k] + a * second.orientation[k] * (cosine >= 0 ? 1 : -1);
-        const double magnitude = std::sqrt(dot(q, q));
-        for (auto &value : q)
-            value /= magnitude;
-        return rigid_pose(
-            q, ct::add(scale(translation(first.pose), 1 - a), scale(translation(second.pose), a)));
+        const auto q = interpolate(first.orientation, second.orientation, a, cosine);
+        return Interpolated{
+            ct::add(scale(translation(first.pose), 1 - a), scale(translation(second.pose), a)), q};
     }
     return {};
 }

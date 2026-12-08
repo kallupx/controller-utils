@@ -8,7 +8,6 @@
 #include <iostream>
 #include <linux/hidraw.h>
 #include <poll.h>
-#include <set>
 #include <stdexcept>
 #include <system_error>
 #include <sys/ioctl.h>
@@ -16,10 +15,10 @@
 #include <fcntl.h>
 
 namespace ct {
-std::filesystem::path LinuxHidTransport::discover(ControllerConnection connection,
-                                                  const std::filesystem::path &sysfs,
-                                                  const std::filesystem::path &devices) {
-    std::vector<std::filesystem::path> candidates;
+std::optional<std::filesystem::path>
+LinuxHidTransport::discover(ControllerConnection connection, const std::filesystem::path &sysfs,
+                            const std::filesystem::path &devices) {
+    std::optional<std::filesystem::path> candidate;
     std::error_code error;
     for (const auto &node : std::filesystem::directory_iterator(sysfs, error)) {
         const auto name = node.path().filename().string();
@@ -52,17 +51,42 @@ std::filesystem::path LinuxHidTransport::discover(ControllerConnection connectio
         const bool puck = id == "0003:000028DE:00001304" && physical.size() >= 7 &&
                           physical.substr(physical.size() - 7) == "/input2";
         const bool bluetooth = id == "0005:000028DE:00001303";
-        if (connection == ControllerConnection::Puck ? puck : bluetooth)
-            candidates.push_back(devices / name);
+        if (connection == ControllerConnection::Puck ? puck : bluetooth) {
+            if (candidate)
+                return {};
+            candidate = devices / name;
+        }
     }
-    if (candidates.size() != 1)
+    return candidate;
+}
+namespace {
+std::filesystem::path require_controller(ControllerConnection connection) {
+    auto path = LinuxHidTransport::discover(connection);
+    if (!path)
         throw std::runtime_error(std::string("connect one Steam Controller via ") +
                                  (connection == ControllerConnection::Puck ? "puck" : "bluetooth"));
-    return candidates.front();
+    return std::move(*path);
 }
+
+size_t distinct_ticks(const std::vector<ControllerInput> &samples, size_t limit) {
+    std::array<uint64_t, 10> ticks;
+    size_t count = 0;
+    for (const auto &sample : samples) {
+        const auto tick = sample.report.sensor_tick;
+        if (std::find(ticks.begin(), ticks.begin() + count, tick) == ticks.begin() + count) {
+            ticks[count++] = tick;
+            if (count == limit)
+                break;
+        }
+    }
+    return count;
+}
+} // namespace
 LinuxHidTransport::LinuxHidTransport(ControllerConnection connection)
+    : LinuxHidTransport(connection, require_controller(connection)) {}
+LinuxHidTransport::LinuxHidTransport(ControllerConnection connection,
+                                     const std::filesystem::path &path)
     : bluetooth_(connection == ControllerConnection::Bluetooth) {
-    const auto path = discover(connection);
     descriptor_.reset(open(path.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC));
     if (!descriptor_)
         throw std::system_error(errno, std::generic_category(), "open controller");
@@ -90,57 +114,67 @@ std::array<uint8_t, 64> LinuxHidTransport::feature() {
         throw std::system_error(errno, std::generic_category(), "controller feature reply");
     return result;
 }
-std::optional<std::vector<uint8_t>> LinuxHidTransport::receive(double timeout) {
+std::array<pollfd, 2> LinuxHidTransport::pollfds() const {
+    return {{{descriptor_.get(), POLLIN, 0}, {menu_.socket.get(), POLLIN, 0}}};
+}
+std::optional<HidPacket> LinuxHidTransport::receive(double timeout) {
     if (!std::isfinite(timeout) || timeout < 0 || timeout > 60)
         throw std::invalid_argument("invalid controller read timeout");
-    pollfd pending[] = {{descriptor_.get(), POLLIN, 0}, {menu_.socket.get(), POLLIN, 0}};
-    int ready;
-    const auto deadline = monotonic_time() + timeout;
-    do {
-        ready = poll(pending, menu_.socket ? 2 : 1,
-                     int(std::ceil(std::max(0., deadline - monotonic_time()) * 1000)));
-    } while (ready < 0 && errno == EINTR);
-    if (ready < 0)
-        throw std::system_error(errno, std::generic_category(), "controller read readiness");
-    if (!ready)
-        return {};
-    std::vector<uint8_t> packet(64);
-    if (menu_.socket && pending[1].revents && !pending[0].revents) {
-        // The characteristic carries the HID payload without its report ID.
-        const auto n = recv(menu_.socket.get(), packet.data() + 1, packet.size() - 1,
-                            MSG_DONTWAIT | MSG_TRUNC);
-        if (n == 45 || (n == 53 && menu_.id == 0x45)) {
-            packet[0] = menu_.id;
-            packet.resize(size_t(n) + 1);
+    auto pending = pollfds();
+    if (timeout > 0) {
+        int ready;
+        const auto deadline = monotonic_time() + timeout;
+        do {
+            ready = poll(pending.data(), pending.size(),
+                         int(std::ceil(std::max(0., deadline - monotonic_time()) * 1000)));
+        } while (ready < 0 && errno == EINTR);
+        if (ready < 0)
+            throw std::system_error(errno, std::generic_category(), "controller read readiness");
+        if (!ready)
+            return {};
+    }
+    HidPacket packet;
+    if (timeout == 0 || pending[0].revents) {
+        ssize_t count;
+        do {
+            count = ::read(descriptor_.get(), packet.data.data(), packet.data.size());
+        } while (count < 0 && errno == EINTR);
+        if (count < 0 && errno != EAGAIN && errno != EWOULDBLOCK)
+            throw std::system_error(errno, std::generic_category(), "controller read");
+        if (!count)
+            throw std::system_error(ENODEV, std::generic_category(), "controller disconnected");
+        if (count > 0) {
+            packet.size = uint8_t(count);
+            const auto id = packet.data[0];
+            if (id == 0x42 || id == 0x45 || id == 0x47) {
+                // The Bluetooth equivalent of 0x42 uses the same 32-bit sensor clock.
+                hid_report_ = id == 0x42 ? 0x45 : id;
+                if (menu_.socket) {
+                    // One old HID report can be queued when Bluetooth switches streams.
+                    if (monotonic_time() - menu_started_ < .08)
+                        return {};
+                    menu_reports(false);
+                    menu_retry_ = monotonic_time() + 1;
+                }
+            }
             return packet;
         }
-        if (n < 0 && (errno == EAGAIN || errno == EINTR))
-            return {};
-        menu_reports(false);
-        menu_retry_ = monotonic_time() + 1;
+    }
+    if (!menu_.socket || (timeout > 0 && !pending[1].revents))
         return {};
+    // The characteristic carries the HID payload without its report ID.
+    const auto n = recv(menu_.socket.get(), packet.data.data() + 1, packet.data.size() - 1,
+                        MSG_DONTWAIT | MSG_TRUNC);
+    if (n == 45 || (n == 53 && menu_.id == 0x45)) {
+        packet.data[0] = menu_.id;
+        packet.size = uint8_t(n + 1);
+        return packet;
     }
-    const auto count = ::read(descriptor_.get(), packet.data(), packet.size());
-    if (count < 0) {
-        if (errno == EAGAIN || errno == EWOULDBLOCK)
-            return {};
-        throw std::system_error(errno, std::generic_category(), "controller read");
-    }
-    if (!count)
-        throw std::system_error(ENODEV, std::generic_category(), "controller disconnected");
-    packet.resize(size_t(count));
-    if (packet[0] == 0x42 || packet[0] == 0x45 || packet[0] == 0x47) {
-        // The Bluetooth equivalent of the full 0x42 report uses the same 32-bit sensor clock.
-        hid_report_ = packet[0] == 0x42 ? 0x45 : packet[0];
-        if (menu_.socket) {
-            // One old HID report can be queued when Bluetooth switches streams.
-            if (monotonic_time() - menu_started_ < .08)
-                return {};
-            menu_reports(false);
-            menu_retry_ = monotonic_time() + 1;
-        }
-    }
-    return packet;
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR))
+        return {};
+    menu_reports(false);
+    menu_retry_ = monotonic_time() + 1;
+    return {};
 }
 double LinuxHidTransport::now() {
     return monotonic_time();
@@ -229,11 +263,13 @@ std::optional<ControllerInput> ControllerDevice::read(double timeout) {
     if (!packet)
         return {};
     const double received = transport_->now();
-    if (packet->empty())
+    if (packet->size == 0)
         throw std::system_error(ENODEV, std::generic_category(), "controller disconnected");
-    if ((*packet)[0] != 0x42 && (*packet)[0] != 0x45 && (*packet)[0] != 0x47)
+    if (packet->size > packet->data.size())
+        throw std::invalid_argument("invalid HID packet length");
+    if (packet->data[0] != 0x42 && packet->data[0] != 0x45 && packet->data[0] != 0x47)
         return {};
-    return ControllerInput{decode_report(*packet), received};
+    return ControllerInput{decode_report(packet->data.data(), packet->size), received};
 }
 std::vector<ControllerInput> ControllerDevice::collect(double duration) {
     std::vector<ControllerInput> result;
@@ -258,16 +294,10 @@ void ControllerDevice::enable_imu() {
     }
     if (baseline.size() < 10)
         throw std::runtime_error("controller is asleep or not reporting");
-    std::set<uint64_t> ticks;
-    for (const auto &sample : baseline)
-        ticks.insert(sample.report.sensor_tick);
-    if (ticks.size() > 1)
+    if (distinct_ticks(baseline, 2) > 1)
         return;
     resume_imu();
-    ticks.clear();
-    for (const auto &sample : collect(.3))
-        ticks.insert(sample.report.sensor_tick);
-    if (ticks.size() < 10)
+    if (distinct_ticks(collect(.3), 10) < 10)
         throw std::runtime_error("raw IMU did not begin updating");
 }
 void ControllerDevice::resume_imu() {
@@ -319,10 +349,7 @@ void ControllerDevice::restore() {
             transport_->send(setting_report(0x30, 0));
             collect(.15);
             const auto samples = collect(.3);
-            std::set<uint64_t> ticks;
-            for (const auto &sample : samples)
-                ticks.insert(sample.report.sensor_tick);
-            cleanup.imu_disabled_behavior_verified = !samples.empty() && ticks.size() == 1;
+            cleanup.imu_disabled_behavior_verified = distinct_ticks(samples, 2) == 1;
             if (!*cleanup.imu_disabled_behavior_verified)
                 errors.emplace_back(
                     "IMU disable command sent, but disabled behavior was not verified");

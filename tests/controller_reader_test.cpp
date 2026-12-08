@@ -60,16 +60,20 @@ TEST(controller_reader, behavior) {
         assert(reader.poll(false).empty() && !reader.connected() && opens == 0);
         for (uint32_t tick = 0; tick < 300; ++tick)
             state->pending.push_back(packet(tick));
-        auto first = reader.poll(true), second = reader.poll(true), third = reader.poll(true);
-        assert(first.size() == 128 && second.size() == 128 && third.size() == 44);
+        std::vector<ct::ControllerInput> reports;
+        reports.reserve(128);
+        const auto capacity = reports.capacity();
         double previous = 100;
         uint64_t tick = 0;
-        for (const auto &batch : {first, second, third})
-            for (const auto &input : batch) {
+        for (auto size : {128u, 128u, 44u}) {
+            reader.poll(true, reports);
+            assert(reports.size() == size && reports.capacity() == capacity);
+            for (const auto &input : reports) {
                 assert(input.report.sensor_tick == tick++);
                 assert(input.received > previous);
                 previous = input.received;
             }
+        }
         assert(reader.connected() && opens == 1 && !state->closed);
         auto session_device = reader.device();
         session_device->enable_ir(100);

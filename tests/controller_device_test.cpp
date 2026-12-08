@@ -153,9 +153,8 @@ TEST(controller_device, behavior) {
             std::filesystem::create_directories(path);
             std::ofstream(path / "uevent") << text;
         };
-        rejects([&] {
-            ct::LinuxHidTransport::discover(ct::ControllerConnection::Bluetooth, root, "/test-dev");
-        });
+        assert(!ct::LinuxHidTransport::discover(ct::ControllerConnection::Bluetooth, root,
+                                                "/test-dev"));
         write("hidraw0", "HID_ID=0003:000028DE:00001304\nHID_PHYS=usb/input1\n");
         write("hidraw1", "HID_ID=0003:000028DE:00001304\nHID_PHYS=usb/input2\n");
         write("hidraw2", "HID_ID=0005:000028DE:00001303\n");
@@ -165,8 +164,7 @@ TEST(controller_device, behavior) {
         assert(ct::LinuxHidTransport::discover(ct::ControllerConnection::Bluetooth, root,
                                                "/test-dev") == "/test-dev/hidraw2");
         write("hidraw4", "HID_ID=0005:000028DE:00001303\n");
-        rejects([&] {
-            ct::LinuxHidTransport::discover(ct::ControllerConnection::Bluetooth, root, "/test-dev");
-        });
+        assert(!ct::LinuxHidTransport::discover(ct::ControllerConnection::Bluetooth, root,
+                                                "/test-dev"));
     }
 }

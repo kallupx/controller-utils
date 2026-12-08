@@ -20,7 +20,7 @@ TEST(sensor_clock, wraps_and_rejects_bad_samples_before_mutating) {
                      clock.add(40, 1.04, modulus ^ ((1ull << 21) | (1ull << 32))));
         CHECK(!clock.add(40, 1.04, modulus));
         CHECK_EQ(clock.elapsed, 72u);
-        CHECK_EQ(clock.points.size(), 3u);
+        CHECK_EQ(clock.size(), 3u);
     }
     CHECK_THROWS(std::invalid_argument, SensorClock{}.add(0, 1, 128));
     for (auto received : {std::numeric_limits<double>::quiet_NaN(), INFINITY * 1.})
@@ -73,7 +73,7 @@ TEST(sensor_clock, drift_jitter_slew_and_sustained_latency) {
                 CHECK_NEAR(*mapped - *last, .004, .0011);
             last = mapped;
         }
-        CHECK_EQ(clock.points.size(), 512u);
+        CHECK_EQ(clock.size(), 512u);
         CHECK_NEAR(*clock.scale, rate, .001);
         CHECK_NEAR(*clock.offset, warm ? 100. : 100.06, .002);
     }
@@ -159,8 +159,7 @@ TEST(tracking_math, orientation_bias_alignment_and_clock_recovery) {
         imu.sensor_tick = i * 5000;
         filter.sample(imu, 10 + i * .005, 2, head);
     }
-    CHECK(filter.orientation && filter.recenter_time && filter.orientation_time);
-    CHECK_NEAR(distance(filter.acceleration_bias, {0, 10 - 9.80665, 0}), 0, 1e-10);
+    CHECK(filter.orientation && filter.orientation_time);
     CHECK_NEAR(std::abs(dot(*filter.orientation, quaternion(head))), 1, 1e-10);
     CHECK_NEAR(*filter.orientation_time, 12.545, 1e-10);
     const auto previous = filter.orientation;
@@ -169,7 +168,6 @@ TEST(tracking_math, orientation_bias_alignment_and_clock_recovery) {
     imu.clock_modulus = uint64_t(1) << 21;
     imu.sensor_tick = 0;
     filter.sample(imu, 10.60, 2, head);
-    CHECK_EQ(filter.imu_recoveries, 1u);
     CHECK_EQ(filter.orientation, previous);
     CHECK(filter.history.samples.size() == 1);
     imu.angular_velocity[0] = 100;

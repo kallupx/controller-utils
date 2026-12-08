@@ -2,7 +2,6 @@
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
-#include <vector>
 
 namespace ct {
 namespace {
@@ -53,13 +52,14 @@ void InertialPosition::sample(double timestamp, const Vector3 &force, double ang
     Vector3 applied{};
     if (magnitude >= floor)
         applied = scale(acceleration, 1 - floor / magnitude);
-    if (quiet) {
+    Vector3 next{};
+    if (quiet)
         velocity = Vector3{};
-        applied = {};
+    else {
+        const double damping = loss ? std::exp(-dt * loss * (norm(applied) > .15 ? 2 : 5)) : 1;
+        next = scale(add(*velocity, scale(applied, dt)), damping);
+        next = scale(next, 1 / std::max(1., norm(next) / 2));
     }
-    const double damping = std::exp(-dt * loss * (norm(applied) > .15 ? 2 : 5));
-    Vector3 next = scale(add(*velocity, scale(applied, dt)), damping);
-    next = scale(next, 1 / std::max(1., distance(next, {}) / 2));
     position = add(*position, scale(add(*velocity, next), dt / 2));
     velocity = next;
     const double separation = distance(*position, anchor.position);
@@ -75,7 +75,7 @@ void InertialPosition::sample(double timestamp, const Vector3 &force, double ang
 void InertialPosition::correct_bearing(double timestamp, const Vector3 &origin, const Vector3 &ray,
                                        const Vector3 &emitter, double received) {
     const auto past = at(timestamp);
-    if (!past || timestamp - observations.back().time > .8)
+    if (!past || observations.empty() || timestamp - observations.back().time > .8)
         return;
     const auto from_camera = subtract(add(past->position, emitter), origin);
     const double depth = dot(from_camera, ray);
@@ -87,17 +87,23 @@ void InertialPosition::correct_bearing(double timestamp, const Vector3 &origin, 
     if (distance(add(*position, correction), anchor) > optical_coast_range)
         return;
     const auto old_display = *value(received);
-    for (auto &entry : history)
-        if (entry.time >= timestamp)
-            entry.state.position = add(entry.state.position, correction);
+    for (auto entry = history.rbegin(); entry != history.rend() && entry->time >= timestamp;
+         ++entry)
+        entry->state.position = add(entry->state.position, correction);
     position = history.back().state.position;
     blend.reset();
     blend = Blend{received, subtract(old_display, *value(received)), std::max(.035, smoothing)};
 }
 std::optional<InertialPosition::State> InertialPosition::at(double timestamp) const {
-    for (size_t i = 1; i < history.size(); ++i) {
-        const auto &first = history[i - 1], &second = history[i];
-        if (timestamp < first.time || timestamp > second.time)
+    if (history.empty() || !std::isfinite(timestamp))
+        return {};
+    if (history.size() == 1 || timestamp < history.front().time || timestamp >= history.back().time)
+        return std::abs(timestamp - history.back().time) < 1e-8
+                   ? std::optional<State>(history.back().state)
+                   : std::nullopt;
+    for (size_t i = history.size(); i > 1; --i) {
+        const auto &first = history[i - 2], &second = history[i - 1];
+        if (timestamp < first.time || timestamp > second.time || (timestamp == first.time && i > 2))
             continue;
         const double fraction = (timestamp - first.time) / (second.time - first.time);
         State result;
@@ -109,8 +115,6 @@ std::optional<InertialPosition::State> InertialPosition::at(double timestamp) co
         }
         return result;
     }
-    if (!history.empty() && std::abs(timestamp - history.back().time) < 1e-8)
-        return history.back().state;
     return {};
 }
 std::optional<Vector3> InertialPosition::value(double now) const {
@@ -125,11 +129,9 @@ std::optional<Vector3> InertialPosition::value(double now) const {
     }
     return result;
 }
-bool InertialPosition::observe(double timestamp, const Vector3 &point, double received,
-                               double confidence) {
-    if (!std::isfinite(timestamp) || !std::isfinite(received) || !std::isfinite(confidence) ||
-        !(received - timestamp >= -.02 && received - timestamp <= .15) ||
-        !(confidence > 0 && confidence <= 1) || !finite(point) ||
+bool InertialPosition::observe(double timestamp, const Vector3 &point, double received) {
+    if (!std::isfinite(timestamp) || !std::isfinite(received) ||
+        !(received - timestamp >= -.02 && received - timestamp <= .15) || !finite(point) ||
         std::any_of(point.begin(), point.end(), [](double v) { return std::abs(v) >= 20; }))
         throw std::invalid_argument("invalid inertial position observation");
     if (!observations.empty() && timestamp <= observations.back().time)
@@ -151,7 +153,7 @@ bool InertialPosition::observe(double timestamp, const Vector3 &point, double re
     const double previous = observations.back().time;
     const bool returning = timestamp - previous > .15;
     const auto error = subtract(point, past->position);
-    if (distance(error, {}) > (returning ? 1.5 : .25))
+    if (norm(error) > (returning ? 1.5 : .25))
         return false;
     const auto old_display = value(received);
     if (returning)
@@ -159,33 +161,35 @@ bool InertialPosition::observe(double timestamp, const Vector3 &point, double re
     observations.push_back({timestamp, point});
     if (observations.size() > 24)
         observations.pop_front();
-    std::vector<const Observation *> window;
-    for (const auto &entry : observations)
-        if (timestamp - entry.time <= .3)
-            window.push_back(&entry);
-    const double span = window.back()->time - window.front()->time;
-    stationary = span >= .22 && window.size() >= 6 && distance(acceleration, {}) < .35 &&
+    std::array<const Observation *, 24> window{};
+    size_t count = 0, recent = 0;
+    for (auto entry = observations.rbegin();
+         entry != observations.rend() && timestamp - entry->time <= .3; ++entry) {
+        window[count++] = &*entry;
+        if (timestamp - entry->time <= .14)
+            ++recent;
+    }
+    const double span = timestamp - window[count - 1]->time;
+    stationary = span >= .22 && count >= 6 && norm(acceleration) < .35 &&
                  std::all_of(
-                     window.begin(), window.end(),
+                     window.begin(), window.begin() + count,
                      [&](const auto *entry) { return distance(entry->position, point) < .006; });
     const double tau = smoothing * (stationary ? 2 : 1);
     const double gain = returning || tau == 0 ? 1 : 1 - std::exp(-(timestamp - previous) / tau);
-    const auto correction = scale(error, gain * confidence);
+    const auto correction = scale(error, gain);
     Vector3 velocity_correction{};
     // Older optical positions lag velocity changes during short movements.
-    window.erase(window.begin(), std::find_if(window.begin(), window.end(), [&](auto *entry) {
-                     return timestamp - entry->time <= .14;
-                 }));
     if (returning)
         velocity_correction = scale(past->velocity, -std::min(1., norm(error) / .20));
-    if (confidence == 1 && timestamp - window.front()->time > .08) {
+    if (timestamp - window[recent - 1]->time > .08) {
         double mean = 0;
-        for (const auto *entry : window)
-            mean += entry->time;
-        mean /= window.size();
+        for (size_t i = 0; i < recent; ++i)
+            mean += window[i]->time;
+        mean /= recent;
         double variance = 0;
         Vector3 measured{};
-        for (const auto *entry : window) {
+        for (size_t i = 0; i < recent; ++i) {
+            const auto *entry = window[i];
             const double dt = entry->time - mean;
             variance += dt * dt;
             for (size_t k = 0; k < 3; ++k)
@@ -194,15 +198,15 @@ bool InertialPosition::observe(double timestamp, const Vector3 &point, double re
         measured = scale(measured, 1 / variance);
         if (stationary)
             measured = {};
-        if (distance(measured, {}) < 2)
+        if (norm(measured) < 2)
             velocity_correction = scale(subtract(measured, past->velocity), .3);
     }
-    for (auto &entry : history)
-        if (entry.time >= timestamp) {
-            entry.state.position = add(add(entry.state.position, correction),
-                                       scale(velocity_correction, entry.time - timestamp));
-            entry.state.velocity = add(entry.state.velocity, velocity_correction);
-        }
+    for (auto entry = history.rbegin(); entry != history.rend() && entry->time >= timestamp;
+         ++entry) {
+        entry->state.position = add(add(entry->state.position, correction),
+                                    scale(velocity_correction, entry->time - timestamp));
+        entry->state.velocity = add(entry->state.velocity, velocity_correction);
+    }
     position = history.back().state.position;
     velocity = history.back().state.velocity;
     blend.reset();

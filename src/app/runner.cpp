@@ -1,11 +1,15 @@
 #include "runner.h"
+#include <cerrno>
+#include <cmath>
 #include <exception>
+#include <system_error>
 
 namespace ct {
 int run_application(NativeApplicationHost &host, Runtime &runtime, ControllerReader &reader,
                     SignalQueue &signals, const std::filesystem::path &data, bool background) {
     Application application(host, load_settings(data / "settings.json"), background);
     std::exception_ptr failure;
+    std::vector<ControllerInput> reports;
     try {
         while (application.running() && host.running()) {
             while (const auto signal = signals.receive()) {
@@ -17,9 +21,17 @@ int run_application(NativeApplicationHost &host, Runtime &runtime, ControllerRea
             if (!application.running())
                 break;
             const auto awake = bool(runtime.head_pose());
-            const auto reports = reader.poll(awake);
+            reader.poll(awake, reports);
             application.step(awake, reader.connected(), reports);
-            sleep_for(application.cadence());
+            if (!application.running() || !host.running())
+                break;
+            const auto devices = reader.pollfds();
+            pollfd pending[] = {{signals.descriptor(), POLLIN, 0}, devices[0], devices[1]};
+            if (poll(pending, std::size(pending), int(std::ceil(application.cadence() * 1000))) <
+                    0 &&
+                errno != EINTR)
+                throw std::system_error(errno, std::generic_category(),
+                                        "wait for controller input");
         }
     } catch (...) {
         failure = std::current_exception();

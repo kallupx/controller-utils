@@ -13,6 +13,7 @@ class Runtime final : public ct::RuntimeView {
     ct::RigidPose head{1, 0, 0, 0, 0, 1, 0, 1.6, 0, 0, 1, 0};
     std::optional<unsigned> dashboard_pointer;
     bool cursor_available = false, cursor_active = false;
+    unsigned touchpad_updates = 0;
     std::string serial(uint32_t index) override {
         return index == 0 ? "HEADSET" : "controllerutils-sc26-input-TEST1234";
     }
@@ -23,6 +24,7 @@ class Runtime final : public ct::RuntimeView {
         return dashboard_pointer;
     }
     bool set_menu_cursor(ct::MenuCursor mode) override {
+        touchpad_updates += mode == ct::MenuCursor::Touchpad;
         cursor_active = mode == ct::MenuCursor::Touchpad && cursor_available;
         return cursor_active;
     }
@@ -62,7 +64,7 @@ class Camera final : public ct::ChildChannel {
     std::vector<ct::json::Value> events;
     bool lit = false, stopped = false, guided = false, checking_resume = false, resumed = false;
     unsigned restarts = 0;
-    unsigned ready_requests = 0;
+    unsigned ready_requests = 0, gravity_samples = 0;
     std::optional<int> exit_status() override {
         return {};
     }
@@ -80,6 +82,7 @@ class Camera final : public ct::ChildChannel {
         if (op == "resume")
             resumed = true;
         guided |= json_object_object_get_ex(msg.get(), "prior", nullptr);
+        gravity_samples += json_object_object_get_ex(msg.get(), "up", nullptr);
     }
     std::vector<ct::json::Value> poll() override {
         return std::exchange(events, {});
@@ -206,7 +209,7 @@ TEST(optical_session, acquisition_input_and_resume) {
     camera->emit("light", ct::raw_time());
     for (int i = 0; i < 220; ++i)
         assert(!step());
-    assert(camera->lit && hid->raw);
+    assert(camera->lit && hid->raw && camera->gravity_samples > 0);
     assert(saved && saved->gyro_calibrated &&
            std::abs(saved->body.gyro_bias_report_rad_s[1] - .004) < 1e-9);
     camera->emit("seed", ct::raw_time() - .25);
@@ -214,6 +217,7 @@ TEST(optical_session, acquisition_input_and_resume) {
     camera->emit("led", ct::raw_time() - .075);
     auto pose = step();
     assert(session.acquired());
+    const auto acquisition_samples = camera->gravity_samples;
     assert(pose && ct::distance(pose->position, {.1, 1.39, -.48}) < .0001);
     assert(pose->position_time == ct::raw_time() && pose->time < pose->position_time - .07);
     micros += 1000;
@@ -221,6 +225,7 @@ TEST(optical_session, acquisition_input_and_resume) {
     for (int i = 0; i < 10; ++i)
         assert(step());
     assert((packet.input.flags & 2) && !(packet.input.flags & 1));
+    assert(camera->gravity_samples == acquisition_samples);
     ui = true;
     input_connect_error = EACCES;
     for (int i = 0; i < 8; ++i)
@@ -345,8 +350,13 @@ TEST(optical_session, acquisition_input_and_resume) {
     assert(step() && step() && packet.version == ct::optical::Packet::PointerAngleVersion &&
            packet.trackpad_sensitivity_percent == 100 && packet.input.pad_x == .25f);
     report.report.right_pad[0] = 0;
+    const auto cursor_updates = runtime.touchpad_updates;
+    for (int i = 0; i < 12; ++i)
+        assert(step());
+    assert(runtime.touchpad_updates > cursor_updates &&
+           runtime.touchpad_updates - cursor_updates <= 3);
     runtime.dashboard_pointer.reset();
-    for (int i = 0; i < 3; ++i)
+    for (int i = 0; i < 6; ++i)
         assert(step());
     assert(!runtime.cursor_active && !(packet.input.flags & ct::wire::TouchpadCursor));
     runtime.dashboard_pointer = 3;

@@ -144,7 +144,19 @@ class BindingRouter {
         std::optional<double> since, tap, pulse;
         bool blocked = false, committed = false, second = false;
     };
+    static constexpr size_t SlotCount = BindingCount * BindingSlots;
+    static_assert(SlotCount <= 64);
+    struct Candidate {
+        size_t action, slot;
+        uint32_t mask;
+        Activation mode;
+        uint64_t subsets = 0, suppressed = 0, long_holds = 0;
+        bool supersets = false, double_tap = false, has_short_hold = false;
+    };
     std::array<std::array<Press, BindingSlots>, BindingCount> presses_{};
+    std::array<Candidate, SlotCount> candidates_{};
+    size_t count_ = 0, active_count_ = 0;
+    void configure();
     Bindings bindings_;
     BindingActions eligible_;
     double last_sample_ = 0;

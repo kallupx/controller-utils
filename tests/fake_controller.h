@@ -1,6 +1,7 @@
 #pragma once
 #include "controller/device.h"
 #include "platform/linux/error.h"
+#include <algorithm>
 #include <cassert>
 #include <cerrno>
 #include <cmath>
@@ -62,7 +63,7 @@ class FakeTransport final : public ct::HidTransport {
         }
         return result;
     }
-    std::optional<std::vector<uint8_t>> receive(double timeout) override {
+    std::optional<HidPacket> receive(double timeout) override {
         if (state->receive_error) {
             if (!state->reads_before_error)
                 throw std::system_error(state->receive_error, std::generic_category());
@@ -70,7 +71,11 @@ class FakeTransport final : public ct::HidTransport {
         }
         if (!state->pending.empty()) {
             state->time += .001;
-            auto packet = std::move(state->pending.front());
+            const auto &bytes = state->pending.front();
+            HidPacket packet;
+            assert(bytes.size() <= packet.data.size());
+            packet.size = uint8_t(bytes.size());
+            std::copy(bytes.begin(), bytes.end(), packet.data.begin());
             state->pending.pop_front();
             return packet;
         }
@@ -79,11 +84,12 @@ class FakeTransport final : public ct::HidTransport {
             return {};
         }
         state->time += .005;
-        std::vector<uint8_t> report(46);
-        report[0] = 0x45;
+        HidPacket report;
+        report.size = 46;
+        report.data[0] = 0x45;
         const uint32_t tick = state->raw ? uint32_t(std::round(state->time * 1000000)) : 1234;
         for (size_t i = 0; i < 4; ++i)
-            report[30 + i] = uint8_t(tick >> (i * 8));
+            report.data[30 + i] = uint8_t(tick >> (i * 8));
         return report;
     }
     double now() override {
