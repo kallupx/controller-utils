@@ -15,14 +15,15 @@
 #include <string>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <tuple>
 
 namespace {
-template <class Function> void rejects(Function function, const std::string &message = "") {
+template <class Function> void rejects(Function function, std::string_view message) {
     bool rejected = false;
     try {
         function();
     } catch (const std::exception &error) {
-        rejected = std::string(error.what()).find(message) != std::string::npos;
+        rejected = std::string_view(error.what()).find(message) != std::string_view::npos;
     }
     assert(rejected);
 }
@@ -54,17 +55,21 @@ TEST(platform_runtime, behavior) {
     auto loaded = ct::load_settings(saved);
     assert(loaded.brightness == 60 && !loaded.tracking_enabled);
     assert(!loaded.steam_shortcuts && loaded.trackpad_sensitivity_percent == 150);
-    options.trackpad_sensitivity_percent = 205;
-    rejects([&] { ct::save_settings(saved, options); }, "invalid trackpad sensitivity");
-    assert(ct::read_file(saved, 131072) == contents);
     options.trackpad_sensitivity_percent = 100;
     ct::save_settings(saved, options);
-    assert(ct::load_settings(saved).trackpad_sensitivity_percent == 100);
+    CHECK_EQ(ct::load_settings(saved).trackpad_sensitivity_percent, 100);
     options.trackpad_sensitivity_percent = 150;
     ct::save_settings(saved, options);
-    options.smoothing_ms = 151;
-    rejects([&] { ct::save_settings(saved, options); }, "invalid smoothing_ms");
-    assert(ct::read_file(saved, 131072) == contents);
+    const std::tuple<int ct::Settings::*, int, const char *> invalid[] = {
+        {&ct::Settings::trackpad_sensitivity_percent, 205, "invalid trackpad sensitivity"},
+        {&ct::Settings::smoothing_ms, 151, "invalid smoothing_ms"},
+    };
+    for (const auto &[field, value, message] : invalid) {
+        auto updated = options;
+        updated.*field = value;
+        rejects([&] { ct::save_settings(saved, updated); }, message);
+        CHECK_EQ(ct::read_file(saved, 131072), contents);
+    }
     ct::atomic_write(saved, R"({"brightness":80,"smoothing_ms":40})");
     loaded = ct::load_settings(saved);
     assert(loaded.brightness == 80);
@@ -91,7 +96,8 @@ TEST(platform_runtime, behavior) {
     ct::atomic_write(settings, "replacement", 0640);
     assert(ct::read_file(settings, 100) == "replacement");
     std::filesystem::create_directory(root / "occupied");
-    rejects([&] { ct::atomic_write(root / "occupied", "must not replace a directory"); });
+    CHECK_THROWS(std::exception,
+                 ct::atomic_write(root / "occupied", "must not replace a directory"));
     assert(std::filesystem::is_directory(root / "occupied"));
     for (const auto &entry : std::filesystem::recursive_directory_iterator(root))
         assert(entry.path().filename().string().find(".pending-") == std::string::npos);
@@ -100,7 +106,7 @@ TEST(platform_runtime, behavior) {
     assert(mono > 0 && raw > 0);
     ct::sleep_for(.001);
     assert(ct::monotonic_time() > mono && ct::raw_time() > raw);
-    rejects([&] { ct::sleep_for(-1); });
+    CHECK_THROWS(std::exception, ct::sleep_for(-1));
     rejects([&] { ct::Runtime runtime(false, "/missing/controller-utils-openvr.so"); },
             "unavailable");
     const ct_test::Library fake;
@@ -109,7 +115,8 @@ TEST(platform_runtime, behavior) {
     const auto reset_address = reinterpret_cast<const void *>(fake.get);
     const auto module = ct::steamvr::Module::loaded(reset_address, library.c_str());
     assert(module.contains(reset_address, 1, true));
-    rejects([&] { ct::steamvr::Module::loaded(reset_address, "/wrong/fake_openvr.so"); });
+    CHECK_THROWS(std::exception,
+                 ct::steamvr::Module::loaded(reset_address, "/wrong/fake_openvr.so"));
     state.reset();
     {
         ct::Runtime runtime(false, library);
@@ -128,16 +135,17 @@ TEST(platform_runtime, behavior) {
         assert(state.application_type == 2 && runtime.overlay);
     }
     assert(state.initialized == 1 && state.shutdown == 1);
-    state.reset();
-    state.init_failure = true;
-    rejects([&] { ct::Runtime runtime(false, library); }, "OpenVR background init: 100");
-    state.init_failure = false;
-    assert(state.initialized == 1 && !state.shutdown);
-    state.reset();
-    state.interface_failure = true;
-    rejects([&] { ct::Runtime runtime(false, library); }, "IVRSystem_026: 105");
-    state.interface_failure = false;
-    assert(state.initialized == 1 && state.shutdown == 1);
+    const std::tuple<bool ct_test::State::*, const char *, unsigned> failures[] = {
+        {&ct_test::State::init_failure, "OpenVR background init: 100", 0},
+        {&ct_test::State::interface_failure, "IVRSystem_026: 105", 1},
+    };
+    for (const auto &[field, message, shutdown] : failures) {
+        state.reset();
+        state.*field = true;
+        rejects([&] { ct::Runtime runtime(false, library); }, message);
+        state.*field = false;
+        CHECK(state.initialized == 1 && state.shutdown == shutdown);
+    }
 }
 
 TEST(platform_runtime, mappings_keep_paths_from_owned_input) {

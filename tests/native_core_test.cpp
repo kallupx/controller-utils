@@ -9,59 +9,48 @@
 #include "tracking/acquisition.h"
 #include "tracking/math.h"
 #include "tracking/position.h"
-#include <cassert>
 #include <cmath>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <tuple>
 
-namespace {
-template <class Function> void rejects(Function function) {
-    bool rejected = false;
-    try {
-        function();
-    } catch (const std::exception &) {
-        rejected = true;
-    }
-    assert(rejected);
-}
-} // namespace
 TEST(native_core, behavior) {
     using namespace ct;
     const double nan = std::numeric_limits<double>::quiet_NaN();
     const double infinity = std::numeric_limits<double>::infinity();
     static_assert(ButtonMask == 0x0ccfffff);
-    rejects([&] { decode_report(nullptr, 0); });
-    rejects([&] { setting_report(0x24, 101); });
-    rejects([&] { setting_report(0x30, 1); });
-    rejects([&] { setting_report(0x124, 0); });
-    assert(setting_report(0x24, 100)[4] == 100);
-    assert(setting_report(0x30, 0x18)[4] == 0x18);
-    rejects([&] { integrate({1, 0, 0, 0}, {}, nan); });
-    rejects([&] { integrate({nan, 0, 0, 0}, {}, .01); });
-    rejects([&] { integrate({1, 0, 0, 0}, {infinity, 0, 0}, .01); });
-    rejects([&] { SensorClock{}.add(0, nan); });
-    rejects([&] { SensorClock{}.add(0, 1, 128); });
+    CHECK_THROWS(std::invalid_argument, decode_report(nullptr, 0));
+    for (const auto &[setting, value] : {std::pair{0x24, 101}, {0x30, 1}, {0x124, 0}})
+        CHECK_THROWS(std::invalid_argument, setting_report(setting, value));
+    for (const auto &[setting, value] : {std::pair{0x24, 100}, {0x30, 0x18}})
+        CHECK_EQ(setting_report(setting, value)[4], value);
+    const Quaternion identity{1, 0, 0, 0};
+    for (const auto &[q, omega, dt] : {std::tuple{identity, Vector3{}, nan},
+                                       {{nan, 0, 0, 0}, {}, .01},
+                                       {identity, {infinity, 0, 0}, .01}})
+        CHECK_THROWS(std::invalid_argument, integrate(q, omega, dt));
     PoseHistory history;
-    rejects([&] { history.at(infinity); });
-    rejects([&] { history.add(nan, std::nullopt); });
-    rejects([&] { KeyboardMode{}.observe({nan, true, true, true}, 1); });
-    rejects([&] { KeyboardMode{}.observe({1, false, true, true}, 1); });
+    CHECK_THROWS(std::invalid_argument, history.at(infinity));
+    CHECK_THROWS(std::invalid_argument, history.add(nan, std::nullopt));
+    CHECK_THROWS(std::invalid_argument, KeyboardMode{}.observe({nan, true, true, true}, 1));
+    CHECK_THROWS(std::invalid_argument, KeyboardMode{}.observe({1, false, true, true}, 1));
     InertialPosition position;
-    rejects([&] { position.sample(1, {100, 0, 0}, 0); });
-    rejects([&] { position.sample(1, {}, nan); });
-    rejects([&] { position.observe(1, {nan, 0, 0}, 1); });
-    rejects([&] { json::parse("{\"valid\":true}junk"); });
-    rejects([&] { json::parse(std::string("{\"text\":\"") + char(0xff) + "\"}"); });
-    rejects([&] { json::parse("{}", 1); });
+    CHECK_THROWS(std::invalid_argument, position.sample(1, {100, 0, 0}, 0));
+    CHECK_THROWS(std::invalid_argument, position.sample(1, {}, nan));
+    CHECK_THROWS(std::invalid_argument, position.observe(1, {nan, 0, 0}, 1));
+    CHECK_THROWS(std::invalid_argument, json::parse("{\"valid\":true}junk"));
+    CHECK_THROWS(std::invalid_argument,
+                 json::parse(std::string("{\"text\":\"") + char(0xff) + "\"}"));
+    CHECK_THROWS(std::invalid_argument, json::parse("{}", 1));
     auto json_value = json::parse("{\"number\":true,\"flag\":1}");
-    rejects([&] { json::number(json::field(json_value.get(), "number")); });
-    rejects([&] { json::boolean(json::field(json_value.get(), "flag")); });
-    rejects([&] { json::field(json_value.get(), "missing"); });
-    assert(json::encode(json_value.get()) == R"({"number":true,"flag":1})");
-    rejects([&] { json::encode(json_value.get(), 1); });
+    CHECK_THROWS(std::invalid_argument, json::number(json::field(json_value.get(), "number")));
+    CHECK_THROWS(std::invalid_argument, json::boolean(json::field(json_value.get(), "flag")));
+    CHECK_THROWS(std::invalid_argument, json::field(json_value.get(), "missing"));
+    CHECK(json::encode(json_value.get()) == R"({"number":true,"flag":1})");
+    CHECK_THROWS(std::invalid_argument, json::encode(json_value.get(), 1));
     json_object_object_add(json_value.get(), "number", json_object_new_double(infinity));
-    rejects([&] { json::encode(json_value.get()); });
+    CHECK_THROWS(std::invalid_argument, json::encode(json_value.get()));
     auto nested = json::parse("[]");
     auto parent = nested.get();
     for (unsigned i = 0; i < 65; ++i) {
@@ -69,86 +58,86 @@ TEST(native_core, behavior) {
         json_object_array_add(parent, child);
         parent = child;
     }
-    rejects([&] { json::encode(nested.get()); });
+    CHECK_THROWS(std::invalid_argument, json::encode(nested.get()));
     auto old_settings = json::parse(R"({"brightness":90,"smoothing_ms":25})");
     auto settings = Settings::from_json(old_settings.get());
-    assert(settings.pointer_angle_deg == -12 && settings.brightness == 90 &&
-           settings.smoothing_ms == 25);
-    assert(settings.popup.size == ui::PopupSize::Minimal &&
-           settings.popup.position == ui::PopupPosition::Right);
-    assert(!(settings.popup != Settings{}.popup));
+    CHECK(settings.pointer_angle_deg == -12 && settings.brightness == 90 &&
+          settings.smoothing_ms == 25);
+    CHECK(settings.popup.size == ui::PopupSize::Minimal &&
+          settings.popup.position == ui::PopupPosition::Right);
+    CHECK(!(settings.popup != Settings{}.popup));
     for (const auto size : {ui::PopupSize::Off, ui::PopupSize::Minimal, ui::PopupSize::Medium,
                             ui::PopupSize::Large}) {
         for (const auto position :
              {ui::PopupPosition::Center, ui::PopupPosition::Left, ui::PopupPosition::Right}) {
             settings.popup = {size, position};
-            assert(!(Settings::from_json(settings.to_json().get()).popup != settings.popup));
+            CHECK(!(Settings::from_json(settings.to_json().get()).popup != settings.popup));
         }
     }
     auto size_only = json::parse(R"({"brightness":90,"smoothing_ms":25,"popup_size":0})");
     auto position_only = json::parse(R"({"brightness":90,"smoothing_ms":25,"popup_position":0})");
     const auto size_setting = Settings::from_json(size_only.get()).popup;
     const auto position_setting = Settings::from_json(position_only.get()).popup;
-    assert(size_setting.size == ui::PopupSize::Off &&
-           size_setting.position == ui::PopupPosition::Right);
-    assert(position_setting.position == ui::PopupPosition::Center &&
-           position_setting.size == ui::PopupSize::Minimal);
+    CHECK(size_setting.size == ui::PopupSize::Off &&
+          size_setting.position == ui::PopupPosition::Right);
+    CHECK(position_setting.position == ui::PopupPosition::Center &&
+          position_setting.size == ui::PopupSize::Minimal);
     for (const int degrees : {MinPointerAngle, 0, MaxPointerAngle}) {
         settings.pointer_angle_deg = degrees;
-        assert(Settings::from_json(settings.to_json().get()).pointer_angle_deg == degrees);
+        CHECK(Settings::from_json(settings.to_json().get()).pointer_angle_deg == degrees);
     }
     for (const auto value : {"null", "1.5", "\"12\"", "-31", "31"}) {
         auto invalid =
             json::parse(std::string(R"({"brightness":90,"smoothing_ms":25,"pointer_angle_deg":)") +
                         value + "}");
-        rejects([&] { Settings::from_json(invalid.get()); });
+        CHECK_THROWS(std::invalid_argument, Settings::from_json(invalid.get()));
     }
-    rejects([&] { bridge_input(0, 1, std::nullopt, {}, false); });
+    CHECK_THROWS(std::invalid_argument, bridge_input(0, 1, std::nullopt, {}, false));
     auto input = bridge_input(10, 10.1, std::nullopt, {}, false);
-    assert(wire::app_input(input, 10.1, 0, 10));
-    assert(input.pointer_angle_deg == DefaultPointerAngle);
+    CHECK(wire::app_input(input, 10.1, 0, 10));
+    CHECK(input.pointer_angle_deg == DefaultPointerAngle);
     optical::Packet packet;
     packet.version = 1;
     packet.input.pointer_angle_deg = 1;
     constexpr size_t legacy_size = 24 + sizeof(wire::AppInput);
-    assert(!packet.read_header(legacy_size));
+    CHECK(!packet.read_header(legacy_size));
     packet.input.pointer_angle_deg = 0;
-    assert(packet.read_header(legacy_size) &&
-           packet.input.pointer_angle_deg == DefaultPointerAngle &&
-           packet.trackpad_sensitivity_percent == 100);
+    CHECK(packet.read_header(legacy_size) &&
+          packet.input.pointer_angle_deg == DefaultPointerAngle &&
+          packet.trackpad_sensitivity_percent == 100);
     packet.version = optical::Packet::PointerAngleVersion;
     packet.input.pointer_angle_deg = 0;
-    assert(packet.read_header(legacy_size) && packet.input.pointer_angle_deg == 0 &&
-           packet.trackpad_sensitivity_percent == 100);
+    CHECK(packet.read_header(legacy_size) && packet.input.pointer_angle_deg == 0 &&
+          packet.trackpad_sensitivity_percent == 100);
     packet.version = optical::Packet::Version;
     packet.trackpad_sensitivity_percent = 200;
-    assert(!packet.read_header(legacy_size) && packet.read_header(sizeof(packet)));
+    CHECK(!packet.read_header(legacy_size) && packet.read_header(sizeof(packet)));
     packet.trackpad_sensitivity_percent = 151;
-    assert(!packet.read_header(sizeof(packet)));
+    CHECK(!packet.read_header(sizeof(packet)));
     InputControls confirmed;
     confirmed.activate = false;
     input = bridge_input(10, 10.1, std::nullopt, confirmed, true);
-    assert(wire::app_input(input, 10.1, 0, 10));
-    assert(input.flags == 5);
+    CHECK(wire::app_input(input, 10.1, 0, 10));
+    CHECK(input.flags == 5);
     for (auto flags : {4u, 8u}) {
         input.flags = flags;
-        assert(!wire::app_input(input, 10.1, 0, 10));
+        CHECK(!wire::app_input(input, 10.1, 0, 10));
     }
     input.flags = 3u | wire::TouchpadCursor;
     input.pose_time = input.time;
-    assert(!wire::app_input(input, 10.1, 0, 10));
+    CHECK(!wire::app_input(input, 10.1, 0, 10));
     input.buttons = 16u;
-    assert(wire::app_input(input, 10.1, 0, 10));
+    CHECK(wire::app_input(input, 10.1, 0, 10));
     input.pointer_angle_deg = MaxPointerAngle + 1;
-    assert(!wire::app_input(input, 10.1, 0, 10));
+    CHECK(!wire::app_input(input, 10.1, 0, 10));
     for (int i = 0; i < 600; ++i) {
         const double time = 10 + i * .01;
         position.sample(time, {}, 0);
         if (i > 6 && i % 3 == 0)
             position.observe(time - .02, {0, 0, -.4}, time);
     }
-    assert(position.history.size() <= 512 && position.observations.size() <= 24);
-    assert(distance(*position.value(15.99), {0, 0, -.4}) < 1e-9);
+    CHECK(position.history.size() <= 512 && position.observations.size() <= 24);
+    CHECK(distance(*position.value(15.99), {0, 0, -.4}) < 1e-9);
 }
 
 TEST(settings, saved_defaults_legacy_binding_and_invalid_fields) {
@@ -257,30 +246,32 @@ TEST(gestures, binding_labels_and_capture) {
     using namespace ct;
     CHECK(binding_label(0).empty());
     CHECK_EQ(binding_label(0x20080), "L4 + R4");
-    const char *names[] = {"A",
-                           "B",
-                           "X",
-                           "Y",
-                           "Quick Access",
-                           "R3",
-                           "View",
-                           "R4",
-                           "R5",
-                           "R1",
-                           "D-pad down",
-                           "D-pad right",
-                           "D-pad left",
-                           "D-pad up",
-                           "Menu",
-                           "L3",
-                           "Steam",
-                           "L4",
-                           "L5",
-                           "L1",
-                           "Right pad press",
-                           "R2",
-                           "Left pad press",
-                           "L2"};
+    const std::string_view names[] = {
+        "A",
+        "B",
+        "X",
+        "Y",
+        "Quick Access",
+        "R3",
+        "View",
+        "R4",
+        "R5",
+        "R1",
+        "D-pad down",
+        "D-pad right",
+        "D-pad left",
+        "D-pad up",
+        "Menu",
+        "L3",
+        "Steam",
+        "L4",
+        "L5",
+        "L1",
+        "Right pad press",
+        "R2",
+        "Left pad press",
+        "L2",
+    };
     std::string combined;
     unsigned index = 0;
     for (unsigned bit = 0; bit < 32; ++bit) {

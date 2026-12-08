@@ -24,6 +24,10 @@ struct Route {
         for (auto action : actions)
             eligible.set(binding_index(action));
     }
+    void idle(std::initializer_list<uint32_t> masks) {
+        for (auto mask : masks)
+            CHECK(frame(mask).fired.none());
+    }
     void keep(uint32_t buttons, double duration) {
         while (duration > .20) {
             assert(frame(buttons, .20).fired.none());
@@ -51,13 +55,12 @@ TEST(bindings, behavior) {
     assert(migrated.effective_bindings()[Action::Keyboard][0] == 0x10004);
     auto saved = migrated;
     auto values = migrated.effective_bindings();
-    values[Action::Toggle] = {0, 0x100, 0};
     values[Action::Secondary] = {};
-    saved.set_bindings(values);
-    assert(Settings::from_json(saved.to_json().get()).effective_bindings() == values);
-    values[Action::Toggle] = {};
-    saved.set_bindings(values);
-    assert(Settings::from_json(saved.to_json().get()).effective_bindings() == values);
+    for (auto alternate : {0x100u, 0u}) {
+        values[Action::Toggle] = {0, alternate, 0};
+        saved.set_bindings(values);
+        CHECK(Settings::from_json(saved.to_json().get()).effective_bindings() == values);
+    }
     assert(!values.conflict(Action::Restart, 0, 0x4040));
     assert(!values.conflict(Action::Dashboard, 0, SteamButton));
     assert(values.conflict(Action::Toggle, 0, 2) == Action::Back);
@@ -83,16 +86,15 @@ TEST(bindings, behavior) {
         slots.reset_action(Action::Restart);
         assert(slots.activation(Action::Restart, 0) == Activation::Restart);
     }
-    assert(!valid_binding(Action::Select, QuickAccessButton));
-    assert(!valid_binding(Action::Select, SteamButton));
+    for (auto button : {QuickAccessButton, SteamButton})
+        CHECK(!valid_binding(Action::Select, button));
     assert(valid_binding(Action::Keyboard, SteamButton | 4));
 
     {
         BindingCapture capture(0);
-        assert(!capture.update(1, .01));
-        assert(!capture.update(0, .02));
-        assert(!capture.update(1, .03));
-        assert(capture.update(2, .04) == 1); // No two-button chord existed.
+        for (const auto &[mask, time] : {std::pair{1u, .01}, {0u, .02}, {1u, .03}})
+            CHECK(!capture.update(mask, time));
+        CHECK_EQ(capture.update(2, .04), 1u); // No two-button chord existed.
     }
     for (uint32_t first : {1u, 2u}) {
         BindingCapture capture(0);
@@ -110,9 +112,7 @@ TEST(bindings, behavior) {
         assert(scoped.frame(first).fired.none());
         auto combo = scoped.frame(0x40080);
         assert(fired(combo, Action::Keyboard) && !fired(combo, Action::Toggle));
-        assert(scoped.frame(0x40080).fired.none());
-        assert(scoped.frame(0x80).fired.none());
-        assert(scoped.frame(0).fired.none());
+        scoped.idle({0x40080, 0x80, 0});
         scoped.frame(0x80);
         assert(fired(scoped.frame(0), Action::Toggle));
     }
@@ -144,9 +144,7 @@ TEST(bindings, behavior) {
         assert(!scoped.values.conflict(Action::Camera, 0, Chord));
         scoped.frame(0);
         const uint32_t first = double_tap ? 1u : 0x100u;
-        assert(scoped.frame(first).fired.none());
-        assert(scoped.frame(Chord).fired.none());
-        assert(scoped.frame(0).fired.none());
+        scoped.idle({first, Chord, 0});
         scoped.keep(0, .4);
         if (double_tap) {
             assert(scoped.frame(first, .09).fired.none());
@@ -170,8 +168,7 @@ TEST(bindings, behavior) {
         assert(scoped.frame(0).fired == BindingActions{}.set(binding_index(Action::Keyboard)));
         scoped.keep(0, .6);
 
-        assert(scoped.frame(Chord).fired.none());
-        assert(scoped.frame(0).fired.none());
+        scoped.idle({Chord, 0});
         assert(scoped.frame(0, .1, false).fired.none()); // Focus loss cancels a pending tap.
         scoped.keep(0, .6);
     }

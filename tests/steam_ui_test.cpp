@@ -87,7 +87,7 @@ template <class Function> void rejects(Function function, const std::string &exp
     } catch (const std::exception &error) {
         rejected = std::string(error.what()).find(expected) != std::string::npos;
     }
-    assert(rejected);
+    CHECK(rejected);
 }
 FilterState state(SteamUiSession &client, bool active, const std::string &health = "off") {
     std::optional<FilterState> found;
@@ -159,31 +159,24 @@ TEST(steam_ui, behavior) {
         assert(!log->last().enabled);
         client.close();
     }
-    {
+    const std::pair<std::atomic<bool> State::*, const char *> failures[] = {
+        {&State::fail, "disconnected"},
+        {&State::wrong_identity, "invalid identity"},
+        {&State::invalid_flag, "boolean"},
+    };
+    for (const auto &[flag, message] : failures) {
         now = 100;
         auto log = std::make_shared<State>();
-        log->fail = true;
+        log.get()->*flag = true;
         SteamUiClient client("TEST1234", false, connect(log), clock);
         client.send(FilterRequest{true});
-        error(client, "disconnected");
-        log->fail = false;
+        error(client, message);
+        log.get()->*flag = false;
         now = 100.51;
         state(client, true);
-        assert(log->connects >= 2);
+        CHECK(log->connects >= 2);
         client.close();
-        assert(!log->last().enabled && !log->live);
-    }
-    {
-        now = 100;
-        auto log = std::make_shared<State>();
-        log->wrong_identity = true;
-        SteamUiClient client("TEST1234", false, connect(log), clock);
-        client.send(FilterRequest{true});
-        error(client, "invalid identity");
-        log->wrong_identity = false;
-        now = 100.51;
-        state(client, true);
-        client.close();
+        CHECK(!log->last().enabled && !log->live);
     }
     for (bool retained : {false, true}) {
         auto log = std::make_shared<State>();
@@ -198,58 +191,38 @@ TEST(steam_ui, behavior) {
         client.close();
         assert(!client.running() && !log->live);
     }
-    {
-        now = 100;
+    for (bool fail : {false, true}) {
         auto log = std::make_shared<State>();
-        log->invalid_flag = true;
-        SteamUiClient client("TEST1234", false, connect(log), clock);
-        client.send(FilterRequest{true});
-        error(client, "boolean");
-        log->invalid_flag = false;
-        now = 100.51;
-        state(client, true);
-        client.close();
-    }
-    {
-        auto log = std::make_shared<State>();
+        log->fail = fail;
         SteamUiClient client("keyboard-shortcut", true, connect(log), clock);
         wait([&] { return !client.running(); });
-        state(client, false);
+        if (fail)
+            error(client, "disconnected");
+        else
+            state(client, false);
         client.close();
-        assert(log->count() == 1 && log->last().keyboard && log->last().action_only &&
-               !log->last().enabled && !log->live);
+        CHECK(log->count() == 1 && !log->live);
+        const auto request = log->last();
+        CHECK(request.keyboard && request.action_only && !request.enabled);
     }
-    {
-        auto log = std::make_shared<State>();
-        log->fail = true;
-        SteamUiClient client("keyboard-shortcut", true, connect(log), clock);
-        wait([&] { return !client.running(); });
-        error(client, "disconnected");
-        client.close();
-        assert(log->count() == 1 && !log->live);
-    }
-    {
-        auto log = std::make_shared<State>();
-        log->keyboard_overlay = "gamescope.gamescope-0.window.62";
-        SteamUiClient client("keyboard-shortcut", true, connect(log), clock);
-        wait([&] { return !client.running(); });
-        assert(state(client, false).keyboard_overlay == *log->keyboard_overlay);
-        client.close();
-    }
-    for (const auto &target : {std::string(), std::string(256, 'x'), std::string("window\n"),
-                               std::string("window\0", 7)}) {
+    const std::string valid_window = "gamescope.gamescope-0.window.62";
+    for (const auto &target : {valid_window, std::string(), std::string(256, 'x'),
+                               std::string("window\n"), std::string("window\0", 7)}) {
         auto log = std::make_shared<State>();
         log->keyboard_overlay = target;
         SteamUiClient client("keyboard-shortcut", true, connect(log), clock);
         wait([&] { return !client.running(); });
-        error(client, "invalid window target");
+        if (target == valid_window)
+            CHECK_EQ(state(client, false).keyboard_overlay, target);
+        else
+            error(client, "invalid window target");
         client.close();
     }
     {
         auto log = std::make_shared<State>();
         SteamUiClient client("TEST1234", false, connect(log), clock);
-        rejects([&] { client.send(FilterRequest{true, true, true}); }, "Invalid keyboard");
-        rejects([&] { client.send(FilterRequest{false, true, true, 4}); }, "Invalid keyboard");
+        for (auto request : {FilterRequest{true, true, true}, FilterRequest{false, true, true, 4}})
+            rejects([&] { client.send(request); }, "Invalid keyboard");
         client.close();
         rejects([&] { client.send({}); }, "stopped");
         assert(!log->connects);

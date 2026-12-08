@@ -10,6 +10,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from itertools import product
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -31,22 +32,33 @@ class FrameUpdateTest(unittest.TestCase):
             ["openssl", "pkey", "-in", cls.key, "-pubout", "-out", cls.public], check=True
         )
 
+    @staticmethod
+    def write_json(path, value):
+        path.write_text(json.dumps(value))
+
+    def status_record(self):
+        return json.loads(self.status.read_bytes())
+
+    def installed_release(self, release):
+        app = self.base / "app"
+        app.mkdir(parents=True)
+        self.write_json(app / "release.json", release)
+        return app
+
     def setUp(self):
         self.work = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.root = self.work / "app"
         self.data = self.work / "app-data"
         self.feed = self.work / "feed"
         self.base = self.work / ".local/share/controller-utils"
-        self.data.mkdir()
-        self.feed.mkdir()
         assets = self.root / "assets"
-        assets.mkdir(parents=True)
+        for directory in (assets, self.data, self.feed):
+            directory.mkdir(parents=True)
         self.public_key = assets / "update-public.pem"
         shutil.copyfile(self.public, self.public_key)
-        self.marker = self.data / "installed"
-        self.status = self.data / "frame-update.json"
+        self.marker, self.status = self.data / "installed", self.data / "frame-update.json"
         (self.data / "calibration").write_text("preserve this")
-        (self.root / "release.json").write_text(json.dumps(self.release))
+        self.write_json(self.root / "release.json", self.release)
         self.branch = "stable"
         self.downloads = []
         self.enterContext(contextlib.redirect_stdout(io.StringIO()))
@@ -55,10 +67,9 @@ class FrameUpdateTest(unittest.TestCase):
         filename = updater.artifact(channel, self.release["version"])
         package = self.work / filename.removesuffix("-linuxarm64.tar.gz")
         (package / "app").mkdir(parents=True)
-        (package / "app/release.json").write_text(json.dumps(self.release))
-        (package / "frame-package.json").write_text(
-            json.dumps(dict(channel=channel, untested_channel_prompt=untested_prompt))
-        )
+        self.write_json(package / "app/release.json", self.release)
+        package_info = {"channel": channel, "untested_channel_prompt": untested_prompt}
+        self.write_json(package / "frame-package.json", package_info)
         (package / "install.py").write_text(
             "import sys\nfrom pathlib import Path\n"
             f"assert sys.argv[1:] == {[mode] if mode else []!r}\n"
@@ -68,33 +79,13 @@ class FrameUpdateTest(unittest.TestCase):
         with tarfile.open(archive, "w:gz") as contents:
             contents.add(package, arcname=package.name)
         metadata, signature = (self.feed / name for name in updater.paths(channel))
-        metadata.write_text(
-            json.dumps(
-                dict(
-                    schema=1,
-                    channel=channel,
-                    **self.release,
-                    artifact=filename,
-                    size=archive.stat().st_size,
-                    sha256=hashlib.sha256(archive.read_bytes()).hexdigest(),
-                )
-            )
+        value = dict(schema=1, channel=channel, **self.release, artifact=filename)
+        value.update(
+            size=archive.stat().st_size, sha256=hashlib.sha256(archive.read_bytes()).hexdigest()
         )
-        subprocess.run(
-            [
-                "openssl",
-                "pkeyutl",
-                "-sign",
-                "-inkey",
-                self.key,
-                "-rawin",
-                "-in",
-                metadata,
-                "-out",
-                signature,
-            ],
-            check=True,
-        )
+        self.write_json(metadata, value)
+        command = ["openssl", "pkeyutl", "-sign", "-inkey", self.key, "-rawin", "-in", metadata]
+        subprocess.run([*command, "-out", signature], check=True)
         return archive
 
     def download(self, url, path, maximum, *, headers=None):
@@ -109,28 +100,25 @@ class FrameUpdateTest(unittest.TestCase):
         path.write_bytes(content)
 
     def mock_bootstrap(self, setup, terminal=None):
-        self.enterContext(patch.object(Path, "home", return_value=self.work))
-        self.enterContext(patch("os.geteuid", return_value=1000))
-        self.enterContext(patch("platform.machine", return_value="aarch64"))
-        self.enterContext(
-            patch.dict(
-                os.environ,
-                XDG_RUNTIME_DIR="/run/user/1000/nested_plasma",
-                DBUS_SESSION_BUS_ADDRESS="unix:path=/tmp/desktop-bus",
-            )
+        for target, value in (
+            ("pathlib.Path.home", self.work),
+            ("os.geteuid", 1000),
+            ("platform.machine", "aarch64"),
+        ):
+            self.enterContext(patch(target, return_value=value))
+        env = dict(
+            XDG_RUNTIME_DIR="/run/user/1000/nested_plasma",
+            DBUS_SESSION_BUS_ADDRESS="unix:path=/tmp/desktop-bus",
         )
-        self.enterContext(
-            patch.multiple(
-                updater,
-                PUBLIC_KEY=self.public.read_text(),
-                download=self.download,
-                frame_setting=lambda name: self.branch if name == "tracked-branch" else "vr",
-                terminal_setup=setup,
-                setup_terminal=terminal
-                if terminal is not None
-                else Mock(return_value="/dev/pts/1"),
-            )
+        self.enterContext(patch.dict(os.environ, env))
+        options = dict(
+            PUBLIC_KEY=self.public.read_text(),
+            download=self.download,
+            frame_setting=lambda name: self.branch if name == "tracked-branch" else "vr",
+            terminal_setup=setup,
+            setup_terminal=terminal or Mock(return_value="/dev/pts/1"),
         )
+        self.enterContext(patch.multiple(updater, **options))
 
     def test_busy_updater_preserves_the_running_operations_status(self):
         before = b'{"state":"busy","message":"Installing update"}'
@@ -150,8 +138,8 @@ class FrameUpdateTest(unittest.TestCase):
     def test_signed_update_stages_and_applies_using_latest_without_api_calls(self):
         archive = self.sign("beta")
         self.sign("stable")
-        with patch.object(updater, "download", self.download):
-            updater.check(self.root, self.data, "beta", self.current)
+        self.enterContext(patch.object(updater, "download", self.download))
+        updater.check(self.root, self.data, "beta", self.current)
         self.assertEqual(
             self.downloads,
             [
@@ -160,7 +148,7 @@ class FrameUpdateTest(unittest.TestCase):
             ],
         )
         self.assertFalse(self.marker.exists())
-        self.assertEqual(json.loads(self.status.read_bytes())["state"], "ready")
+        self.assertEqual(self.status_record()["state"], "ready")
         updater.apply(self.root, self.data, "beta", self.current)
         self.assertTrue(self.marker.exists())
         self.assertEqual((self.data / "calibration").read_text(), "preserve this")
@@ -181,30 +169,21 @@ class FrameUpdateTest(unittest.TestCase):
             seen.append(url)
             if "/latest/download/" in url:
                 raise updater.ReleaseUnavailable(url)
+            if url not in (updater.API, page2):
+                return self.download(url, path, maximum)
             if url == updater.API:
-                path.write_text(
-                    json.dumps([release(f"v0.{minor}.0", "stable") for minor in range(4, 34)])
-                )
-                headers.write_text(
-                    f'HTTP/2 200\nLink: <{page2}>; rel="next", <{page2}>; rel="last"\n\n'
-                )
-            elif url == page2:
-                path.write_text(
-                    json.dumps(
-                        [
-                            release("v0.9.0", "beta", draft=True),
-                            release("v0.3.0-preview", "beta"),
-                            release("v0.2.0", "beta"),
-                            release("v0.3.0", "beta"),
-                        ]
-                    )
-                )
-                headers.write_text("HTTP/2 200\n\n")
+                releases = [release(f"v0.{minor}.0", "stable") for minor in range(4, 34)]
+                header = f'Link: <{page2}>; rel="next", <{page2}>; rel="last"\n'
             else:
-                self.download(url, path, maximum)
+                tags = ("v0.3.0-preview", "v0.2.0", "v0.3.0")
+                releases = [release("v0.9.0", "beta", draft=True)]
+                releases.extend(release(tag, "beta") for tag in tags)
+                header = ""
+            self.write_json(path, releases)
+            headers.write_text(f"HTTP/2 200\n{header}\n")
 
-        with patch.object(updater, "download", download):
-            value = updater.choose_release(self.work, self.public_key, "beta")
+        self.enterContext(patch.object(updater, "download", download))
+        value = updater.choose_release(self.work, self.public_key, "beta")
         self.assertEqual(value["version"], "0.3.0")
         self.assertEqual(
             seen,
@@ -218,20 +197,20 @@ class FrameUpdateTest(unittest.TestCase):
 
     def test_download_distinguishes_missing_latest_assets_from_api_errors(self):
         args = ("https://example.test/asset", self.work / "asset", 64)
-        with patch.object(subprocess, "run") as run:
-            run.return_value = subprocess.CompletedProcess([], 22, stdout="404")
-            with self.assertRaises(updater.ReleaseUnavailable):
-                updater.download(*args)
-            run.return_value = subprocess.CompletedProcess([], 22, stdout="403")
-            with self.assertRaises(subprocess.CalledProcessError):
+        run = self.enterContext(patch.object(subprocess, "run"))
+        for code, error in (
+            ("404", updater.ReleaseUnavailable),
+            ("403", subprocess.CalledProcessError),
+        ):
+            run.return_value = subprocess.CompletedProcess([], 22, stdout=code)
+            with self.subTest(code=code), self.assertRaises(error):
                 updater.download(*args)
 
     def test_bootstrap_uses_signed_packages_for_install_and_removal(self):
         self.assertEqual(updater.PUBLIC_KEY, (ROOT / "assets/update-public.pem").read_text())
         self.sign("stable", mode=None)
         self.sign("beta", mode="--uninstall")
-        (self.base / "app").mkdir(parents=True)
-        (self.base / "app/release.json").write_text(json.dumps(self.release))
+        self.installed_release(self.release)
 
         def setup(data, package, uninstall):
             self.assertEqual(data, self.base / "app-data")
@@ -256,9 +235,7 @@ class FrameUpdateTest(unittest.TestCase):
             updater.bootstrap(["--channel", "stable"])
 
     def test_bootstrap_keeps_uninstall_script_support_for_old_releases(self):
-        (self.base / "app").mkdir(parents=True)
-        (self.base / "app/release.json").write_text(json.dumps(self.current))
-        (self.base / "app/uninstall.sh").write_text("exit 7\n")
+        (self.installed_release(self.current) / "uninstall.sh").write_text("exit 7\n")
         setup = Mock()
         self.mock_bootstrap(setup)
         self.assertEqual(updater.bootstrap(["--uninstall"]), 7)
@@ -304,22 +281,22 @@ class FrameUpdateTest(unittest.TestCase):
         setup.assert_not_called()
 
     def test_untested_updater_skips_the_feed_and_names_the_actual_branch(self):
-        with patch.multiple(
-            updater,
+        check, apply = Mock(), Mock()
+        overrides = dict(
             __file__=str(self.root / "frame_update.py"),
-            check=Mock(),
-            apply=Mock(),
+            check=check,
+            apply=apply,
             frame_setting=lambda _: self.branch,
-        ):
-            for self.branch in ("main", "preview", "testing"):
-                for mode in ("check", "apply"):
-                    with self.subTest(branch=self.branch, mode=mode):
-                        self.assertEqual(updater.main([mode]), 0)
-                        status = json.loads(self.status.read_bytes())
-                        self.assertEqual(status["channel"], self.branch)
-                        self.assertIn("terminal installer", status["message"])
-            updater.check.assert_not_called()
-            updater.apply.assert_not_called()
+        )
+        self.enterContext(patch.multiple(updater, **overrides))
+        for self.branch, mode in product(("main", "preview", "testing"), ("check", "apply")):
+            with self.subTest(branch=self.branch, mode=mode):
+                self.assertEqual(updater.main([mode]), 0)
+                status = self.status_record()
+                self.assertEqual(status["channel"], self.branch)
+                self.assertIn("terminal installer", status["message"])
+        check.assert_not_called()
+        apply.assert_not_called()
 
     def test_signature_and_archive_are_checked_before_install(self):
         archive = self.sign("stable")

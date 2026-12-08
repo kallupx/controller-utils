@@ -1,8 +1,7 @@
 #include "test_harness.h"
 #include "app/application.h"
 #include "platform/linux/error.h"
-#include <cassert>
-#include <limits>
+#include <tuple>
 
 namespace {
 using namespace ct;
@@ -143,6 +142,10 @@ struct FakeHost : ApplicationHost {
     const Status &last_status() const {
         return *last<std::unique_ptr<Status>>();
     }
+    template <class T> size_t count() const {
+        return std::count_if(commands.begin(), commands.end(),
+                             [](const Command &c) { return std::holds_alternative<T>(c); });
+    }
     size_t count(Operation op) const {
         return std::count_if(commands.begin(), commands.end(), [op](const Command &command) {
             const auto operation = std::get_if<Operation>(&command);
@@ -161,9 +164,20 @@ struct Scenario {
     void step(bool awake = true, bool connected = true) {
         app.step(awake, connected, {});
     }
-    void action(const std::string &name) {
-        host.pending = {Action{name}};
+    void events(std::initializer_list<Event> pending) {
+        host.pending = pending;
         step();
+    }
+    void action(const std::string &name) {
+        events({Action{name}});
+    }
+    void advance(double elapsed) {
+        host.now += elapsed;
+        step();
+    }
+    void reports(std::initializer_list<uint32_t> masks, double after = .01) {
+        for (auto mask : masks)
+            report(mask, after);
     }
     void report(uint32_t buttons, double after = .01) {
         host.now += after;
@@ -174,15 +188,6 @@ struct Scenario {
     }
 };
 
-template <class Function> void rejects(Function function) {
-    bool rejected = false;
-    try {
-        function();
-    } catch (const std::invalid_argument &) {
-        rejected = true;
-    }
-    assert(rejected);
-}
 } // namespace
 
 TEST(application, routes_pointer_and_captures_alternate_in_dashboard) {
@@ -192,81 +197,71 @@ TEST(application, routes_pointer_and_captures_alternate_in_dashboard) {
     auto &host = s.host;
     host.focused = host.available = false;
     const auto toggles = [&] { return host.count(Operation::InputToggle); };
-    const auto reports = [&](std::initializer_list<uint32_t> buttons) {
-        for (auto mask : buttons)
-            s.report(mask, .05);
-    };
-    reports({0, 0x80});
-    assert(!host.requested_system && toggles() == 0);
+    s.reports({0, 0x80}, .05);
+    CHECK(!host.requested_system && toggles() == 0);
     host.available = true;
-    reports({0, 0x80});
-    assert(toggles() == 0);
+    s.reports({0, 0x80}, .05);
+    CHECK(toggles() == 0);
     host.focused = true;
     s.report(0x80);
-    assert(toggles() == 0);
-    reports({0, 0x80});
-    assert(toggles() == 1);
+    CHECK(toggles() == 0);
+    s.reports({0, 0x80}, .05);
+    CHECK(toggles() == 1);
 
     host.pending = {BindingEdit{"capture", BindingAction::Toggle, 1}};
-    reports({0x80, 0, 0x100, 0x20100, 0x20000, 0});
-    assert(s.app.options().effective_bindings()[BindingAction::Toggle][1] == 0x20100);
-    assert(toggles() == 1);
+    s.reports({0x80, 0, 0x100, 0x20100, 0x20000, 0}, .05);
+    CHECK(s.app.options().effective_bindings()[BindingAction::Toggle][1] == 0x20100);
+    CHECK(toggles() == 1);
     s.report(0x20100);
-    assert(toggles() == 2);
+    CHECK(toggles() == 2);
     host.pending = {BindingEdit{"activation", BindingAction::Toggle, 1, BindingMode::Hold}};
     s.report(0x20100);
     const auto saved = s.app.options().effective_bindings();
-    assert(saved.activation(BindingAction::Toggle, 0) == Activation::Press);
-    assert(saved.activation(BindingAction::Toggle, 1) == Activation::CustomHold);
-    reports({0, 0x20100, 0});
-    assert(toggles() == 2);
+    CHECK(saved.activation(BindingAction::Toggle, 0) == Activation::Press);
+    CHECK(saved.activation(BindingAction::Toggle, 1) == Activation::CustomHold);
+    s.reports({0, 0x20100, 0}, .05);
+    CHECK(toggles() == 2);
     s.report(0x20000, .05);
     for (int i = 0; i < 20; ++i)
         s.report(0x20100, .05);
-    assert(toggles() == 2);
+    CHECK(toggles() == 2);
     s.report(0x100, .05);
-    assert(toggles() == 3);
-    reports({0, 0x80});
-    assert(toggles() == 4);
-    reports({0, 0x10004});
-    assert(host.keyboard_pending);
-    reports({0, 0x10000, 0});
-    assert(host.shortcuts.size() == 1);
+    CHECK(toggles() == 3);
+    s.reports({0, 0x80}, .05);
+    CHECK(toggles() == 4);
+    s.reports({0, 0x10004}, .05);
+    CHECK(host.keyboard_pending);
+    s.reports({0, 0x10000, 0}, .05);
+    CHECK(host.shortcuts.size() == 1);
 }
 
 TEST(application, slider_changes_reach_session_and_debounce_disk_saves) {
     Scenario s;
     auto &host = s.host;
     s.step();
-    assert(host.saves.empty());
-    host.pending = {PointerAngle{-27}};
+    CHECK(host.saves.empty());
+    s.events({PointerAngle{-27}});
     s.step();
-    s.step();
-    assert(s.app.options().pointer_angle_deg == -27 && host.tracks == 1);
-    assert(host.applied.size() == 1 && host.saves.empty());
+    CHECK(s.app.options().pointer_angle_deg == -27 && host.tracks == 1);
+    CHECK(host.applied.size() == 1 && host.saves.empty());
     host.now += .2;
-    host.pending = {TrackpadSensitivity{150}};
-    s.step();
-    assert(host.applied.size() == 2 && host.saves.empty());
-    assert(s.app.options().trackpad_sensitivity_percent == 150);
-    assert(host.applied.back().trackpad_sensitivity_percent == 150);
-    assert(host.last_status().trackpad_sensitivity_percent == 150);
-    host.now += .39;
-    s.step();
-    assert(host.saves.empty());
-    host.now += .02;
-    s.step();
-    assert(host.saves.size() == 1 && host.saves.back().trackpad_sensitivity_percent == 150);
-    host.pending = {PointerAngle{-12}, PopupChanged{{PopupSize::Off, PopupPosition::Left}}};
-    s.step();
-    assert((s.app.options().popup.size == PopupSize::Off &&
-            s.app.options().popup.position == PopupPosition::Left));
-    assert(host.tracks == 1 && host.saves.size() == 2 && host.applied.size() == 3);
-    assert(host.saves.back().pointer_angle_deg == -12);
-    host.pending = {PointerAngle{10}};
-    s.step();
+    s.events({TrackpadSensitivity{150}});
+    CHECK(host.applied.size() == 2 && host.saves.empty());
+    CHECK(s.app.options().trackpad_sensitivity_percent == 150);
+    CHECK(host.applied.back().trackpad_sensitivity_percent == 150);
+    CHECK(host.last_status().trackpad_sensitivity_percent == 150);
+    s.advance(.39);
+    CHECK(host.saves.empty());
+    s.advance(.02);
+    CHECK(host.saves.size() == 1 && host.saves.back().trackpad_sensitivity_percent == 150);
+    s.events({PointerAngle{-12}, PopupChanged{{PopupSize::Off, PopupPosition::Left}}});
+    CHECK((s.app.options().popup.size == PopupSize::Off &&
+           s.app.options().popup.position == PopupPosition::Left));
+    CHECK(host.tracks == 1 && host.saves.size() == 2 && host.applied.size() == 3);
+    CHECK(host.saves.back().pointer_angle_deg == -12);
+    s.events({PointerAngle{10}});
     s.app.close();
-    assert(host.saves.size() == 3 && host.saves.back().pointer_angle_deg == 10);
+    CHECK(host.saves.size() == 3 && host.saves.back().pointer_angle_deg == 10);
 }
 
 TEST(application, resume_checkpoint_survives_sleep_and_disconnect) {
@@ -274,21 +269,20 @@ TEST(application, resume_checkpoint_survives_sleep_and_disconnect) {
     auto &host = s.host;
     host.checkpoint = TrackingResume{"HEADSET", "CONTROLLER", {0, 1, -.4}, {0, 1, 0}, {}};
     s.step();
-    assert(!host.requested_resume);
+    CHECK(!host.requested_resume);
     host.now += .25;
     s.step(false, false);
-    assert(host.last_status().message.find("Waiting for Frame's head tracking") !=
-           std::string::npos);
-    host.now += 60;
-    s.step();
-    assert(host.requested_resume && host.requested_resume->led == host.checkpoint->led);
+    CHECK(host.last_status().message.find("Waiting for Frame's head tracking") !=
+          std::string::npos);
+    s.advance(60);
+    CHECK(host.requested_resume && host.requested_resume->led == host.checkpoint->led);
     s.step(true, false);
     s.step(false, false);
     s.step();
-    assert(host.requested_resume && host.requested_resume->led == host.checkpoint->led);
+    CHECK(host.requested_resume && host.requested_resume->led == host.checkpoint->led);
     s.step(false, false);
     s.action("acquire");
-    assert(!host.requested_resume);
+    CHECK(!host.requested_resume);
 }
 
 TEST(application, screenshot_respects_shortcut_setting) {
@@ -296,12 +290,11 @@ TEST(application, screenshot_respects_shortcut_setting) {
         ct::Settings options;
         options.steam_shortcuts = enabled;
         Scenario s(options);
-        for (uint32_t buttons : {0u, 0x10000u, 0x10200u, 0x10200u, 0x10000u, 0u})
-            s.report(buttons);
-        assert(s.host.shortcuts.size() == unsigned(enabled));
+        s.reports({0u, 0x10000u, 0x10200u, 0x10200u, 0x10000u, 0u});
+        CHECK(s.host.shortcuts.size() == unsigned(enabled));
         if (enabled)
-            assert(s.host.shortcuts.front() == "screenshot");
-        assert(!s.host.keyboard_pending);
+            CHECK(s.host.shortcuts.front() == "screenshot");
+        CHECK(!s.host.keyboard_pending);
     }
 }
 
@@ -310,24 +303,22 @@ TEST(application, camera_shortcut_waits_for_acquisition) {
     auto &host = s.host;
     host.acquired = false;
     constexpr uint32_t Camera = 0x10000 | ct::CameraSwitchButton;
-    s.report(0);
-    s.report(Camera);
-    assert(host.shortcuts.empty());
+    s.reports({0, Camera});
+    CHECK(host.shortcuts.empty());
     host.acquired = true;
     s.report(Camera);
-    assert(host.shortcuts.empty());
-    s.report(0);
-    s.report(Camera);
-    assert(host.shortcuts.size() == 1);
+    CHECK(host.shortcuts.empty());
+    s.reports({0, Camera});
+    CHECK(host.shortcuts.size() == 1);
     host.camera_error = "The passthrough camera did not switch.";
     s.report(0, .25);
-    assert(host.last_status().status_attention == true);
+    CHECK(host.last_status().status_attention == true);
     host.pending = {Action{"acquire"}};
     s.report(Camera);
-    assert(host.acquires == 1 && host.shortcuts.size() == 1);
+    CHECK(host.acquires == 1 && host.shortcuts.size() == 1);
     host.pending = {Action{"steam_shortcuts"}};
     s.report(0, .25);
-    assert(!s.app.options().steam_shortcuts && host.last_status().status_attention == false);
+    CHECK(!s.app.options().steam_shortcuts && host.last_status().status_attention == false);
 }
 
 TEST(application, pointer_activation_does_not_restart_tracking) {
@@ -335,8 +326,8 @@ TEST(application, pointer_activation_does_not_restart_tracking) {
     for (bool enabled : {true, false, true}) {
         s.host.pending = {PointerEnabled{enabled}};
         s.report(0);
-        assert(s.host.tracks == 1 && s.host.closes == 0);
-        assert(s.host.controls && s.host.enabled == enabled);
+        CHECK(s.host.tracks == 1 && s.host.closes == 0);
+        CHECK(s.host.controls && s.host.enabled == enabled);
     }
 }
 
@@ -350,7 +341,7 @@ TEST(application, consumes_keyboard_chord_in_report_batch) {
         batch.back().report.buttons = mask;
     }
     s.app.step(true, true, batch);
-    assert(s.host.keyboard_pending && s.host.shortcuts.empty());
+    CHECK(s.host.keyboard_pending && s.host.shortcuts.empty());
 }
 
 TEST(application, shortcut_runs_after_progress_failure) {
@@ -360,20 +351,19 @@ TEST(application, shortcut_runs_after_progress_failure) {
     for (int i = 0; i < 13; ++i)
         s.report(0x10000, .1);
     s.report(0, .1);
-    assert(s.host.progress == 1 && s.host.shortcuts.size() == 1 && s.host.tracks == 1);
-    assert(s.host.last_status().message.find("Shortcut animation unavailable") !=
-           std::string::npos);
-    assert(s.host.controls > 0);
+    CHECK(s.host.progress == 1 && s.host.shortcuts.size() == 1 && s.host.tracks == 1);
+    CHECK(s.host.last_status().message.find("Shortcut animation unavailable") != std::string::npos);
+    CHECK(s.host.controls > 0);
 }
 
 TEST(application, validates_events_and_classifies_retry_errors) {
-    assert(ct::retryable(ct::ConnectionError("disconnected")));
-    assert(ct::retryable(ct::TimeoutError("late")));
-    assert(ct::retryable(std::system_error(EIO, std::generic_category())));
+    CHECK(ct::retryable(ct::ConnectionError("disconnected")));
+    CHECK(ct::retryable(ct::TimeoutError("late")));
+    CHECK(ct::retryable(std::system_error(EIO, std::generic_category())));
     for (auto message : {"Headset asleep", "Camera worker stopped.", "Controller IMU stopped."})
-        assert(ct::retryable(std::runtime_error(message)));
-    assert(!ct::retryable(std::runtime_error("invalid camera calibration")));
-    assert(!ct::retryable(std::invalid_argument("malformed input")));
+        CHECK(ct::retryable(std::runtime_error(message)));
+    CHECK(!ct::retryable(std::runtime_error("invalid camera calibration")));
+    CHECK(!ct::retryable(std::invalid_argument("malformed input")));
 
     // Event types enforce field types and dimensions at construction.
     static_assert(std::is_same_v<decltype(PointerEnabled::enabled), bool>);
@@ -391,12 +381,12 @@ TEST(application, validates_events_and_classifies_retry_errors) {
           Event{BindingEdit{"activation", BindingAction::Realign}}, Event{OriginChanged{{1, 0}}}}) {
         Scenario s;
         s.step();
-        assert(s.host.tracks == 1);
+        CHECK(s.host.tracks == 1);
         s.host.pending = {event};
-        rejects([&] { s.step(); });
+        CHECK_THROWS(std::invalid_argument, s.step());
         s.app.close();
         s.app.close();
-        assert(s.host.closes == 1 && !s.app.running());
+        CHECK(s.host.closes == 1 && !s.app.running());
     }
 }
 
@@ -404,24 +394,24 @@ TEST(application, repeated_connect_sleep_wake_and_stop) {
     for (unsigned cycle = 0; cycle < 5; ++cycle) {
         Scenario s;
         s.step(true, false);
-        assert(s.host.tracks == 0 && s.app.cadence() == .02);
+        CHECK(s.host.tracks == 0 && s.app.cadence() == .02);
         s.step();
-        assert(s.host.tracks == 1 && s.app.cadence() == .004);
+        CHECK(s.host.tracks == 1 && s.app.cadence() == .004);
         s.step(false);
-        assert(s.host.closes == 1 && s.app.cadence() == .02);
+        CHECK(s.host.closes == 1 && s.app.cadence() == .02);
         s.step();
-        assert(s.host.tracks == 2);
+        CHECK(s.host.tracks == 2);
         s.app.show_settings();
         s.step();
-        assert(s.host.count(Operation::ShowSettings) == 1);
+        CHECK(s.host.count(Operation::ShowSettings) == 1);
         s.app.stop();
         const auto controls = s.host.controls;
         const auto commands = s.host.commands.size();
         s.step();
-        assert(s.host.commands.size() == commands && s.host.controls == controls);
+        CHECK(s.host.commands.size() == commands && s.host.controls == controls);
         s.app.close();
         s.app.close();
-        assert(s.host.closes == 2);
+        CHECK(s.host.closes == 2);
     }
 }
 
@@ -429,32 +419,30 @@ TEST(application, recovers_and_closes_after_session_errors) {
     Scenario s;
     auto &host = s.host;
     s.step();
-    rejects([&] { s.app.step(true, true, std::vector<ct::ControllerInput>(257)); });
+    CHECK_THROWS(std::invalid_argument, s.app.step(true, true, std::vector<ControllerInput>(257)));
     host.step_failure = std::make_exception_ptr(ct::ConnectionError("input lost"));
     host.close_failure = "restore failed";
     s.step();
-    assert(host.closes == 1 && host.tracks == 1);
+    CHECK(host.closes == 1 && host.tracks == 1);
     host.step_failure = {};
     host.close_failure.reset();
-    host.now += 4.99;
-    s.step();
-    assert(host.tracks == 1);
-    host.now += .02;
-    s.step();
-    assert(host.tracks == 2);
+    s.advance(4.99);
+    CHECK(host.tracks == 1);
+    s.advance(.02);
+    CHECK(host.tracks == 2);
     host.step_failure = std::make_exception_ptr(ct::CameraDisconnected());
     s.step();
-    assert(host.closes == 2);
+    CHECK(host.closes == 2);
     host.step_failure = {};
     s.step();
-    assert(host.tracks == 3);
+    CHECK(host.tracks == 3);
     host.step_failure = std::make_exception_ptr(ct::CameraDisconnected());
     host.close_failure = "restore failed";
     s.step();
     s.step();
-    assert(host.tracks == 3 && host.closes == 3);
+    CHECK(host.tracks == 3 && host.closes == 3);
     s.app.close();
-    assert(host.closes == 3);
+    CHECK(host.closes == 3);
 }
 
 TEST(application, startup_foreground_controls_and_status) {
@@ -465,39 +453,32 @@ TEST(application, startup_foreground_controls_and_status) {
         auto &host = s.host;
         s.step(true, false);
         const auto &status = host.last_status();
-        assert(status.gamepad_connected == false && status.enabled == enabled);
-        assert(!host.last<Feedback>().active);
-        assert(status.message == (enabled ? "Waiting for gamepad. Connect it to Frame by Bluetooth."
-                                          : "Tracking disabled."));
-        assert(host.count(Operation::ShowSettings) == 1 && host.last<AppInfo>().version == "0.1.0");
-        assert(host.tracks == 0 && s.app.cadence() == .02);
+        CHECK(status.gamepad_connected == false && status.enabled == enabled);
+        CHECK(!host.last<Feedback>().active);
+        CHECK(status.message == (enabled ? "Waiting for gamepad. Connect it to Frame by Bluetooth."
+                                         : "Tracking disabled."));
+        CHECK(host.count(Operation::ShowSettings) == 1 && host.last<AppInfo>().version == "0.1.0");
+        CHECK(host.tracks == 0 && s.app.cadence() == .02);
 
         s.report(0x20, .21);
         const auto &controls = host.last<Controls>();
-        assert(controls.buttons == 0x20 && std::abs(controls.time - (host.now + 1000)) < 1e-10);
+        CHECK(controls.buttons == 0x20 && std::abs(controls.time - (host.now + 1000)) < 1e-10);
         if (enabled) {
             const auto &pose = host.last<ct::ui::BodyPose>();
-            assert(pose.optical_time == 1099.99 && pose.position_time == 1100. &&
-                   pose.orientation_time == 1100.);
-            assert((ct::Point{pose.model[12], pose.model[13], pose.model[14]} ==
-                    ct::Point{0, 0, -.4f}));
+            CHECK(pose.optical_time == 1099.99 && pose.position_time == 1100. &&
+                  pose.orientation_time == 1100.);
+            CHECK((ct::Point{pose.model[12], pose.model[13], pose.model[14]} ==
+                   ct::Point{0, 0, -.4f}));
         }
-        assert(host.tracks == unsigned(enabled));
+        CHECK(host.tracks == unsigned(enabled));
         const auto *last_status = &host.last_status();
-        const auto infos =
-            std::count_if(host.commands.begin(), host.commands.end(),
-                          [](const Command &c) { return std::holds_alternative<AppInfo>(c); });
-        host.now += .21;
-        s.step();
-        assert(&host.last_status() == last_status && infos == 1);
-        assert(std::count_if(host.commands.begin(), host.commands.end(), [](const Command &c) {
-                   return std::holds_alternative<AppInfo>(c);
-               }) == 1);
-        host.pending = {Quit{}};
-        s.step();
-        assert(!s.app.running());
+        CHECK_EQ(host.count<AppInfo>(), 1u);
+        s.advance(.21);
+        CHECK(&host.last_status() == last_status && host.count<AppInfo>() == 1);
+        s.events({Quit{}});
+        CHECK(!s.app.running());
         s.app.close();
-        assert(host.closes == unsigned(enabled));
+        CHECK(host.closes == unsigned(enabled));
     }
 }
 
@@ -507,31 +488,34 @@ TEST(application, settings_actions_reach_the_running_session) {
     Scenario s(settings);
     s.step();
     s.action("input_toggle");
-    assert(s.host.count(Operation::InputToggle) == 1);
+    CHECK(s.host.count(Operation::InputToggle) == 1);
     s.action("autostart");
-    assert(!s.app.options().autostart && s.host.autostarts.size() == 2);
-    s.action("pinned");
-    s.action("steam_shortcuts");
-    s.action("automatic_updates");
-    assert(!s.app.options().pinned && !s.app.options().steam_shortcuts &&
-           !s.app.options().automatic_updates);
-    s.action("brightness_down");
-    assert(s.app.options().brightness == 90);
-    s.action("brightness_up");
-    s.action("smoothing_down");
-    assert(s.app.options().smoothing_ms == 30);
-    s.action("smoothing_up");
-    assert(s.app.options().brightness == 100 && s.app.options().smoothing_ms == 40);
-    assert(s.host.applied.size() == 4);
+    CHECK(!s.app.options().autostart && s.host.autostarts.size() == 2);
+    for (const auto &[name, field] : {std::pair{"pinned", &Settings::pinned},
+                                      {"steam_shortcuts", &Settings::steam_shortcuts},
+                                      {"automatic_updates", &Settings::automatic_updates}}) {
+        s.action(name);
+        CHECK(!(s.app.options().*field));
+    }
+    for (const auto &[name, field, value] :
+         {std::tuple{"brightness_down", &Settings::brightness, 90},
+          {"brightness_up", &Settings::brightness, 100},
+          {"smoothing_down", &Settings::smoothing_ms, 30},
+          {"smoothing_up", &Settings::smoothing_ms, 40}}) {
+        s.action(name);
+        CHECK_EQ(s.app.options().*field, value);
+    }
+    CHECK(s.app.options().brightness == 100 && s.app.options().smoothing_ms == 40);
+    CHECK(s.host.applied.size() == 4);
     s.action("recenter");
     s.action("acquire");
-    assert(s.host.recenters == 1 && s.host.acquires == 1);
+    CHECK(s.host.recenters == 1 && s.host.acquires == 1);
     s.action("toggle");
-    assert(s.host.closes == 1 && !s.app.options().tracking_enabled);
-    assert(s.host.count(Operation::Hide) && s.host.count(Operation::InputOff));
+    CHECK(s.host.closes == 1 && !s.app.options().tracking_enabled);
+    CHECK(s.host.count(Operation::Hide) && s.host.count(Operation::InputOff));
     s.action("toggle");
-    assert(s.host.tracks == 2 && s.app.options().tracking_enabled);
-    assert(s.host.saves.size() == 10);
+    CHECK(s.host.tracks == 2 && s.app.options().tracking_enabled);
+    CHECK(s.host.saves.size() == 10);
 }
 
 TEST(application, startup_retry_and_input_release_on_session_failure) {
@@ -542,24 +526,22 @@ TEST(application, startup_retry_and_input_release_on_session_failure) {
                                  ? std::make_exception_ptr(ct::ConnectionError("startup not ready"))
                                  : std::make_exception_ptr(std::runtime_error("startup not ready"));
         s.step();
-        assert(host.tracks == 1 && host.last<Feedback>().state == "error");
-        assert(host.last_status().message == "startup not ready");
+        CHECK(host.tracks == 1 && host.last<Feedback>().state == "error");
+        CHECK(host.last_status().message == "startup not ready");
         host.track_failure = {};
-        host.now += connection ? 4.99 : 14.99;
-        s.step();
-        assert(host.tracks == 1);
-        host.now += .02;
-        s.step();
-        assert(host.tracks == 2);
+        s.advance(connection ? 4.99 : 14.99);
+        CHECK(host.tracks == 1);
+        s.advance(.02);
+        CHECK(host.tracks == 2);
         host.pending = {PointerEnabled{true}};
         s.report(0);
-        assert(host.enabled);
+        CHECK(host.enabled);
         host.step_failure = std::make_exception_ptr(ct::ConnectionError("tracking disconnected"));
         s.report(0x80);
-        assert(host.closes == 1 && host.count(Operation::InputOff));
+        CHECK(host.closes == 1 && host.count(Operation::InputOff));
         host.step_failure = {};
         s.report(0, 5.01);
-        assert(!host.enabled && host.tracks == 3);
+        CHECK(!host.enabled && host.tracks == 3);
     }
     for (bool restart : {false, true}) {
         Scenario s;
@@ -569,11 +551,11 @@ TEST(application, startup_retry_and_input_release_on_session_failure) {
             s.host.close_failure = "HID restore failed";
         s.host.pending = {Action{restart ? "acquire" : "toggle"}};
         s.report(0, .21);
-        assert(s.host.acquires == unsigned(restart) && s.host.closes == 1);
-        assert(s.host.last_status().status_attention == true);
-        assert(s.host.logs.back() == (restart ? "native restart failed" : "HID restore failed"));
+        CHECK(s.host.acquires == unsigned(restart) && s.host.closes == 1);
+        CHECK(s.host.last_status().status_attention == true);
+        CHECK(s.host.logs.back() == (restart ? "native restart failed" : "HID restore failed"));
         s.app.close();
-        assert(s.host.closes == 1);
+        CHECK(s.host.closes == 1);
     }
 }
 
@@ -581,19 +563,15 @@ TEST(application, pointer_capture_rejects_reserved_steam_and_recovers) {
     Scenario s;
     const BindingEdit capture{"capture", BindingAction::Toggle, 0};
     s.host.pending = {capture};
-    s.report(0);
-    s.report(0x10000);
-    s.report(0);
-    assert(s.host.last_status().binding_message == "Reserved button. Choose a different binding.");
-    assert(s.app.options().pointer_buttons == 0x80u);
+    s.reports({0, 0x10000, 0});
+    CHECK(s.host.last_status().binding_message == "Reserved button. Choose a different binding.");
+    CHECK(s.app.options().pointer_buttons == 0x80u);
     s.action("steam_shortcuts");
     s.host.pending = {capture};
-    s.report(0);
-    s.report(0x20000);
-    s.report(0);
-    assert(s.app.options().pointer_buttons == 0x20000u);
+    s.reports({0, 0x20000, 0});
+    CHECK(s.app.options().pointer_buttons == 0x20000u);
     s.action("steam_shortcuts");
-    assert(s.app.options().steam_shortcuts);
+    CHECK(s.app.options().steam_shortcuts);
 }
 
 TEST(application, typing_suspends_pointer_and_publishes_health) {
@@ -601,17 +579,17 @@ TEST(application, typing_suspends_pointer_and_publishes_health) {
     auto &host = s.host;
     host.pending = {KeyboardState{1100., true, true, true}, PointerEnabled{true}};
     s.report(0);
-    assert(host.logs.empty());
+    CHECK(host.logs.empty());
     host.recording = true;
     host.input.keyboard_health = "recovering";
     s.report(0x00200000, .18);
-    assert(host.last<KeyboardTyping>().active && !host.enabled && host.typing);
-    assert(host.logs.size() == 1 && host.logs[0].find("keyboard_health") != std::string::npos);
+    CHECK(host.last<KeyboardTyping>().active && !host.enabled && host.typing);
+    CHECK(host.logs.size() == 1 && host.logs[0].find("keyboard_health") != std::string::npos);
     s.report(0);
     s.report(0, .19);
-    assert(host.last_status().status_attention == true);
+    CHECK(host.last_status().status_attention == true);
     s.report(0, .02);
-    assert(!host.last<KeyboardTyping>().active && host.enabled);
+    CHECK(!host.last<KeyboardTyping>().active && host.enabled);
 }
 
 TEST(application, status_utf8_attention_and_origin_preserve_session) {
@@ -623,15 +601,14 @@ TEST(application, status_utf8_attention_and_origin_preserve_session) {
     host.status = text + ";\xe2\x80\x94";
     host.input.error = "input unavailable";
     s.report(0);
-    assert(host.last_status().message == text + ".");
-    assert(host.last_status().status_attention == true);
+    CHECK(host.last_status().message == text + ".");
+    CHECK(host.last_status().status_attention == true);
     const auto previous_controls = host.last<Controls>().time;
     host.input.error.reset();
     host.pending = {OriginChanged{{1, 0, 0, 1, 0, 1, 0, 0, 0, 0, 1, 0}}};
     s.app.show_settings();
-    host.now += .3;
-    s.step();
-    assert(host.count(Operation::ShowSettings) && host.tracks == 1 && host.closes == 0);
-    assert(host.last<Controls>().time == previous_controls);
-    assert(host.last_status().status_attention == false);
+    s.advance(.3);
+    CHECK(host.count(Operation::ShowSettings) && host.tracks == 1 && host.closes == 0);
+    CHECK(host.last<Controls>().time == previous_controls);
+    CHECK(host.last_status().status_attention == false);
 }

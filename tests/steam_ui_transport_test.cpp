@@ -33,8 +33,8 @@ enum class Mode {
 
 void timeout(int fd) {
     const timeval limit{1, 0};
-    CHECK(setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof(limit)) == 0);
-    CHECK(setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &limit, sizeof(limit)) == 0);
+    for (auto option : {SO_RCVTIMEO, SO_SNDTIMEO})
+        CHECK_EQ(setsockopt(fd, SOL_SOCKET, option, &limit, sizeof(limit)), 0);
 }
 void write_all(int fd, std::string_view bytes) {
     while (!bytes.empty()) {
@@ -221,8 +221,8 @@ void serve(int listener, uint16_t port, Mode mode, unsigned connections, unsigne
     }
 }
 
-void run_transport(Mode mode, unsigned connections, unsigned requests,
-                   const char *error = nullptr) {
+void run_transport(Mode mode, const char *error = nullptr, unsigned connections = 1,
+                   unsigned requests = 1) {
     const auto before = ct::test::fd_count();
     {
         const FileDescriptor listener(socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0));
@@ -269,13 +269,13 @@ void run_transport(Mode mode, unsigned connections, unsigned requests,
         server.join();
         if (server_error)
             std::rethrow_exception(server_error);
-        if (!error && client_error)
-            std::rethrow_exception(client_error);
-        if (error) {
-            CHECK(client_error);
+        CHECK(!error || client_error);
+        if (client_error) {
             try {
                 std::rethrow_exception(client_error);
             } catch (const std::exception &failure) {
+                if (!error)
+                    throw;
                 CHECK(std::string_view(failure.what()).find(error) != std::string_view::npos);
             }
         }
@@ -288,30 +288,30 @@ void run_transport(Mode mode, unsigned connections, unsigned requests,
 } // namespace
 
 TEST(steam_ui_transport, repeated_connections_release_descriptors) {
-    run_transport(Mode::Normal, 5, 3);
+    run_transport(Mode::Normal, nullptr, 5, 3);
 }
 TEST(steam_ui_transport, fragmentation_ping_notifications_and_large_frames) {
-    run_transport(Mode::Fragmented, 1, 2);
-    run_transport(Mode::Large, 1, 2);
+    run_transport(Mode::Fragmented, nullptr, 1, 2);
+    run_transport(Mode::Large, nullptr, 1, 2);
 }
 TEST(steam_ui_transport, rejects_invalid_handshake_and_frames) {
-    run_transport(Mode::BadHandshake, 1, 1, "Sec-WebSocket-Accept");
-    run_transport(Mode::Binary, 1, 1, "Invalid Steam debugger websocket message");
-    run_transport(Mode::Close, 1, 1, "closed");
-    run_transport(Mode::Oversized, 1, 1, "message exceeded");
+    run_transport(Mode::BadHandshake, "Sec-WebSocket-Accept");
+    run_transport(Mode::Binary, "Invalid Steam debugger websocket message");
+    run_transport(Mode::Close, "closed");
+    run_transport(Mode::Oversized, "message exceeded");
 }
 TEST(steam_ui_transport, bounds_timeouts_and_restricts_discovery_to_loopback) {
-    run_transport(Mode::StalledReply, 1, 1, "timed out");
-    run_transport(Mode::StalledHandshake, 1, 1, "timed out");
-    run_transport(Mode::External, 1, 1, "expected loopback");
+    for (auto mode : {Mode::StalledReply, Mode::StalledHandshake})
+        run_transport(mode, "timed out");
+    run_transport(Mode::External, "expected loopback");
 }
 
 TEST(steam_ui_transport, reuses_filter_and_reinstalls_after_reload) {
-    run_transport(Mode::Reload, 1, 4);
+    run_transport(Mode::Reload, nullptr, 1, 4);
 }
 TEST(steam_ui_transport, rejects_invalid_discovery_responses) {
-    run_transport(Mode::HttpFailure, 1, 1, "HTTP request failed");
-    run_transport(Mode::OversizedHttp, 1, 1, "body limit exceeded");
-    run_transport(Mode::StalledHttp, 1, 1, "timed out");
-    run_transport(Mode::InvalidUtf8, 1, 1, "invalid JSON message");
+    run_transport(Mode::HttpFailure, "HTTP request failed");
+    run_transport(Mode::OversizedHttp, "body limit exceeded");
+    run_transport(Mode::StalledHttp, "timed out");
+    run_transport(Mode::InvalidUtf8, "invalid JSON message");
 }

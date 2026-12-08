@@ -1,7 +1,6 @@
 #include "test_harness.h"
 #include "ui/model_renderer.h"
 #include <cairo/cairo.h>
-#include <cassert>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -16,74 +15,63 @@ constexpr int Size = ModelRenderer::Size;
 void state_checks() {
     TouchpadGlow glow;
     std::array<float, 3> left{-.5f, .5f, 0}, right{.5f, -.5f, 0};
+    constexpr auto left_pad = TouchpadGlow::masks[0], right_pad = TouchpadGlow::masks[1];
+    constexpr auto both = left_pad | right_pad;
     double now = 10;
     auto update = [&](uint32_t buttons, double elapsed = .01, bool visible = true) {
         now += elapsed;
         glow.update(buttons, left, right, now, now, visible);
     };
     update(0);
-    assert(glow.contacts[0][2] == 0 && glow.contacts[1][2] == 0);
-    update(TouchpadGlow::masks[0]);
-    assert(glow.contacts[0][0] == -.5f && glow.contacts[0][1] == .5f);
-    assert(glow.contacts[0][2] > 0 && glow.contacts[0][2] < 1 && glow.contacts[1][2] == 0);
-    update(TouchpadGlow::masks[0], .03);
-    assert(glow.contacts[0][2] == 1);
-    update(TouchpadGlow::masks[0] | TouchpadGlow::masks[1], .04);
-    assert(glow.contacts[0][2] == 1 && glow.contacts[1][2] == 1);
-    assert(glow.contacts[1][0] == .5f && glow.contacts[1][1] == -.5f);
+    CHECK(glow.contacts[0][2] == 0 && glow.contacts[1][2] == 0);
+    update(left_pad);
+    CHECK(glow.contacts[0][0] == -.5f && glow.contacts[0][1] == .5f);
+    CHECK(glow.contacts[0][2] > 0 && glow.contacts[0][2] < 1 && glow.contacts[1][2] == 0);
+    update(left_pad, .03);
+    CHECK(glow.contacts[0][2] == 1);
+    update(both, .04);
+    CHECK(glow.contacts[0][2] == 1 && glow.contacts[1][2] == 1);
+    CHECK(glow.contacts[1][0] == .5f && glow.contacts[1][1] == -.5f);
     for (int i = 0; i < 10; ++i) {
         left[0] = -.5f + (i % 2 ? .002f : -.002f);
-        update(TouchpadGlow::masks[0] | TouchpadGlow::masks[1]);
-        assert(glow.contacts[0][0] == -.5f);
+        update(both);
+        CHECK(glow.contacts[0][0] == -.5f);
     }
     left[0] = .5f;
-    update(TouchpadGlow::masks[0] | TouchpadGlow::masks[1]);
-    assert(glow.contacts[0][0] > -.5f && glow.contacts[0][0] < .5f);
-    assert(glow.contacts[1][0] == .5f);
+    update(both);
+    CHECK(glow.contacts[0][0] > -.5f && glow.contacts[0][0] < .5f);
+    CHECK(glow.contacts[1][0] == .5f);
     const auto last = glow.contacts[0];
-    update(TouchpadGlow::masks[1], .04);
-    assert(glow.contacts[0][2] > 0 && glow.contacts[0][2] < 1);
-    assert(glow.contacts[0][0] == last[0] && glow.contacts[0][1] == last[1]);
-    update(TouchpadGlow::masks[1], .04);
-    assert(glow.contacts[0][2] < 1e-5f && glow.contacts[1][2] == 1);
+    update(right_pad, .04);
+    CHECK(glow.contacts[0][2] > 0 && glow.contacts[0][2] < 1);
+    CHECK(glow.contacts[0][0] == last[0] && glow.contacts[0][1] == last[1]);
+    update(right_pad, .04);
+    CHECK(glow.contacts[0][2] < 1e-5f && glow.contacts[1][2] == 1);
     left[0] = -.8f;
-    update(TouchpadGlow::masks[0] | TouchpadGlow::masks[1]);
-    assert(glow.contacts[0][0] == -.8f);
+    update(both);
+    CHECK(glow.contacts[0][0] == -.8f);
     update(0, .01, false);
-    assert(glow.contacts == decltype(glow.contacts){});
-    update(TouchpadGlow::masks[0]);
-    glow.update(TouchpadGlow::masks[0], left, right, now, now + .151, true);
-    assert(glow.contacts == decltype(glow.contacts){});
-    update(TouchpadGlow::masks[0]);
-    glow.update(TouchpadGlow::masks[0], left, right, now + .03, now, true);
-    assert(glow.contacts == decltype(glow.contacts){});
-    glow.update(TouchpadGlow::masks[0], left, right, now, std::numeric_limits<double>::quiet_NaN(),
-                true);
-    update(TouchpadGlow::masks[0]);
-    assert(std::isfinite(glow.contacts[0][2]) && glow.contacts[0][2] > 0);
+    CHECK(glow.contacts == decltype(glow.contacts){});
+    for (const auto &[sample_offset, clock_offset] : {std::pair{0., .151}, {.03, 0.}}) {
+        update(left_pad);
+        glow.update(left_pad, left, right, now + sample_offset, now + clock_offset, true);
+        CHECK(glow.contacts == decltype(glow.contacts){});
+    }
+    glow.update(left_pad, left, right, now, std::numeric_limits<double>::quiet_NaN(), true);
+    update(left_pad);
+    CHECK(std::isfinite(glow.contacts[0][2]) && glow.contacts[0][2] > 0);
 }
 
 ct::Matrix projection() {
-    auto result = ct::identity();
-    result[0] = 2 / .19f;
-    result[5] = 2 / .14f;
-    result[10] = -2 / .9f;
-    result[14] = -1.1f / .9f;
-    return result;
+    return {2 / .19f, 0, 0, 0, 0, 2 / .14f, 0, 0, 0, 0, -2 / .9f, 0, 0, 0, -1.1f / .9f, 1};
 }
 ct::Matrix model() {
-    auto result = ct::identity();
-    result[5] = result[10] = 0;
-    result[6] = 1;
-    result[9] = -1;
-    result[13] = .05f;
-    result[14] = -.5f;
-    return result;
+    return {1, 0, 0, 0, 0, 0, 1, 0, 0, -1, 0, 0, 0, .05f, -.5f, 1};
 }
 Pixels pixels() {
     Pixels result(Size * Size * 4);
     glReadPixels(0, 0, Size, Size, GL_RGBA, GL_UNSIGNED_BYTE, result.data());
-    assert(glGetError() == GL_NO_ERROR);
+    CHECK(glGetError() == GL_NO_ERROR);
     return result;
 }
 Pixels render(ModelRenderer &gpu) {
@@ -107,10 +95,10 @@ void save(const Pixels &image, const std::filesystem::path &path) {
         }
     auto *surface = cairo_image_surface_create_for_data(
         reinterpret_cast<unsigned char *>(argb.data()), CAIRO_FORMAT_ARGB32, Size, Size, Size * 4);
-    assert(cairo_surface_status(surface) == CAIRO_STATUS_SUCCESS);
+    CHECK(cairo_surface_status(surface) == CAIRO_STATUS_SUCCESS);
     const auto status = cairo_surface_write_to_png(surface, path.c_str());
     cairo_surface_destroy(surface);
-    assert(status == CAIRO_STATUS_SUCCESS);
+    CHECK(status == CAIRO_STATUS_SUCCESS);
 }
 Pixels mask(ModelRenderer &gpu) {
     const char *vertex = R"(#version 330 core
@@ -131,7 +119,7 @@ Pixels mask(ModelRenderer &gpu) {
     glLinkProgram(program);
     GLint linked = 0;
     glGetProgramiv(program, GL_LINK_STATUS, &linked);
-    assert(linked);
+    CHECK(linked);
     glDeleteShader(vs);
     glDeleteShader(fs);
     glBindFramebuffer(GL_FRAMEBUFFER, gpu.framebuffer);
@@ -151,17 +139,17 @@ std::array<double, 2> check_spot(const Pixels &baseline, const Pixels &image, co
     for (int row = 0; row < Size; ++row)
         for (int column = 0; column < Size; ++column) {
             const size_t at = (row * Size + column) * 4;
-            assert(image[at + 3] == baseline[at + 3]);
+            CHECK(image[at + 3] == baseline[at + 3]);
             if (std::equal(image.begin() + at, image.begin() + at + 4, baseline.begin() + at))
                 continue;
-            assert(regions[at + side] == 255);
+            CHECK(regions[at + side] == 255);
             const int blue = int(image[at + 2]) - baseline[at + 2];
-            assert(blue >= 0 && blue >= int(image[at]) - baseline[at]);
+            CHECK(blue >= 0 && blue >= int(image[at]) - baseline[at]);
             weight += blue;
             x += (column + .5) * blue;
             y += (row + .5) * blue;
         }
-    assert(weight > 100);
+    CHECK(weight > 100);
     return {x / weight, y / weight};
 }
 void contact(ModelRenderer &gpu, uint32_t buttons, float x = 0, float y = 0) {
@@ -179,45 +167,30 @@ void asset_checks(const std::vector<ct::ui::Vertex> &vertices, const std::string
     std::array<unsigned, 3> counts{};
     for (size_t i = 0; i < vertices.size(); ++i) {
         const auto &vertex = model_vertices[i];
-        assert(std::equal(vertex.position, vertex.position + 3, vertices[i].position));
-        assert(std::equal(vertex.normal, vertex.normal + 3, vertices[i].normal));
-        assert(vertex.part < animation.poses.size());
-        assert(vertex.touchpad <= 2);
+        CHECK(std::equal(vertex.position, vertex.position + 3, vertices[i].position));
+        CHECK(std::equal(vertex.normal, vertex.normal + 3, vertices[i].normal));
+        CHECK(vertex.part < animation.poses.size());
+        CHECK(vertex.touchpad <= 2);
         ++counts[size_t(vertex.touchpad)];
         if (vertex.touchpad)
-            assert(vertex.part == 0 &&
-                   (vertex.touchpad == 1 ? vertex.position[0] < 0 : vertex.position[0] > 0));
+            CHECK(vertex.part == 0 &&
+                  (vertex.touchpad == 1 ? vertex.position[0] < 0 : vertex.position[0] > 0));
     }
-    assert(counts[0] && counts[1] == 6813 * 3 && counts[2] == 7208 * 3);
-    for (const auto mode : {0, 1, 2, 3, 4, 5, 6}) {
-        std::string invalid = asset;
-        if (mode == 0)
-            invalid[7] = '2';
-        if (mode == 1)
-            invalid.back() = 22;
-        if (mode == 2)
-            invalid.resize(invalid.size() - 1);
-        if (mode == 3)
-            invalid += 'x';
-        constexpr size_t mapping_offset = 8 + 4 + 8 + 12 + 14 * 16 + 4 * 12;
-        if (mode == 4) {
-            const float nonfinite = std::numeric_limits<float>::quiet_NaN();
-            std::memcpy(invalid.data() + mapping_offset, &nonfinite, sizeof(nonfinite));
-        }
-        if (mode == 5)
-            std::memset(invalid.data() + mapping_offset + 8, 0, 8);
-        if (mode == 6)
-            for (size_t i = mapping_offset + 12 * sizeof(float); i < invalid.size(); ++i)
-                if (invalid[i] == 20)
-                    invalid[i] = 0;
+    CHECK(counts[0] && counts[1] == 6813 * 3 && counts[2] == 7208 * 3);
+    constexpr size_t mapping = 8 + 4 + 8 + 12 + 14 * 16 + 4 * 12;
+    const auto nonfinite = std::numeric_limits<float>::quiet_NaN();
+    std::string wrong_version = asset, bad_part = asset, bad_float = asset, bad_axes = asset;
+    wrong_version[7] = '2';
+    bad_part.back() = 22;
+    std::memcpy(bad_float.data() + mapping, &nonfinite, sizeof(nonfinite));
+    std::memset(bad_axes.data() + mapping + 8, 0, 8);
+    auto missing_region = asset;
+    std::replace(missing_region.begin() + mapping + 12 * sizeof(float), missing_region.end(), 20,
+                 0);
+    for (const auto &invalid : {wrong_version, bad_part, asset.substr(0, asset.size() - 1),
+                                asset + 'x', bad_float, bad_axes, missing_region}) {
         std::istringstream malformed(invalid);
-        bool rejected = false;
-        try {
-            animation.load(malformed, model_vertices, hash);
-        } catch (const std::runtime_error &) {
-            rejected = true;
-        }
-        assert(rejected);
+        CHECK_THROWS(std::runtime_error, animation.load(malformed, model_vertices, hash));
     }
 }
 } // namespace
@@ -236,8 +209,8 @@ TEST(touchpad_glow, behavior) {
     const auto surface = ct::ui::read_surface(appearance, vertices, source_hash);
     gpu.buttons.load(input, vertices, source_hash);
     const auto indexed = ct::ui::index_mesh(vertices);
-    assert(indexed.vertices.size() < 31500 && indexed.vertices.size() > 31000 &&
-           indexed.indices.size() == vertices.size());
+    CHECK(indexed.vertices.size() < 31500 && indexed.vertices.size() > 31000 &&
+          indexed.indices.size() == vertices.size());
     gpu.initialize(indexed, false, &surface);
     const auto baseline = render(gpu);
     const auto regions = mask(gpu);
@@ -255,8 +228,8 @@ TEST(touchpad_glow, behavior) {
                     ct::transform(ct::multiply(projection(), model()),
                                   {mapping[0] + point[0] * mapping[2] + point[1] * mapping[4], 0,
                                    mapping[1] + point[0] * mapping[3] + point[1] * mapping[5]});
-                assert(std::abs(centroid[0] - (location[0] + 1) * Size / 2) < 8);
-                assert(std::abs(centroid[1] - (location[1] + 1) * Size / 2) < 8);
+                CHECK(std::abs(centroid[0] - (location[0] + 1) * Size / 2) < 8);
+                CHECK(std::abs(centroid[1] - (location[1] + 1) * Size / 2) < 8);
             }
             if (point == std::array<float, 2>{0, 0})
                 save(image, output / (side ? "right-touch.png" : "left-touch.png"));
@@ -268,20 +241,20 @@ TEST(touchpad_glow, behavior) {
     size_t changed[2]{};
     for (size_t at = 0; at < both.size(); at += 4)
         if (!std::equal(both.begin() + at, both.begin() + at + 4, baseline.begin() + at)) {
-            assert(regions[at] == 255 || regions[at + 1] == 255);
+            CHECK(regions[at] == 255 || regions[at + 1] == 255);
             ++changed[regions[at] == 255 ? 0 : 1];
         }
-    assert(changed[0] > 100 && changed[1] > 100);
+    CHECK(changed[0] > 100 && changed[1] > 100);
     contact(gpu, TouchpadGlow::masks[0] | TouchpadGlow::masks[1], .6f, .6f);
     if (write_previews())
         save(render(gpu), output / "moved-touch.png");
     const std::array<float, 3> position{};
     for (const double time : {1.08, 1.12, 1.16})
         gpu.touchpads.update(0, position, position, time, time, true);
-    assert(render(gpu) == baseline);
+    CHECK(render(gpu) == baseline);
     contact(gpu, TouchpadGlow::masks[0]);
     gpu.touchpads.update(0, position, position, 1.04, 1.20, true);
-    assert(render(gpu) == baseline);
+    CHECK(render(gpu) == baseline);
     glUseProgram(gpu.program);
     glUniform1i(glGetUniformLocation(gpu.program, "has_appearance"), false);
     const auto untextured = render(gpu);

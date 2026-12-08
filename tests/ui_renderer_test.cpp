@@ -73,7 +73,7 @@ TEST(ui_renderer, behavior) {
     const auto &library = fake.path;
     auto &state = fake.state();
     size_t before = 0;
-    for (unsigned cycle = 0; cycle < 2; ++cycle) {
+    for (const bool quit_via_close : {false, true}) {
         state.reset();
         state.head_valid = true;
         {
@@ -92,7 +92,7 @@ TEST(ui_renderer, behavior) {
                                                {-.2f, .3f},
                                                {-.4f, .3f, 0},
                                                {.5f, -.25f, 0}});
-            presentation.send(ct::ui::KeyboardTyping{bool(cycle % 2)});
+            presentation.send(ct::ui::KeyboardTyping{quit_via_close});
             presentation.send(ct::ui::Feedback{true, "realign", "View + Menu", now, .5});
             ct::ui::BodyPose pose;
             pose.optical_time = pose.orientation_time = pose.position_time = now;
@@ -104,7 +104,7 @@ TEST(ui_renderer, behavior) {
                 while (presentation.running() && std::chrono::steady_clock::now() < deadline) {
                     if (state.overlays_shown) {
                         rendered = true;
-                        if (cycle % 2)
+                        if (quit_via_close)
                             presentation.close();
                         else
                             presentation.send(ct::ui::Operation::Quit);
@@ -129,7 +129,7 @@ TEST(ui_renderer, behavior) {
         }
         assert(state.initialized == 1 && state.shutdown == 1 &&
                state.overlays_created == state.overlays_destroyed);
-        if (!cycle)
+        if (!quit_via_close)
             before = ct::test::fd_count();
         else
             assert(ct::test::fd_count() == before);
@@ -139,14 +139,9 @@ TEST(ui_renderer, behavior) {
         ct::Runtime runtime(true, library);
         ct::ui::Presentation presentation;
         state.overlay_failure = true;
-        bool rejected = false;
-        try {
-            ct::ui::Renderer renderer(runtime, presentation, root);
-        } catch (const std::exception &) {
-            rejected = true;
-        }
+        CHECK_THROWS(std::exception, ct::ui::Renderer(runtime, presentation, root));
         state.overlay_failure = false;
-        assert(rejected && state.overlays_created == state.overlays_destroyed && !state.shutdown);
+        CHECK(state.overlays_created == state.overlays_destroyed && !state.shutdown);
     }
     state.head_valid = false;
     assert(state.shutdown == 1);
@@ -216,9 +211,9 @@ TEST(ui_renderer, defers_hidden_repaints_and_updates_spinner_texture) {
     overlay.keyboard_visible = true;
     for (double t : {11.10, 11.11, 11.16})
         pointer.keyboard_state({}, t);
-    assert(observations.size() == 2 && observations[0].visible && observations[1].visible);
+    CHECK(observations.size() == 2 && observations[0].visible && observations[1].visible);
     overlay.keyboard_visible = false;
-    pointer.keyboard_state({}, 11.22);
-    pointer.keyboard_state({}, 11.30);
-    assert(observations.size() == 3 && !observations.back().visible);
+    for (double t : {11.22, 11.30})
+        pointer.keyboard_state({}, t);
+    CHECK(observations.size() == 3 && !observations.back().visible);
 }

@@ -2,6 +2,7 @@
 #include "controller/sensor_clock.h"
 #include "tracking/orientation.h"
 #include <limits>
+#include <tuple>
 
 using namespace ct;
 
@@ -12,12 +13,13 @@ TEST(sensor_clock, wraps_and_rejects_bad_samples_before_mutating) {
         CHECK(!clock.add(32, 1.02, modulus));
         CHECK(!clock.add(32, 1.03, modulus));
         CHECK_EQ(clock.elapsed, 64u);
-        CHECK_THROWS(std::invalid_argument, clock.add(16, 1.03, modulus));
-        CHECK_THROWS(std::invalid_argument, clock.add(modulus, 1.04, modulus));
-        CHECK_THROWS(std::invalid_argument, clock.add(40, 1.02, modulus));
-        CHECK_THROWS(std::invalid_argument, clock.add(40, 2.03, modulus));
-        CHECK_THROWS(std::invalid_argument,
-                     clock.add(40, 1.04, modulus ^ ((1ull << 21) | (1ull << 32))));
+        const auto changed_modulus = modulus ^ ((1ull << 21) | (1ull << 32));
+        const std::tuple<uint64_t, double, uint64_t> invalid[] = {
+            {16, 1.03, modulus}, {modulus, 1.04, modulus},    {40, 1.02, modulus},
+            {40, 2.03, modulus}, {40, 1.04, changed_modulus},
+        };
+        for (const auto &[tick, received, wrap] : invalid)
+            CHECK_THROWS(std::invalid_argument, clock.add(tick, received, wrap));
         CHECK(!clock.add(40, 1.04, modulus));
         CHECK_EQ(clock.elapsed, 72u);
         CHECK_EQ(clock.size(), 3u);
@@ -89,9 +91,9 @@ TEST(tracking_math, quaternion_order_pose_roundtrips_and_validation) {
     const double s = std::sqrt(.5);
     const Quaternion identity{1, 0, 0, 0}, x{s, s, 0, 0}, y{s, 0, s, 0};
     const Vector3 forward{0, 0, -1}, lifted{0, 1, 0};
-    CHECK_NEAR(distance(rotate(x, forward), lifted), 0, 1e-12);
-    CHECK_NEAR(distance(rotate(multiply(x, y), forward), {-1, 0, 0}), 0, 1e-12);
-    CHECK_NEAR(distance(rotate(multiply(y, x), forward), lifted), 0, 1e-12);
+    for (const auto &[rotation, expected] :
+         {std::pair{x, lifted}, {multiply(x, y), {-1, 0, 0}}, {multiply(y, x), lifted}})
+        CHECK_NEAR(distance(rotate(rotation, forward), expected), 0, 1e-12);
     CHECK_EQ(integrate(identity, {}, .01), identity);
     CHECK_NEAR(dot(integrate(identity, {50, 0, 0}, .02), {std::cos(.5), std::sin(.5), 0, 0}), 1,
                1e-12);

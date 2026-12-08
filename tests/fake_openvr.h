@@ -77,6 +77,10 @@ class Library {
         return {};                                                                                 \
     }
 
+#define DEVICE_PROPERTY(name, type)                                                                \
+    VR_STUB(type, Get##name##TrackedDeviceProperty, TrackedDeviceIndex_t, ETrackedDeviceProperty,  \
+            ETrackedPropertyError *)
+
 struct System : IVRSystem {
     State &state;
     explicit System(State &state = local_state) : state(state) {}
@@ -86,11 +90,9 @@ struct System : IVRSystem {
     VR_STUB(bool, ComputeDistortion, EVREye, float, float, DistortionCoordinates_t *)
     VR_STUB(bool, ComputeDistortionSet, EVREye, EVRDistortionChannel, bool, uint32_t,
             const DistortionCoordinate_t *, DistortionCoordinate_t *)
-    HmdMatrix34_t GetEyeToHeadTransform(EVREye eEye) override {
-        HmdMatrix34_t pose{};
-        for (int i = 0; i < 3; ++i)
-            pose.m[i][i] = 1;
-        pose.m[0][3] = eEye == Eye_Left ? -.0325f : .0325f;
+    HmdMatrix34_t GetEyeToHeadTransform(EVREye eye) override {
+        auto pose = System::GetRawZeroPoseToStandingAbsoluteTrackingPose();
+        pose.m[0][3] = eye == Eye_Left ? -.0325f : .0325f;
         return pose;
     }
     VR_STUB(bool, GetTimeSinceLastVsync, float *, uint64_t *)
@@ -99,94 +101,83 @@ struct System : IVRSystem {
     void GetOutputDevice(uint64_t *, ETextureType, VkInstance_T *) override {}
     VR_STUB(bool, IsDisplayOnDesktop)
     VR_STUB(bool, SetDisplayVisibility, bool)
-    void GetDeviceToAbsoluteTrackingPose(ETrackingUniverseOrigin eOrigin,
-                                         float fPredictedSecondsToPhotonsFromNow,
-                                         VR_ARRAY_COUNT(unTrackedDevicePoseArrayCount)
-                                             TrackedDevicePose_t *pTrackedDevicePoseArray,
-                                         uint32_t unTrackedDevicePoseArrayCount) override {
+    void GetDeviceToAbsoluteTrackingPose(ETrackingUniverseOrigin, float, TrackedDevicePose_t *poses,
+                                         uint32_t count) override {
         ++state.pose_calls;
-        std::memset(pTrackedDevicePoseArray, 0,
-                    sizeof(*pTrackedDevicePoseArray) * unTrackedDevicePoseArrayCount);
-        if (state.head_valid && unTrackedDevicePoseArrayCount) {
-            auto &pose = pTrackedDevicePoseArray[0];
-            pose.bDeviceIsConnected = pose.bPoseIsValid = true;
-            pose.eTrackingResult = TrackingResult_Running_OK;
-            for (int i = 0; i < 3; ++i)
-                pose.mDeviceToAbsoluteTracking.m[i][i] = 1;
+        std::memset(poses, 0, sizeof(*poses) * count);
+        if (state.head_valid && count) {
+            poses[0].bDeviceIsConnected = poses[0].bPoseIsValid = true;
+            poses[0].eTrackingResult = TrackingResult_Running_OK;
+            poses[0].mDeviceToAbsoluteTracking =
+                System::GetRawZeroPoseToStandingAbsoluteTrackingPose();
         }
     }
     VR_STUB(HmdMatrix34_t, GetSeatedZeroPoseToStandingAbsoluteTrackingPose)
     HmdMatrix34_t GetRawZeroPoseToStandingAbsoluteTrackingPose() override {
-        HmdMatrix34_t pose{};
-        for (int i = 0; i < 3; ++i)
-            pose.m[i][i] = 1;
-        return pose;
+        return {{{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}}};
     }
     VR_STUB(uint32_t, GetSortedTrackedDeviceIndicesOfClass, ETrackedDeviceClass,
-            vr::TrackedDeviceIndex_t *, uint32_t, vr::TrackedDeviceIndex_t)
-    VR_STUB(EDeviceActivityLevel, GetTrackedDeviceActivityLevel, vr::TrackedDeviceIndex_t)
+            TrackedDeviceIndex_t *, uint32_t, TrackedDeviceIndex_t)
+    VR_STUB(EDeviceActivityLevel, GetTrackedDeviceActivityLevel, TrackedDeviceIndex_t)
     void ApplyTransform(TrackedDevicePose_t *, const TrackedDevicePose_t *,
                         const HmdMatrix34_t *) override {}
-    VR_STUB(vr::TrackedDeviceIndex_t, GetTrackedDeviceIndexForControllerRole,
-            vr::ETrackedControllerRole)
-    VR_STUB(vr::ETrackedControllerRole, GetControllerRoleForTrackedDeviceIndex,
-            vr::TrackedDeviceIndex_t)
-    VR_STUB(ETrackedDeviceClass, GetTrackedDeviceClass, vr::TrackedDeviceIndex_t)
-    VR_STUB(bool, IsTrackedDeviceConnected, vr::TrackedDeviceIndex_t)
-    VR_STUB(bool, GetBoolTrackedDeviceProperty, vr::TrackedDeviceIndex_t, ETrackedDeviceProperty,
-            ETrackedPropertyError *)
-    VR_STUB(float, GetFloatTrackedDeviceProperty, vr::TrackedDeviceIndex_t, ETrackedDeviceProperty,
-            ETrackedPropertyError *)
-    VR_STUB(int32_t, GetInt32TrackedDeviceProperty, vr::TrackedDeviceIndex_t,
-            ETrackedDeviceProperty, ETrackedPropertyError *)
-    VR_STUB(uint64_t, GetUint64TrackedDeviceProperty, vr::TrackedDeviceIndex_t,
-            ETrackedDeviceProperty, ETrackedPropertyError *)
-    VR_STUB(HmdMatrix34_t, GetMatrix34TrackedDeviceProperty, vr::TrackedDeviceIndex_t,
-            ETrackedDeviceProperty, ETrackedPropertyError *)
-    VR_STUB(uint32_t, GetArrayTrackedDeviceProperty, vr::TrackedDeviceIndex_t,
-            ETrackedDeviceProperty, PropertyTypeTag_t, void *, uint32_t, ETrackedPropertyError *)
-    VR_STUB(uint32_t, GetStringTrackedDeviceProperty, vr::TrackedDeviceIndex_t,
-            ETrackedDeviceProperty, char *, uint32_t, ETrackedPropertyError *)
+    VR_STUB(TrackedDeviceIndex_t, GetTrackedDeviceIndexForControllerRole, ETrackedControllerRole)
+    VR_STUB(ETrackedControllerRole, GetControllerRoleForTrackedDeviceIndex, TrackedDeviceIndex_t)
+    VR_STUB(ETrackedDeviceClass, GetTrackedDeviceClass, TrackedDeviceIndex_t)
+    VR_STUB(bool, IsTrackedDeviceConnected, TrackedDeviceIndex_t)
+    DEVICE_PROPERTY(Bool, bool)
+    DEVICE_PROPERTY(Float, float)
+    DEVICE_PROPERTY(Int32, int32_t)
+    DEVICE_PROPERTY(Uint64, uint64_t)
+    DEVICE_PROPERTY(Matrix34, HmdMatrix34_t)
+    VR_STUB(uint32_t, GetArrayTrackedDeviceProperty, TrackedDeviceIndex_t, ETrackedDeviceProperty,
+            PropertyTypeTag_t, void *, uint32_t, ETrackedPropertyError *)
+    VR_STUB(uint32_t, GetStringTrackedDeviceProperty, TrackedDeviceIndex_t, ETrackedDeviceProperty,
+            char *, uint32_t, ETrackedPropertyError *)
     VR_STUB(const char *, GetPropErrorNameFromEnum, ETrackedPropertyError)
     VR_STUB(bool, PollNextEvent, VREvent_t *, uint32_t)
     VR_STUB(bool, PollNextEventWithPose, ETrackingUniverseOrigin, VREvent_t *, uint32_t,
-            vr::TrackedDevicePose_t *)
-    VR_STUB(bool, PollNextEventWithPoseAndOverlays, vr::ETrackingUniverseOrigin, VREvent_t *,
-            uint32_t, TrackedDevicePose_t *, VROverlayHandle_t *)
+            TrackedDevicePose_t *)
+    VR_STUB(bool, PollNextEventWithPoseAndOverlays, ETrackingUniverseOrigin, VREvent_t *, uint32_t,
+            TrackedDevicePose_t *, VROverlayHandle_t *)
     VR_STUB(const char *, GetEventTypeNameFromEnum, EVREventType)
     VR_STUB(HiddenAreaMesh_t, GetHiddenAreaMesh, EVREye, EHiddenAreaMeshType)
     VR_STUB(bool, GetEyeTrackedFoveationCenter, HmdVector2_t *, HmdVector2_t *)
     VR_STUB(bool, GetEyeTrackedFoveationCenterForProjection, const HmdMatrix44_t *, HmdVector2_t *)
-    VR_STUB(bool, GetControllerState, vr::TrackedDeviceIndex_t, vr::VRControllerState_t *, uint32_t)
-    VR_STUB(bool, GetControllerStateWithPose, ETrackingUniverseOrigin, vr::TrackedDeviceIndex_t,
-            vr::VRControllerState_t *, uint32_t, TrackedDevicePose_t *)
-    void TriggerHapticPulse(vr::TrackedDeviceIndex_t, uint32_t, unsigned short) override {}
+    VR_STUB(bool, GetControllerState, TrackedDeviceIndex_t, VRControllerState_t *, uint32_t)
+    VR_STUB(bool, GetControllerStateWithPose, ETrackingUniverseOrigin, TrackedDeviceIndex_t,
+            VRControllerState_t *, uint32_t, TrackedDevicePose_t *)
+    void TriggerHapticPulse(TrackedDeviceIndex_t, uint32_t, unsigned short) override {}
     VR_STUB(const char *, GetButtonIdNameFromEnum, EVRButtonId)
     VR_STUB(const char *, GetControllerAxisTypeNameFromEnum, EVRControllerAxisType)
     VR_STUB(bool, IsInputAvailable)
     VR_STUB(bool, IsSteamVRDrawingControllers)
     VR_STUB(bool, ShouldApplicationPause)
     VR_STUB(bool, ShouldApplicationReduceRenderingWork)
-    VR_STUB(vr::EVRFirmwareError, PerformFirmwareUpdate, vr::TrackedDeviceIndex_t)
+    VR_STUB(EVRFirmwareError, PerformFirmwareUpdate, TrackedDeviceIndex_t)
     void AcknowledgeQuit_Exiting() override {}
     VR_STUB(uint32_t, GetAppContainerFilePaths, char *, uint32_t)
     VR_STUB(const char *, GetRuntimeVersion)
-    VR_STUB(vr::EVRInitError, SetSDKVersion, uint32_t, uint32_t, uint32_t)
+    VR_STUB(EVRInitError, SetSDKVersion, uint32_t, uint32_t, uint32_t)
 };
+#undef DEVICE_PROPERTY
+
+#define APP_STUB(...) VR_STUB(EVRApplicationError, __VA_ARGS__)
+
 struct Applications : IVRApplications {
     State &state;
     explicit Applications(State &state = local_state) : state(state) {}
-    VR_STUB(EVRApplicationError, AddApplicationManifest, const char *, bool)
-    VR_STUB(EVRApplicationError, RemoveApplicationManifest, const char *)
+    APP_STUB(AddApplicationManifest, const char *, bool)
+    APP_STUB(RemoveApplicationManifest, const char *)
     VR_STUB(bool, IsApplicationInstalled, const char *)
     VR_STUB(uint32_t, GetApplicationCount)
-    VR_STUB(EVRApplicationError, GetApplicationKeyByIndex, uint32_t, char *, uint32_t)
-    VR_STUB(EVRApplicationError, GetApplicationKeyByProcessId, uint32_t, char *, uint32_t)
-    VR_STUB(EVRApplicationError, LaunchApplication, const char *)
-    VR_STUB(EVRApplicationError, LaunchTemplateApplication, const char *, const char *,
-            const AppOverrideKeys_t *, uint32_t)
-    VR_STUB(vr::EVRApplicationError, LaunchApplicationFromMimeType, const char *, const char *)
-    VR_STUB(EVRApplicationError, LaunchDashboardOverlay, const char *)
+    APP_STUB(GetApplicationKeyByIndex, uint32_t, char *, uint32_t)
+    APP_STUB(GetApplicationKeyByProcessId, uint32_t, char *, uint32_t)
+    APP_STUB(LaunchApplication, const char *)
+    APP_STUB(LaunchTemplateApplication, const char *, const char *, const AppOverrideKeys_t *,
+             uint32_t)
+    APP_STUB(LaunchApplicationFromMimeType, const char *, const char *)
+    APP_STUB(LaunchDashboardOverlay, const char *)
     VR_STUB(bool, CancelApplicationLaunch, const char *)
     EVRApplicationError IdentifyApplication(uint32_t unProcessId, const char *pchAppKey) override {
         if (unProcessId != uint32_t(getpid()) ||
@@ -203,31 +194,38 @@ struct Applications : IVRApplications {
             EVRApplicationError *)
     VR_STUB(uint64_t, GetApplicationPropertyUint64, const char *, EVRApplicationProperty,
             EVRApplicationError *)
-    EVRApplicationError SetApplicationAutoLaunch(const char *pchAppKey, bool bAutoLaunch) override {
+    EVRApplicationError SetApplicationAutoLaunch(const char *, bool enabled) override {
         ++state.startup_calls;
         if (state.startup_failure)
             return VRApplicationError_UnknownApplication;
-        state.startup_enabled = bAutoLaunch;
+        state.startup_enabled = enabled;
         return VRApplicationError_None;
     }
-    bool GetApplicationAutoLaunch(const char *pchAppKey) override {
+    bool GetApplicationAutoLaunch(const char *) override {
         return state.startup_enabled;
     }
-    VR_STUB(EVRApplicationError, SetDefaultApplicationForMimeType, const char *, const char *)
+    APP_STUB(SetDefaultApplicationForMimeType, const char *, const char *)
     VR_STUB(bool, GetDefaultApplicationForMimeType, const char *, char *, uint32_t)
     VR_STUB(bool, GetApplicationSupportedMimeTypes, const char *, char *, uint32_t)
     VR_STUB(uint32_t, GetApplicationsThatSupportMimeType, const char *, char *, uint32_t)
     VR_STUB(uint32_t, GetApplicationLaunchArguments, uint32_t, char *, uint32_t)
-    VR_STUB(EVRApplicationError, GetStartingApplication, char *, uint32_t)
+    APP_STUB(GetStartingApplication, char *, uint32_t)
     VR_STUB(EVRSceneApplicationState, GetSceneApplicationState)
-    VR_STUB(EVRApplicationError, PerformApplicationPrelaunchCheck, const char *)
+    APP_STUB(PerformApplicationPrelaunchCheck, const char *)
     VR_STUB(const char *, GetSceneApplicationStateNameFromEnum, EVRSceneApplicationState)
-    VR_STUB(EVRApplicationError, LaunchInternalProcess, const char *, const char *, const char *)
-    VR_STUB(EVRApplicationError, RegisterSubprocess, uint32_t)
+    APP_STUB(LaunchInternalProcess, const char *, const char *, const char *)
+    APP_STUB(RegisterSubprocess, uint32_t)
     uint32_t GetCurrentSceneProcessId() override {
         return state.scene ? 42 : 0;
     }
 };
+#undef APP_STUB
+
+#define OVERLAY_STUB(name, ...) VR_STUB(EVROverlayError, name, VROverlayHandle_t, __VA_ARGS__)
+#define OVERLAY_PROPERTY(name, type)                                                               \
+    OVERLAY_STUB(SetOverlay##name, type)                                                           \
+    OVERLAY_STUB(GetOverlay##name, type *)
+
 struct Overlay : IVROverlay {
     State &state;
     explicit Overlay(State &state = local_state) : state(state) {}
@@ -240,7 +238,7 @@ struct Overlay : IVROverlay {
         }
         return VROverlayError_UnknownOverlay;
     }
-    EVROverlayError CreateOverlay(const char *pchOverlayKey, const char *pchOverlayName,
+    EVROverlayError CreateOverlay(const char *, const char *,
                                   VROverlayHandle_t *pOverlayHandle) override {
         if (state.overlay_failure)
             return VROverlayError_RequestFailed;
@@ -248,116 +246,94 @@ struct Overlay : IVROverlay {
         ++state.overlays_created;
         return VROverlayError_None;
     }
-    VR_STUB(EVROverlayError, CreateSubviewOverlay, VROverlayHandle_t, const char *, const char *,
-            VROverlayHandle_t *)
-    EVROverlayError DestroyOverlay(VROverlayHandle_t ulOverlayHandle) override {
+    OVERLAY_STUB(CreateSubviewOverlay, const char *, const char *, VROverlayHandle_t *)
+    EVROverlayError DestroyOverlay(VROverlayHandle_t) override {
         ++state.overlays_destroyed;
         return VROverlayError_None;
     }
     VR_STUB(uint32_t, GetOverlayKey, VROverlayHandle_t, char *, uint32_t, EVROverlayError *)
     VR_STUB(uint32_t, GetOverlayName, VROverlayHandle_t, char *, uint32_t, EVROverlayError *)
-    VR_STUB(EVROverlayError, SetOverlayName, VROverlayHandle_t, const char *)
-    VR_STUB(EVROverlayError, GetOverlayImageData, VROverlayHandle_t, void *, uint32_t, uint32_t *,
-            uint32_t *)
+    OVERLAY_STUB(SetOverlayName, const char *)
+    OVERLAY_STUB(GetOverlayImageData, void *, uint32_t, uint32_t *, uint32_t *)
     VR_STUB(const char *, GetOverlayErrorNameFromEnum, EVROverlayError)
-    VR_STUB(EVROverlayError, SetOverlayRenderingPid, VROverlayHandle_t, uint32_t)
+    OVERLAY_STUB(SetOverlayRenderingPid, uint32_t)
     VR_STUB(uint32_t, GetOverlayRenderingPid, VROverlayHandle_t)
-    VR_STUB(EVROverlayError, SetOverlayFlag, VROverlayHandle_t, VROverlayFlags, bool)
-    VR_STUB(EVROverlayError, GetOverlayFlag, VROverlayHandle_t, VROverlayFlags, bool *)
-    VR_STUB(EVROverlayError, GetOverlayFlags, VROverlayHandle_t, uint32_t *)
-    VR_STUB(EVROverlayError, SetOverlayColor, VROverlayHandle_t, float, float, float)
-    VR_STUB(EVROverlayError, GetOverlayColor, VROverlayHandle_t, float *, float *, float *)
-    VR_STUB(EVROverlayError, SetOverlayAlpha, VROverlayHandle_t, float)
-    VR_STUB(EVROverlayError, GetOverlayAlpha, VROverlayHandle_t, float *)
-    VR_STUB(EVROverlayError, SetOverlayTexelAspect, VROverlayHandle_t, float)
-    VR_STUB(EVROverlayError, GetOverlayTexelAspect, VROverlayHandle_t, float *)
-    VR_STUB(EVROverlayError, SetOverlaySortOrder, VROverlayHandle_t, uint32_t)
-    VR_STUB(EVROverlayError, GetOverlaySortOrder, VROverlayHandle_t, uint32_t *)
+    OVERLAY_STUB(SetOverlayFlag, VROverlayFlags, bool)
+    OVERLAY_STUB(GetOverlayFlag, VROverlayFlags, bool *)
+    OVERLAY_STUB(GetOverlayFlags, uint32_t *)
+    OVERLAY_STUB(SetOverlayColor, float, float, float)
+    OVERLAY_STUB(GetOverlayColor, float *, float *, float *)
+    OVERLAY_PROPERTY(Alpha, float)
+    OVERLAY_PROPERTY(TexelAspect, float)
+    OVERLAY_PROPERTY(SortOrder, uint32_t)
     EVROverlayError SetOverlayWidthInMeters(VROverlayHandle_t ulOverlayHandle,
                                             float fWidthInMeters) override {
         state.overlay_widths.at(ulOverlayHandle) = fWidthInMeters;
         return VROverlayError_None;
     }
-    VR_STUB(EVROverlayError, GetOverlayWidthInMeters, VROverlayHandle_t, float *)
-    VR_STUB(EVROverlayError, SetOverlayCurvature, VROverlayHandle_t, float)
-    VR_STUB(EVROverlayError, GetOverlayCurvature, VROverlayHandle_t, float *)
-    VR_STUB(EVROverlayError, SetOverlayPreCurvePitch, VROverlayHandle_t, float)
-    VR_STUB(EVROverlayError, GetOverlayPreCurvePitch, VROverlayHandle_t, float *)
-    VR_STUB(EVROverlayError, SetOverlayTextureColorSpace, VROverlayHandle_t, EColorSpace)
-    VR_STUB(EVROverlayError, GetOverlayTextureColorSpace, VROverlayHandle_t, EColorSpace *)
-    VR_STUB(EVROverlayError, SetOverlayTextureBounds, VROverlayHandle_t, const VRTextureBounds_t *)
-    VR_STUB(EVROverlayError, GetOverlayTextureBounds, VROverlayHandle_t, VRTextureBounds_t *)
-    VR_STUB(EVROverlayError, GetOverlayTransformType, VROverlayHandle_t, VROverlayTransformType *)
-    VR_STUB(EVROverlayError, SetOverlayTransformAbsolute, VROverlayHandle_t,
-            ETrackingUniverseOrigin, const HmdMatrix34_t *)
-    VR_STUB(EVROverlayError, GetOverlayTransformAbsolute, VROverlayHandle_t,
-            ETrackingUniverseOrigin *, HmdMatrix34_t *)
-    VR_STUB(EVROverlayError, SetOverlayTransformTrackedDeviceRelative, VROverlayHandle_t,
-            TrackedDeviceIndex_t, const HmdMatrix34_t *)
-    VR_STUB(EVROverlayError, GetOverlayTransformTrackedDeviceRelative, VROverlayHandle_t,
-            TrackedDeviceIndex_t *, HmdMatrix34_t *)
-    VR_STUB(EVROverlayError, SetOverlayTransformTrackedDeviceComponent, VROverlayHandle_t,
-            TrackedDeviceIndex_t, const char *)
-    VR_STUB(EVROverlayError, GetOverlayTransformTrackedDeviceComponent, VROverlayHandle_t,
-            TrackedDeviceIndex_t *, char *, uint32_t)
-    VR_STUB(EVROverlayError, SetOverlayTransformCursor, VROverlayHandle_t, const HmdVector2_t *)
-    VR_STUB(vr::EVROverlayError, GetOverlayTransformCursor, VROverlayHandle_t, HmdVector2_t *)
-    VR_STUB(vr::EVROverlayError, SetOverlayTransformProjection, VROverlayHandle_t,
-            ETrackingUniverseOrigin, const HmdMatrix34_t *, const VROverlayProjection_t *,
-            vr::EVREye)
-    VR_STUB(EVROverlayError, SetSubviewPosition, VROverlayHandle_t, float, float)
-    EVROverlayError ShowOverlay(VROverlayHandle_t ulOverlayHandle) override {
+    OVERLAY_STUB(GetOverlayWidthInMeters, float *)
+    OVERLAY_PROPERTY(Curvature, float)
+    OVERLAY_PROPERTY(PreCurvePitch, float)
+    OVERLAY_PROPERTY(TextureColorSpace, EColorSpace)
+    OVERLAY_STUB(SetOverlayTextureBounds, const VRTextureBounds_t *)
+    OVERLAY_STUB(GetOverlayTextureBounds, VRTextureBounds_t *)
+    OVERLAY_STUB(GetOverlayTransformType, VROverlayTransformType *)
+    OVERLAY_STUB(SetOverlayTransformAbsolute, ETrackingUniverseOrigin, const HmdMatrix34_t *)
+    OVERLAY_STUB(GetOverlayTransformAbsolute, ETrackingUniverseOrigin *, HmdMatrix34_t *)
+    OVERLAY_STUB(SetOverlayTransformTrackedDeviceRelative, TrackedDeviceIndex_t,
+                 const HmdMatrix34_t *)
+    OVERLAY_STUB(GetOverlayTransformTrackedDeviceRelative, TrackedDeviceIndex_t *, HmdMatrix34_t *)
+    OVERLAY_STUB(SetOverlayTransformTrackedDeviceComponent, TrackedDeviceIndex_t, const char *)
+    OVERLAY_STUB(GetOverlayTransformTrackedDeviceComponent, TrackedDeviceIndex_t *, char *,
+                 uint32_t)
+    OVERLAY_STUB(SetOverlayTransformCursor, const HmdVector2_t *)
+    OVERLAY_STUB(GetOverlayTransformCursor, HmdVector2_t *)
+    OVERLAY_STUB(SetOverlayTransformProjection, ETrackingUniverseOrigin, const HmdMatrix34_t *,
+                 const VROverlayProjection_t *, vr::EVREye)
+    OVERLAY_STUB(SetSubviewPosition, float, float)
+    EVROverlayError ShowOverlay(VROverlayHandle_t) override {
         ++state.overlays_shown;
         return VROverlayError_None;
     }
     VR_STUB(EVROverlayError, HideOverlay, VROverlayHandle_t)
     VR_STUB(bool, IsOverlayVisible, VROverlayHandle_t)
-    EVROverlayError GetTransformForOverlayCoordinates(VROverlayHandle_t ulOverlayHandle,
-                                                      ETrackingUniverseOrigin eTrackingOrigin,
-                                                      HmdVector2_t coordinatesInOverlay,
-                                                      HmdMatrix34_t *pmatTransform) override {
-        *pmatTransform = {};
-        for (int i = 0; i < 3; ++i)
-            pmatTransform->m[i][i] = 1;
-        pmatTransform->m[1][3] =
-            coordinatesInOverlay.v[1] * state.overlay_widths.at(ulOverlayHandle);
+    EVROverlayError GetTransformForOverlayCoordinates(VROverlayHandle_t overlay,
+                                                      ETrackingUniverseOrigin, HmdVector2_t point,
+                                                      HmdMatrix34_t *out) override {
+        *out = {
+            {{1, 0, 0, 0}, {0, 1, 0, point.v[1] * state.overlay_widths.at(overlay)}, {0, 0, 1, 0}}};
         return VROverlayError_None;
     }
     VR_STUB(EVROverlayError, WaitFrameSync, uint32_t)
     VR_STUB(bool, PollNextOverlayEvent, VROverlayHandle_t, VREvent_t *, uint32_t)
-    VR_STUB(EVROverlayError, GetOverlayInputMethod, VROverlayHandle_t, VROverlayInputMethod *)
-    VR_STUB(EVROverlayError, SetOverlayInputMethod, VROverlayHandle_t, VROverlayInputMethod)
-    VR_STUB(EVROverlayError, GetOverlayMouseScale, VROverlayHandle_t, HmdVector2_t *)
-    VR_STUB(EVROverlayError, SetOverlayMouseScale, VROverlayHandle_t, const HmdVector2_t *)
+    OVERLAY_PROPERTY(InputMethod, VROverlayInputMethod)
+    OVERLAY_STUB(GetOverlayMouseScale, HmdVector2_t *)
+    OVERLAY_STUB(SetOverlayMouseScale, const HmdVector2_t *)
     VR_STUB(bool, ComputeOverlayIntersection, VROverlayHandle_t,
             const VROverlayIntersectionParams_t *, VROverlayIntersectionResults_t *)
     VR_STUB(bool, IsHoverTargetOverlay, VROverlayHandle_t)
-    VR_STUB(EVROverlayError, SetOverlayIntersectionMask, VROverlayHandle_t,
-            VROverlayIntersectionMaskPrimitive_t *, uint32_t, uint32_t)
-    VR_STUB(EVROverlayError, TriggerLaserMouseHapticVibration, VROverlayHandle_t, float, float,
-            float)
-    VR_STUB(EVROverlayError, SetOverlayCursor, VROverlayHandle_t, VROverlayHandle_t)
-    VR_STUB(EVROverlayError, SetOverlayCursorPositionOverride, VROverlayHandle_t,
-            const HmdVector2_t *)
+    OVERLAY_STUB(SetOverlayIntersectionMask, VROverlayIntersectionMaskPrimitive_t *, uint32_t,
+                 uint32_t)
+    OVERLAY_STUB(TriggerLaserMouseHapticVibration, float, float, float)
+    OVERLAY_STUB(SetOverlayCursor, VROverlayHandle_t)
+    OVERLAY_STUB(SetOverlayCursorPositionOverride, const HmdVector2_t *)
     VR_STUB(EVROverlayError, ClearOverlayCursorPositionOverride, VROverlayHandle_t)
-    EVROverlayError SetOverlayTexture(VROverlayHandle_t ulOverlayHandle,
-                                      const Texture_t *pTexture) override {
+    EVROverlayError SetOverlayTexture(VROverlayHandle_t, const Texture_t *) override {
         ++state.textures_submitted;
         return VROverlayError_None;
     }
     VR_STUB(EVROverlayError, ClearOverlayTexture, VROverlayHandle_t)
-    VR_STUB(EVROverlayError, SetOverlayRaw, VROverlayHandle_t, void *, uint32_t, uint32_t, uint32_t)
-    VR_STUB(EVROverlayError, SetOverlayFromFile, VROverlayHandle_t, const char *)
-    VR_STUB(EVROverlayError, GetOverlayTexture, VROverlayHandle_t, void **, void *, uint32_t *,
-            uint32_t *, uint32_t *, ETextureType *, EColorSpace *, VRTextureBounds_t *)
-    VR_STUB(EVROverlayError, ReleaseNativeOverlayHandle, VROverlayHandle_t, void *)
-    EVROverlayError GetOverlayTextureSize(VROverlayHandle_t ulOverlayHandle, uint32_t *pWidth,
+    OVERLAY_STUB(SetOverlayRaw, void *, uint32_t, uint32_t, uint32_t)
+    OVERLAY_STUB(SetOverlayFromFile, const char *)
+    OVERLAY_STUB(GetOverlayTexture, void **, void *, uint32_t *, uint32_t *, uint32_t *,
+                 ETextureType *, EColorSpace *, VRTextureBounds_t *)
+    OVERLAY_STUB(ReleaseNativeOverlayHandle, void *)
+    EVROverlayError GetOverlayTextureSize(VROverlayHandle_t, uint32_t *pWidth,
                                           uint32_t *pHeight) override {
         *pWidth = *pHeight = 128;
         return VROverlayError_None;
     }
-    EVROverlayError CreateDashboardOverlay(const char *pchOverlayKey,
-                                           const char *pchOverlayFriendlyName,
+    EVROverlayError CreateDashboardOverlay(const char *, const char *,
                                            VROverlayHandle_t *pMainHandle,
                                            VROverlayHandle_t *pThumbnailHandle) override {
         *pMainHandle = ++state.next_overlay;
@@ -367,8 +343,8 @@ struct Overlay : IVROverlay {
     }
     VR_STUB(bool, IsDashboardVisible)
     VR_STUB(bool, IsActiveDashboardOverlay, VROverlayHandle_t)
-    VR_STUB(EVROverlayError, SetDashboardOverlaySceneProcess, VROverlayHandle_t, uint32_t)
-    VR_STUB(EVROverlayError, GetDashboardOverlaySceneProcess, VROverlayHandle_t, uint32_t *)
+    OVERLAY_STUB(SetDashboardOverlaySceneProcess, uint32_t)
+    OVERLAY_STUB(GetDashboardOverlaySceneProcess, uint32_t *)
     void ShowDashboard(const char *) override {}
     VR_STUB(vr::TrackedDeviceIndex_t, GetPrimaryDashboardDevice)
     VR_STUB(EVROverlayError, ShowKeyboard, EGamepadTextInputMode, EGamepadTextInputLineMode,
@@ -386,9 +362,7 @@ struct Overlay : IVROverlay {
             *pchDescription || unCharMax != 1024 || *pchExistingText || uUserValue)
             return VROverlayError_InvalidParameter;
         ++state.keyboard_shown;
-        if (state.keyboard_failure)
-            return VROverlayError_RequestFailed;
-        return {};
+        return state.keyboard_failure ? VROverlayError_RequestFailed : VROverlayError_None;
     }
     VR_STUB(uint32_t, GetKeyboardText, char *, uint32_t)
     void HideKeyboard() override {}
@@ -404,5 +378,7 @@ struct Overlay : IVROverlay {
     void CloseMessageOverlay() override {}
 };
 
+#undef OVERLAY_PROPERTY
+#undef OVERLAY_STUB
 #undef VR_STUB
 } // namespace ct_test

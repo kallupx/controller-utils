@@ -1,9 +1,16 @@
 #pragma once
 #include "../driver/tracked_input.h"
+#include <algorithm>
 #include <cassert>
 #include <cstring>
 #include <map>
 #include <vector>
+
+#define UNEXPECTED_INPUT_CALL(result, name, ...)                                                   \
+    result name(__VA_ARGS__) override {                                                            \
+        assert(false);                                                                             \
+        return result();                                                                           \
+    }
 
 struct Properties final : vr::IVRProperties {
     struct Value {
@@ -110,36 +117,20 @@ struct Input final : vr::IVRDriverInput {
         tip = *value;
         return vr::VRInputError_None;
     }
-    vr::EVRInputError CreateHapticComponent(uint64_t, const char *, uint64_t *) override {
-        assert(false);
-        return vr::VRInputError_None;
-    }
-    vr::EVRInputError CreateSkeletonComponent(uint64_t, const char *, const char *, const char *,
-                                              vr::EVRSkeletalTrackingLevel,
-                                              const vr::VRBoneTransform_t *, uint32_t,
-                                              uint64_t *) override {
-        assert(false);
-        return vr::VRInputError_None;
-    }
-    vr::EVRInputError UpdateSkeletonComponent(uint64_t, vr::EVRSkeletalMotionRange,
-                                              const vr::VRBoneTransform_t *, uint32_t) override {
-        assert(false);
-        return vr::VRInputError_None;
-    }
-    vr::EVRInputError CreateEyeTrackingComponent(uint64_t, const char *, uint64_t *) override {
-        assert(false);
-        return vr::VRInputError_None;
-    }
-    vr::EVRInputError UpdateEyeTrackingComponent(uint64_t, const vr::VREyeTrackingData_t *,
-                                                 double) override {
-        assert(false);
-        return vr::VRInputError_None;
-    }
+    UNEXPECTED_INPUT_CALL(vr::EVRInputError, CreateHapticComponent, uint64_t, const char *,
+                          uint64_t *)
+    UNEXPECTED_INPUT_CALL(vr::EVRInputError, CreateSkeletonComponent, uint64_t, const char *,
+                          const char *, const char *, vr::EVRSkeletalTrackingLevel,
+                          const vr::VRBoneTransform_t *, uint32_t, uint64_t *)
+    UNEXPECTED_INPUT_CALL(vr::EVRInputError, UpdateSkeletonComponent, uint64_t,
+                          vr::EVRSkeletalMotionRange, const vr::VRBoneTransform_t *, uint32_t)
+    UNEXPECTED_INPUT_CALL(vr::EVRInputError, CreateEyeTrackingComponent, uint64_t, const char *,
+                          uint64_t *)
+    UNEXPECTED_INPUT_CALL(vr::EVRInputError, UpdateEyeTrackingComponent, uint64_t,
+                          const vr::VREyeTrackingData_t *, double)
     bool released() const {
-        for (auto &value : values)
-            if (value.second != 0)
-                return false;
-        return true;
+        return std::all_of(values.begin(), values.end(),
+                           [](const auto &entry) { return entry.second == 0; });
     }
 };
 
@@ -166,35 +157,23 @@ struct Host final : vr::IVRServerDriverHost {
         assert(count == vr::k_unMaxTrackedDeviceCount);
         std::copy(poses, poses + count, output);
     }
-    void VsyncEvent(double) override {
-        assert(false);
-    }
-    void VendorSpecificEvent(uint32_t, vr::EVREventType, const vr::VREvent_Data_t &,
-                             double) override {
-        assert(false);
-    }
+    UNEXPECTED_INPUT_CALL(void, VsyncEvent, double)
+    UNEXPECTED_INPUT_CALL(void, VendorSpecificEvent, uint32_t, vr::EVREventType,
+                          const vr::VREvent_Data_t &, double)
     bool IsExiting() override {
         return false;
     }
     bool PollNextEvent(vr::VREvent_t *, uint32_t) override {
         return false;
     }
-    void RequestRestart(const char *, const char *, const char *, const char *) override {
-        assert(false);
-    }
-    uint32_t GetFrameTimings(vr::Compositor_FrameTiming *, uint32_t) override {
-        assert(false);
-        return 0;
-    }
-    void SetDisplayEyeToHead(uint32_t, const vr::HmdMatrix34_t &,
-                             const vr::HmdMatrix34_t &) override {
-        assert(false);
-    }
-    void SetDisplayProjectionRaw(uint32_t, const vr::HmdRect2_t &,
-                                 const vr::HmdRect2_t &) override {
-        assert(false);
-    }
-    void SetRecommendedRenderTargetSize(uint32_t, uint32_t, uint32_t) override {
-        assert(false);
-    }
+    UNEXPECTED_INPUT_CALL(void, RequestRestart, const char *, const char *, const char *,
+                          const char *)
+    UNEXPECTED_INPUT_CALL(uint32_t, GetFrameTimings, vr::Compositor_FrameTiming *, uint32_t)
+    UNEXPECTED_INPUT_CALL(void, SetDisplayEyeToHead, uint32_t, const vr::HmdMatrix34_t &,
+                          const vr::HmdMatrix34_t &)
+    UNEXPECTED_INPUT_CALL(void, SetDisplayProjectionRaw, uint32_t, const vr::HmdRect2_t &,
+                          const vr::HmdRect2_t &)
+    UNEXPECTED_INPUT_CALL(void, SetRecommendedRenderTargetSize, uint32_t, uint32_t, uint32_t)
 };
+
+#undef UNEXPECTED_INPUT_CALL
