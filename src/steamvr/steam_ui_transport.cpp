@@ -60,7 +60,7 @@ std::string websocket_target(json_object *targets, uint16_t port) {
 json::Value evaluation_result(json_object *message, uint64_t expected) {
     const auto id = json::find(message, "id");
     if (!json_object_is_type(id, json_type_int) || json_object_get_int64(id) < 0 ||
-        json::unsigned_integer(id) != expected)
+        uint64_t(json_object_get_int64(id)) != expected)
         return {};
     if (json::find(message, "error"))
         throw std::runtime_error("Steam rejected the input filter");

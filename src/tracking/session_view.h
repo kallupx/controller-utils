@@ -1,15 +1,12 @@
 #pragma once
 #include "app/settings.h"
 #include "steamvr/codec.h"
-#include "platform/json.h"
+#include "ui/messages.h"
 #include "acquisition.h"
 #include <memory>
 #include <stdexcept>
 
 namespace ct {
-json::Value tracking_feedback(double now, const std::string &state, const std::string &message,
-                              std::optional<double> progress = std::nullopt);
-
 struct TrackingInputState {
     std::optional<std::string> error;
     std::string keyboard_health = "off";
@@ -41,7 +38,7 @@ class TrackingSessionView {
     virtual std::optional<BodyPoseMessage> step(const std::vector<ControllerInput> &reports) = 0;
     virtual void acquire() = 0;
     virtual void recenter() = 0;
-    virtual json::Value presentation() = 0;
+    virtual std::optional<ui::Feedback> presentation() = 0;
     virtual void close() = 0;
 };
 

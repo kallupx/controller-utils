@@ -386,33 +386,31 @@ std::optional<BodyPoseMessage> OpticalSession::step(const std::vector<Controller
     last_rendered_fix = result->time;
     return result;
 }
-json::Value OpticalSession::presentation() {
+std::optional<ui::Feedback> OpticalSession::presentation() {
     const double now = raw_time();
     if (now - last_presentation < .05)
-        return {};
+        return std::nullopt;
     last_presentation = now;
     if (bound_input && bound_input->restart)
-        return tracking_feedback(now, "restart",
-                                 bound_input->restart_on_release
-                                     ? "Hold, then release to restart tracking."
-                                     : "Keep holding to restart tracking.",
-                                 bound_input->restart);
+        return ui::Feedback{true, "restart",
+                            bound_input->restart_on_release
+                                ? "Hold, then release to restart tracking."
+                                : "Keep holding to restart tracking.",
+                            now, *bound_input->restart};
     if (bound_input && bound_input->realign)
-        return tracking_feedback(now, "realign",
-                                 "Point the gamepad where you are looking. Hold, then release.",
-                                 bound_input->realign);
+        return ui::Feedback{true, "realign",
+                            "Point the gamepad where you are looking. Hold, then release.", now,
+                            *bound_input->realign};
     if (lit && guide.started)
-        return tracking_feedback(now, "palm",
-                                 "Restarting tracking. Hold the gamepad normally where the "
-                                 "cameras can see it.");
+        return ui::Feedback{true, "palm",
+                            "Restarting tracking. Hold the gamepad normally where the "
+                            "cameras can see it.",
+                            now};
     if (!fix && !resume.showing(now, last_imu, alignment))
-        return tracking_feedback(now, lit && !resume.pending() ? "palm" : "connecting", status);
+        return ui::Feedback{true, lit && !resume.pending() ? "palm" : "connecting", status, now};
     if (guide.completed && now - *guide.completed < 2)
-        return tracking_feedback(now, "ready", "Gamepad aligned.", 1);
-    json::Value feedback(json_object_new_object());
-    json::set(feedback.get(), "op", "tracking_feedback");
-    json::set(feedback.get(), "active", false);
-    return feedback;
+        return ui::Feedback{true, "ready", "Gamepad aligned.", now, 1.};
+    return ui::Feedback{false, {}, {}};
 }
 void OpticalSession::close() {
     if (closed)

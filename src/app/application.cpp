@@ -507,12 +507,8 @@ void Application::step(bool awake, bool connected, const std::vector<ControllerI
             tracking_problem_.reset();
             if (pose)
                 host_.send(ui::body_pose(*pose));
-            if (auto presentation = session_->presentation()) {
-                auto feedback = ui::command(presentation.get());
-                if (!feedback || !std::holds_alternative<ui::Feedback>(*feedback))
-                    throw std::runtime_error("Unsupported tracking presentation");
+            if (auto feedback = session_->presentation())
                 host_.send(std::move(*feedback));
-            }
             status_ = session_->status;
         }
     } catch (const std::exception &error) {

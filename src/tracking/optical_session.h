@@ -58,7 +58,7 @@ class OpticalSession final : public TrackingSessionView {
     std::optional<BodyPoseMessage> step(const std::vector<ControllerInput> &reports) override;
     void acquire() override;
     void recenter() override;
-    json::Value presentation() override;
+    std::optional<ui::Feedback> presentation() override;
     void close() override;
 };
 } // namespace ct

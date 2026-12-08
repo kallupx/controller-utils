@@ -48,8 +48,8 @@ struct FakeHost : ApplicationHost {
         void recenter() override {
             ++host.recenters;
         }
-        json::Value presentation() override {
-            return {};
+        std::optional<ui::Feedback> presentation() override {
+            return std::nullopt;
         }
         void close() override {
             ++host.closes;

@@ -155,12 +155,23 @@ void SteamUiClient::run() {
                         next = clock_() + .20;
                         continue;
                     }
+                    bool reused = bool(connection);
                     if (!connection)
                         connection = connect_();
                     if (!connection)
                         throw std::runtime_error("Steam UI connection is unavailable");
                     if (keyboard) {
-                        auto result = connection->renew({serial_, owner_, false, true, true});
+                        json::Value result;
+                        try {
+                            result = connection->renew({serial_, owner_, false, true, true});
+                        } catch (const std::exception &) {
+                            if (!reused)
+                                throw;
+                            connection = connect_();
+                            if (!connection)
+                                throw std::runtime_error("Steam UI connection is unavailable");
+                            result = connection->renew({serial_, owner_, false, true, true});
+                        }
                         publish(confirmation(result.get(), serial_, clock_()));
                         continue;
                     }

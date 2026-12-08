@@ -457,7 +457,7 @@ TEST(optical_session, acquisition_input_and_resume) {
     for (int i = 0; i < 240; ++i)
         assert(recovery_step());
     const auto ready = session.presentation();
-    assert(ct::json::string(ct::json::field(ready.get(), "state")) == "restart");
+    assert(ready && ready->state == "restart");
     assert(before_heading && camera->restarts == 0);
     report.report.buttons = 0;
     const auto aligned = recovery_step();
@@ -548,7 +548,8 @@ TEST(optical_session, acquisition_input_and_resume) {
         assert(camera->guided == expect_preview);
         if (preview) {
             assert(preview->time == anchor.pose.time && preview->position == anchor.pose.position);
-            assert(!ct::json::boolean(ct::json::field(waking.presentation().get(), "active")));
+            const auto feedback = waking.presentation();
+            assert(feedback && !feedback->active);
         }
         if (picked_up) {
             report.report.angular_velocity[1] = 1;
