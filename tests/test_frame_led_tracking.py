@@ -1,5 +1,6 @@
 import itertools
 import unittest
+from unittest.mock import patch
 
 try:
     import numpy as np
@@ -66,6 +67,14 @@ class FrameLedTrackingTest(unittest.TestCase):
                 np.testing.assert_allclose(p, self.p, atol=1e-6)
                 self.assertEqual(set(keys), set(support))
 
+    def test_only_distinct_multicamera_sets_use_the_general_solver(self):
+        keys = tuple(self.cams)
+        with patch.object(np.linalg, "solve", wraps=np.linalg.solve) as solve:
+            self.assertIsNotNone(self.track({k: self.pixels[k] for k in keys[:2]}))
+            solve.assert_not_called()
+            self.assertIsNotNone(self.track(self.pixels))
+            self.assertEqual(solve.call_count, 3)
+
     def test_one_outlier_and_loss(self):
         t = self.make()
         bad = dict(self.pixels, upper_right=[[5, 12]])
@@ -92,6 +101,70 @@ class FrameLedTrackingTest(unittest.TestCase):
         im[200, 215:217] = [180, 240]
         (center,) = centroids(im)
         np.testing.assert_allclose(center, [215 + 240 / 420, 200])
+        padded = np.zeros((220, 256), dtype=np.uint8)
+        padded[:, :230] = im
+        np.testing.assert_array_equal(centroids(padded[:, :230]), [center])
+
+    def test_roi_first_then_full_frame_fallback(self):
+        from tools import frame_led_tracking as led
+
+        images = {}
+        for key, camera in self.cams.items():
+            camera.shape = (720, 960)
+            camera.center = np.array([480, 360])
+            camera.focal = np.array([400, 400])
+            images[key] = np.full(camera.shape, 24, dtype=np.uint8)
+            x, y = np.rint(camera.project(self.p)).astype(int)
+            images[key][y, x] = 220
+        tracker = self.make()
+        for i in range(5):
+            tracker.update(1 + i * 0.03, dict.fromkeys(self.cams, []), False)
+        scanned = []
+
+        def find(image, *args, **kwargs):
+            scanned.append(image.shape)
+            return led_centroids(image, *args, **kwargs)
+
+        led_centroids = led.centroids
+        with patch.object(led, "centroids", side_effect=find):
+            for i in range(3):
+                fix = tracker.update(2 + i * 0.03, None, True, self.p, images)
+            self.assertEqual(scanned, [(321, 321)] * 12)
+            np.testing.assert_allclose(fix[0], self.p, atol=0.005)
+            scanned.clear()
+            displaced = self.p + [0.55, 0, 0]
+            fix = tracker.update(2.09, None, True, displaced, images)
+            self.assertEqual(scanned.count((720, 960)), 4)
+            self.assertTrue(any(28 < width <= 321 for _, width in scanned))
+            np.testing.assert_allclose(fix[0], self.p, atol=0.005)
+            scanned.clear()
+            fix = tracker.update(2.12, None, True, self.p + [2, 0, -0.42], images)
+            self.assertEqual(scanned, [(720, 960)] * 4)
+            np.testing.assert_allclose(fix[0], self.p, atol=0.005)
+
+    def test_newton_matches_bisection(self):
+        from tools.frame_led_tracking import directions
+
+        camera = self.cams["slam_left"]
+        radius = np.linspace(0, 2.2, 1200)
+        pixels = np.column_stack([radius, np.zeros_like(radius)]) * camera.focal + camera.center
+        for coefficients in ([0.05, -0.004, 0, 0], [0.22, 0.03, 0.01, 0.005], [-0.12, 0.004, 0, 0]):
+            with self.subTest(coefficients=coefficients):
+                camera.distortion = np.array(coefficients)
+                a, b, c, d = coefficients
+                lo, hi = np.zeros_like(radius), np.full_like(radius, np.pi / 2)
+                for _ in range(24):
+                    mid = (lo + hi) / 2
+                    t = mid**2
+                    below = mid * (1 + t * (a + t * (b + t * (c + t * d)))) < radius
+                    lo = np.where(below, mid, lo)
+                    hi = np.where(below, hi, mid)
+                expected = (lo + hi) / 2
+                rays = directions(camera, pixels)
+                valid = expected < np.pi / 2 - 1e-6
+                np.testing.assert_array_equal(np.isfinite(rays).all(axis=1), valid)
+                angle = np.arctan2(np.linalg.norm(rays[valid, :2], axis=1), rays[valid, 2])
+                self.assertLess(np.max(np.abs(angle - expected[valid])), 1e-7)
 
     def test_dim_led_after_camera_pair_changes(self):
         tracker = self.make()

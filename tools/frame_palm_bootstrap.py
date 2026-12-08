@@ -27,7 +27,7 @@ class FramePalmModel:
     def __call__(self, images):
         if images.shape != (2, 128, 128) or images.dtype != np.uint8:
             raise ValueError("Expected two 128 by 128 grayscale palm crops")
-        self.process.stdin.write(images.tobytes())
+        self.process.stdin.write(memoryview(np.ascontiguousarray(images)))
         self.process.stdin.flush()
         size = 4 * 2 * 23 * 3 * 4
         data = self.process.stdout.read(size)
@@ -38,6 +38,8 @@ class FramePalmModel:
     def __exit__(self, exc_type, exc, traceback):
         try:
             self.process.stdin.close()
+        except BrokenPipeError:
+            pass
         finally:
             self.process.stdout.close()
             try:
@@ -45,6 +47,9 @@ class FramePalmModel:
             except subprocess.TimeoutExpired:
                 self.process.kill()
                 self.process.wait()
+
+    def interrupt(self):
+        self.process.kill()
 
 
 def unit(vector):
@@ -58,12 +63,12 @@ def sample_gray(image, x, y):
     """Bilinear interpolation with neutral padding outside the camera image."""
     rows, cols = image.shape
     valid = (x >= 0) & (x < cols - 1) & (y >= 0) & (y < rows - 1)
-    x = np.clip(x, 0, cols - 2)
-    y = np.clip(y, 0, rows - 2)
+    x = np.clip(np.asarray(x, dtype=np.float32), 0, cols - 2)
+    y = np.clip(np.asarray(y, dtype=np.float32), 0, rows - 2)
     ix = x.astype(int)
     iy = y.astype(int)
-    dx = x - ix
-    dy = y - iy
+    dx = x - ix.astype(np.float32)
+    dy = y - iy.astype(np.float32)
     top = image[iy, ix] * (1 - dx) + image[iy, ix + 1] * dx
     bottom = image[iy + 1, ix] * (1 - dx) + image[iy + 1, ix + 1] * dx
     return np.where(valid, top * (1 - dy) + bottom * dy, 127).round().astype(np.uint8)
@@ -97,14 +102,27 @@ class Camera:
             raise ValueError("Invalid camera calibration")
 
     def project(self, points):
-        rays = (points - self.origin) @ self.axes.T
+        points = np.asarray(points)
+        dtype = np.result_type(points.dtype, np.float32)
+        rays = (points - self.origin.astype(dtype, copy=False)) @ self.axes.T.astype(
+            dtype, copy=False
+        )
         radius = np.linalg.norm(rays[..., :2], axis=-1)
         angle = np.arctan2(radius, rays[..., 2])
         t = angle * angle
-        a, b, c, d = self.distortion
+        a, b, c, d = self.distortion.astype(dtype, copy=False)
         factor = angle * (1 + t * (a + t * (b + t * (c + t * d))))
         xy = rays[..., :2] * (factor / np.maximum(radius, 1e-12))[..., None]
-        return xy * self.focal + self.center
+        return xy * self.focal.astype(dtype, copy=False) + self.center.astype(dtype, copy=False)
+
+
+def head_transform(calibration):
+    head = np.asarray(calibration["head_from_cal"]).reshape(3, 4)
+    if not np.isfinite(head).all() or not np.allclose(
+        head[:, :3] @ head[:, :3].T, np.eye(3), atol=1e-4
+    ):
+        raise ValueError("Invalid headset calibration")
+    return head
 
 
 @dataclass
@@ -122,11 +140,7 @@ class PalmBootstrap:
         by_name = {v["sourceCamera"]: v for v in calibration["cameras"].values()}
         self.cameras = [Camera(by_name[k]) for k in ("slam_left", "slam_right")]
         self.origins = np.stack([camera.origin for camera in self.cameras])
-        self.head = np.asarray(calibration["head_from_cal"]).reshape(3, 4)
-        if not np.isfinite(self.head).all() or not np.allclose(
-            self.head[:, :3] @ self.head[:, :3].T, np.eye(3), atol=1e-4
-        ):
-            raise ValueError("Invalid headset calibration")
+        self.head = head_transform(calibration)
         self.infer = infer
         self.previous = None
         self.streak = 0
@@ -212,8 +226,13 @@ class PalmBootstrap:
             return None
         right = unit(right)
         basis = np.stack([right, np.cross(forward, right)]) @ self.head[:, :3]
-        axis = (np.arange(320) - 159.5) / 512
-        plane = led + axis[None, :, None] * basis[0] + axis[:, None, None] * basis[1]
+        axis = (np.arange(320, dtype=np.float32) - 159.5) / 512
+        horizontal, vertical = basis.astype(np.float32)
+        plane = (
+            led.astype(np.float32)
+            + axis[None, :, None] * horizontal
+            + axis[:, None, None] * vertical
+        )
         patches = []
         for camera, im in zip(self.cameras, images, strict=True):
             if im.shape != camera.shape or im.dtype != np.uint8:

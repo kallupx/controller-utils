@@ -1,6 +1,7 @@
 #include "platform/linux/resource.h"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <cstdarg>
 #include <cstdio>
@@ -34,6 +35,21 @@ Ioctl ioctl_next() {
     static auto next = reinterpret_cast<Ioctl>(dlsym(RTLD_NEXT, "ioctl"));
     return next;
 }
+using Close = int (*)(int);
+Close close_next() {
+    static auto next = reinterpret_cast<Close>(dlsym(RTLD_NEXT, "close"));
+    return next;
+}
+
+thread_local bool inside_hook = false;
+struct HookCall {
+    HookCall() {
+        inside_hook = true;
+    }
+    ~HookCall() {
+        inside_hook = false;
+    }
+};
 
 constexpr auto Capture = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
 constexpr unsigned MinBuffers = 8;
@@ -43,6 +59,8 @@ constexpr size_t FrontViews = 2;
 constexpr size_t ViewCount = 4;
 constexpr unsigned FrontMask = (1U << FrontViews) - 1;
 constexpr unsigned AllMask = (1U << ViewCount) - 1;
+constexpr size_t CacheSize = 64;
+constexpr size_t MetadataSize = sizeof(uint64_t);
 
 // The front pair defines an exposure. An upper view must fit the same 1 ms window.
 constexpr unsigned synchronized_views(std::array<double, ViewCount> sof, unsigned required) {
@@ -124,28 +142,66 @@ static_assert(UpperLeft.format("msm_vfe2_video0") == V4L2_PIX_FMT_GREY &&
               UpperRight.format("msm_vfe3_video0") == V4L2_PIX_FMT_GREY &&
               !UpperLeft.format("msm_vfe3_video0") && !UpperRight.format("msm_vfe4_video0"));
 
+struct Metadata {
+    std::atomic<int> fd{-1};
+    ino_t inode = 0;
+    dev_t device = 0;
+    void *bytes = MAP_FAILED;
+
+    void reset() {
+        if (bytes != MAP_FAILED)
+            munmap(bytes, MetadataSize);
+        bytes = MAP_FAILED;
+        fd.store(-1, std::memory_order_relaxed);
+    }
+
+    ~Metadata() {
+        reset();
+    }
+};
+
 struct Camera {
     const char *name;
     CameraRoute route;
     unsigned width, height;
     size_t dma_size;
     std::string serial;
-    int device = -1;
+    std::atomic<int> device{-1};
     double last_sof = 0;
     std::optional<LumaPlane> isp_luma = std::nullopt;
     uint32_t stride = 0;
+    std::array<Metadata, VIDEO_MAX_FRAME> metadata{};
+    size_t next_metadata = 0;
+    std::mutex stream{};
+    uint64_t generation = 0;
 };
 
 struct Backing {
-    FileDescriptor file;
+    std::shared_ptr<FileDescriptor> file;
     ino_t inode;
+    dev_t device;
+    ino_t file_inode;
+    dev_t file_device;
     uint64_t offset;
 };
 
-struct View {
-    FileDescriptor file, dma;
+struct BufferKey {
+    dev_t device = 0;
     ino_t inode = 0;
     uint64_t offset = 0;
+    size_t size = 0;
+    bool operator==(const BufferKey &other) const {
+        return device == other.device && inode == other.inode && offset == other.offset &&
+               size == other.size;
+    }
+};
+
+struct View {
+    std::shared_ptr<FileDescriptor> file;
+    FileDescriptor dma;
+    ino_t inode = 0;
+    dev_t dma_device = 0;
+    BufferKey key;
     uint32_t stride = 0;
     double sof = 0, time = 0;
     int device = -1;
@@ -168,18 +224,43 @@ bool sync_read(int dma, uint64_t phase) {
     return result == 0;
 }
 
-double sof_time(const v4l2_plane &metadata) {
-    constexpr size_t Size = sizeof(uint64_t);
-    if (metadata.data_offset || metadata.bytesused < Size ||
-        !sync_read(metadata.m.fd, DMA_BUF_SYNC_START))
+double sof_time(Camera &camera, const v4l2_plane &metadata) {
+    const int fd = metadata.m.fd;
+    if (metadata.data_offset || metadata.bytesused < MetadataSize)
         return 0;
-    void *bytes = mmap(nullptr, Size, PROT_READ, MAP_SHARED, metadata.m.fd, 0);
-    uint64_t timestamp = 0;
-    if (bytes != MAP_FAILED) {
-        memcpy(&timestamp, bytes, Size);
-        munmap(bytes, Size);
+    auto entry =
+        std::find_if(camera.metadata.begin(), camera.metadata.end(), [fd](const auto &item) {
+            return item.fd.load(std::memory_order_relaxed) == fd;
+        });
+    struct stat identity{};
+    if (fstat(fd, &identity) < 0) {
+        if (entry != camera.metadata.end())
+            entry->reset();
+        return 0;
     }
-    const bool synced = sync_read(metadata.m.fd, DMA_BUF_SYNC_END);
+    if (entry == camera.metadata.end()) {
+        entry = std::find_if(camera.metadata.begin(), camera.metadata.end(),
+                             [](const auto &item) { return item.bytes == MAP_FAILED; });
+        if (entry == camera.metadata.end())
+            entry = camera.metadata.begin() + camera.next_metadata++ % camera.metadata.size();
+    }
+    if (entry->bytes != MAP_FAILED &&
+        (entry->fd.load(std::memory_order_relaxed) != fd || entry->inode != identity.st_ino ||
+         entry->device != identity.st_dev))
+        entry->reset();
+    if (entry->bytes == MAP_FAILED) {
+        entry->bytes = mmap(nullptr, MetadataSize, PROT_READ, MAP_SHARED, fd, 0);
+        if (entry->bytes == MAP_FAILED)
+            return 0;
+        entry->inode = identity.st_ino;
+        entry->device = identity.st_dev;
+        entry->fd.store(fd, std::memory_order_relaxed);
+    }
+    if (!sync_read(fd, DMA_BUF_SYNC_START))
+        return 0;
+    uint64_t timestamp = 0;
+    memcpy(&timestamp, entry->bytes, MetadataSize);
+    const bool synced = sync_read(fd, DMA_BUF_SYNC_END);
     // Qualcomm CAMSS frame header stores the ISP SOF counter in bits 63:8.
     return synced && !(timestamp & 0xff) ? (timestamp >> 8) / TimerHz : 0;
 }
@@ -207,6 +288,28 @@ struct Group {
     uint64_t seq = 0;
 };
 
+struct Requeue {
+    size_t camera;
+    int device;
+    uint64_t generation;
+    v4l2_buffer buffer;
+    std::array<v4l2_plane, 2> planes;
+};
+
+struct Requeues {
+    // Only the lease and two pending groups can already have delayed QBUFs.
+    std::array<Requeue, 3 * ViewCount> jobs;
+    size_t count = 0;
+};
+
+struct Registration {
+    BufferKey key;
+    uint64_t id = 0, used = 0;
+};
+
+class CameraHook;
+std::atomic<CameraHook *> active_hook{nullptr};
+
 class CameraHook {
     using Json = std::unique_ptr<json_object, decltype(&json_object_put)>;
     std::mutex mutex;
@@ -223,48 +326,143 @@ class CameraHook {
     Group leased;
     uint64_t sequence = 0;
     std::array<double, 2> last_published{};
+    std::array<Registration, CacheSize> registered{};
+    bool want_scene = true, cache_enabled = false;
+    double next_accept = 0;
 
-    void clear(View &view) {
+    bool camera_fd(int fd) const {
+        return fd >= 0 && std::any_of(cameras.begin(), cameras.end(), [fd](const auto &camera) {
+                   return camera.device.load() == fd;
+               });
+    }
+
+    void clear(size_t index, View &view, Requeues &requeues) {
         if (view.dma)
             sync_read(view.dma.get(), DMA_BUF_SYNC_END);
-        if (view.queue.length) {
-            view.queue.m.planes = view.planes.data();
-            if (ioctl_next()(view.device, VIDIOC_QBUF, &view.queue) < 0)
-                dprintf(2, "Controller Utils camera: delayed QBUF failed: %s\n", strerror(errno));
-        }
+        if (view.queue.length)
+            requeues.jobs[requeues.count++] = {index, view.device, cameras[index].generation,
+                                               view.queue, view.planes};
         view = {};
     }
 
-    void clear(Group &group) {
-        for (auto &view : group.views)
-            clear(view);
+    void clear(Group &group, Requeues &requeues) {
+        for (size_t i = 0; i < ViewCount; ++i)
+            clear(i, group.views[i], requeues);
         group.seq = 0;
     }
 
-    void service_reader() {
+    void requeue(Requeues &requeues) {
+        for (size_t i = 0; i < requeues.count; ++i) {
+            auto &job = requeues.jobs[i];
+            auto &camera = cameras[job.camera];
+            // A stream reset cancels any QBUF detached before the reset.
+            const std::lock_guard stream(camera.stream);
+            if (camera.device.load() != job.device || camera.generation != job.generation)
+                continue;
+            job.buffer.m.planes = job.planes.data();
+            if (ioctl_next()(job.device, VIDIOC_QBUF, &job.buffer) < 0)
+                dprintf(2, "Controller Utils camera: delayed QBUF failed: %s\n", strerror(errno));
+        }
+    }
+
+    void reset_camera(size_t index, Requeues &requeues) {
+        auto &camera = cameras[index];
+        ++camera.generation;
+        camera.last_sof = 0;
+        for (auto &entry : camera.metadata)
+            entry.reset();
+        leased.views[index].queue = {};
+        for (auto &group : pending) {
+            group.views[index].queue = {};
+            clear(group, requeues);
+        }
+    }
+
+    bool control(std::string_view message, Requeues &requeues) {
+        std::optional<bool> scene;
+        bool release = false;
+        if (message == "{\"scene\": 0}" || message == "{\"scene\": 1}") {
+            scene = message[10] == '1';
+        } else if (leased.seq) {
+            char expected[48];
+            const int count = snprintf(expected, sizeof(expected), "{\"release\": %llu",
+                                       static_cast<unsigned long long>(leased.seq));
+            const std::string_view prefix(expected, count);
+            if (message.substr(0, prefix.size()) == prefix) {
+                const auto suffix = message.substr(prefix.size());
+                if (suffix == "}" || suffix == ", \"scene\": 0}" || suffix == ", \"scene\": 1}") {
+                    release = true;
+                    if (suffix.size() > 1)
+                        scene = suffix[suffix.size() - 2] == '1';
+                }
+            }
+        }
+        if (!release && !scene.has_value()) {
+            std::unique_ptr<json_tokener, decltype(&json_tokener_free)> parser(json_tokener_new(),
+                                                                               json_tokener_free);
+            if (!parser)
+                return false;
+            json_tokener_set_flags(parser.get(), JSON_TOKENER_STRICT);
+            Json fields(json_tokener_parse_ex(parser.get(), message.data(), message.size()),
+                        json_object_put);
+            if (!json_object_is_type(fields.get(), json_type_object) ||
+                message.substr(json_tokener_get_parse_end(parser.get()))
+                        .find_first_not_of(" \t\r\n") != std::string_view::npos)
+                return false;
+            json_object *value;
+            if (json_object_object_get_ex(fields.get(), "release", &value)) {
+                if (!leased.seq || !json_object_is_type(value, json_type_int) ||
+                    json_object_get_uint64(value) != leased.seq)
+                    return false;
+                release = true;
+            }
+            if (json_object_object_get_ex(fields.get(), "scene", &value)) {
+                if (!json_object_is_type(value, json_type_int) ||
+                    json_object_get_int64(value) < 0 || json_object_get_int64(value) > 1)
+                    return false;
+                scene = json_object_get_int(value) != 0;
+            }
+            if ((!release && !scene.has_value()) ||
+                json_object_object_length(fields.get()) != release + scene.has_value())
+                return false;
+        }
+        if (release)
+            clear(leased, requeues);
+        cache_enabled |= scene.has_value();
+        if (std::exchange(want_scene, scene.value_or(true)) && !want_scene)
+            clear(pending[false], requeues);
+        return true;
+    }
+
+    void service_reader(Requeues &requeues) {
+        const bool connected = bool(reader);
         if (reader) {
             char data[64];
             const ssize_t size = recv(reader.get(), data, sizeof(data), MSG_DONTWAIT | MSG_TRUNC);
-            char expected[64];
-            const int count = snprintf(expected, sizeof(expected), "{\"release\": %llu}",
-                                       static_cast<unsigned long long>(leased.seq));
-            if (leased.seq && size == count && !memcmp(data, expected, count))
-                clear(leased);
-            else if (!size || size > 0 || (errno != EAGAIN && errno != EINTR))
+            if (size > 0 ? (size > static_cast<ssize_t>(sizeof(data)) ||
+                            !control(std::string_view(data, size), requeues))
+                         : (!size || (errno != EAGAIN && errno != EINTR)))
                 reader.reset();
         }
         if (leased.seq) {
             pollfd state{pidfd.get(), POLLIN, 0};
             if (poll(&state, 1, 0) > 0 && state.revents & POLLIN) {
                 reader.reset();
-                clear(leased);
+                clear(leased, requeues);
             }
         }
         if (!reader) {
-            for (auto &group : pending)
-                clear(group);
+            if (connected) {
+                registered = {};
+                for (auto &group : pending)
+                    clear(group, requeues);
+            }
             if (leased.seq)
                 return;
+            const double now = clock_seconds(CLOCK_MONOTONIC_COARSE);
+            if (now < next_accept)
+                return;
+            next_accept = now + .050;
             pidfd.reset();
             reader.reset(accept4(listener.get(), nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC));
             if (!reader)
@@ -287,10 +485,12 @@ class CameraHook {
             }
             pidfd.reset(process);
             last_published = {};
+            want_scene = true;
+            cache_enabled = false;
         }
     }
 
-    void publish(bool ir, unsigned required) {
+    void publish(bool ir, unsigned required, Requeues &requeues) {
         if (leased.seq)
             return;
         auto &group = pending[ir];
@@ -302,63 +502,101 @@ class CameraHook {
             return;
         std::array<int, ViewCount> descriptors{};
         size_t count = 0;
-        double time = 0;
-        std::string views;
+        const uint64_t seq = sequence + 1;
+        const double time = (group.views[0].time + group.views[1].time) / FrontViews;
+        char header[1024];
+        size_t used = snprintf(header, sizeof(header),
+                               "{\"seq\":%llu,\"time\":%.6f,\"exposure\":\"%s\","
+                               "\"storage\":\"udmabuf\",%s\"views\":[",
+                               static_cast<unsigned long long>(seq), time, ir ? "ir" : "scene",
+                               cache_enabled ? "" : "\"scene_control\":1,");
+        std::array<std::pair<Registration *, Registration>, ViewCount> changes;
+        size_t changed = 0;
+        bool first = true;
         for (size_t i = 0; i < ViewCount; ++i) {
             if (!(selected & (1U << i)))
                 continue;
             const auto &view = group.views[i];
-            if (i < FrontViews)
-                time += view.time / FrontViews;
-            descriptors[count] = view.file.get();
-            views += (count ? ",[\"" : "[\"") + cameras[i].serial + "\"," +
-                     std::to_string(view.stride) + "," + std::to_string(view.offset) + "]";
-            ++count;
+            const char *separator = first ? "" : ",";
+            first = false;
+            if (!cache_enabled) {
+                descriptors[count++] = view.file->get();
+                used += snprintf(header + used, sizeof(header) - used, "%s[\"%s\",%u,%llu]",
+                                 separator, cameras[i].serial.c_str(), view.stride,
+                                 static_cast<unsigned long long>(view.key.offset));
+                continue;
+            }
+            auto *slot = &registered.front();
+            for (auto &entry : registered) {
+                if (entry.id && entry.key == view.key) {
+                    slot = &entry;
+                    break;
+                }
+                if (entry.used < slot->used)
+                    slot = &entry;
+            }
+            changes[changed++] = {slot, *slot};
+            const uint64_t stamp = seq * ViewCount + i;
+            int fd_index = -1;
+            if (!slot->id || !(slot->key == view.key)) {
+                *slot = {view.key, stamp, stamp};
+                fd_index = static_cast<int>(count);
+                descriptors[count++] = view.file->get();
+            } else {
+                slot->used = stamp;
+            }
+            used += snprintf(header + used, sizeof(header) - used, "%s[\"%s\",%u,%llu,%llu,%d]",
+                             separator, cameras[i].serial.c_str(), view.stride,
+                             static_cast<unsigned long long>(view.key.offset),
+                             static_cast<unsigned long long>(slot->id), fd_index);
         }
-        const uint64_t seq = sequence + 1;
-        std::string header = "{\"seq\":" + std::to_string(seq) +
-                             ",\"time\":" + std::to_string(time) + ",\"exposure\":\"" +
-                             (ir ? "ir" : "scene") + "\",\"storage\":\"udmabuf\",\"views\":[" +
-                             views + "]}";
+        header[used++] = ']';
+        header[used++] = '}';
         alignas(cmsghdr) char control[CMSG_SPACE(ViewCount * sizeof(int))]{};
-        iovec body{header.data(), header.size()};
+        iovec body{header, used};
         msghdr packet{};
         packet.msg_iov = &body;
         packet.msg_iovlen = 1;
-        packet.msg_control = control;
-        packet.msg_controllen = CMSG_SPACE(count * sizeof(int));
-        auto *rights = CMSG_FIRSTHDR(&packet);
-        rights->cmsg_level = SOL_SOCKET;
-        rights->cmsg_type = SCM_RIGHTS;
-        rights->cmsg_len = CMSG_LEN(count * sizeof(int));
-        memcpy(CMSG_DATA(rights), descriptors.data(), count * sizeof(int));
-        if (sendmsg(reader.get(), &packet, MSG_NOSIGNAL) == static_cast<ssize_t>(header.size())) {
+        if (count) {
+            packet.msg_control = control;
+            packet.msg_controllen = CMSG_SPACE(count * sizeof(int));
+            auto *rights = CMSG_FIRSTHDR(&packet);
+            rights->cmsg_level = SOL_SOCKET;
+            rights->cmsg_type = SCM_RIGHTS;
+            rights->cmsg_len = CMSG_LEN(count * sizeof(int));
+            memcpy(CMSG_DATA(rights), descriptors.data(), count * sizeof(int));
+        }
+        if (sendmsg(reader.get(), &packet, MSG_NOSIGNAL) == static_cast<ssize_t>(used)) {
             sequence = leased.seq = seq;
             last_published[ir] = std::max(sof[0], sof[1]);
             for (size_t i = 0; i < ViewCount; ++i)
                 if (selected & (1U << i))
                     leased.views[i] = std::exchange(group.views[i], View{});
         } else {
-            clear(group);
+            while (changed) {
+                const auto &[slot, original] = changes[--changed];
+                *slot = original;
+            }
+            clear(group, requeues);
         }
     }
 
-    void dequeue(size_t index, const v4l2_buffer &buffer) {
+    void dequeue(size_t index, const v4l2_buffer &buffer, Requeues &requeues) {
         auto &camera = cameras[index];
         if (buffer.memory != V4L2_MEMORY_DMABUF || buffer.length != 2 ||
             (buffer.flags & (V4L2_BUF_FLAG_TIMESTAMP_MASK | V4L2_BUF_FLAG_ERROR)) !=
                 V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC)
             return;
-        service_reader();
+        service_reader(requeues);
         if (!reader)
             return;
-        const double sof = sof_time(buffer.m.planes[1]);
+        const double sof = sof_time(camera, buffer.m.planes[1]);
         if (!sof)
             return;
         const double gap = sof - std::exchange(camera.last_sof, sof);
         const bool ir = gap > .007 && gap < .010;
         const bool front = index < FrontViews;
-        if (!ir && (!front || !scene_gap(gap)))
+        if (!ir && (!want_scene || !front || !scene_gap(gap)))
             return;
         if (sof <= last_published[ir] + Tolerance)
             return;
@@ -373,27 +611,28 @@ class CameraHook {
         struct stat dma{};
         if (source == backing.end() || pixels.data_offset ||
             pixels.bytesused < camera.stride * camera.height || fstat(pixels.m.fd, &dma) < 0 ||
-            dma.st_ino != source->second.inode)
+            dma.st_ino != source->second.inode || dma.st_dev != source->second.device)
             return;
-        FileDescriptor shared(fcntl(source->second.file.get(), F_DUPFD_CLOEXEC, 3));
         FileDescriptor lease(fcntl(pixels.m.fd, F_DUPFD_CLOEXEC, 3));
-        if (!shared || !lease || !sync_read(lease.get(), DMA_BUF_SYNC_START))
+        if (!lease || !sync_read(lease.get(), DMA_BUF_SYNC_START))
             return;
         if (view.file) {
             // Share a synchronized IR group before any of its views is replaced.
             if (ir)
-                publish(true, 1U << index);
-            clear(view);
+                publish(true, 1U << index, requeues);
+            clear(index, view, requeues);
         }
         view.sof = sof;
-        view.file = std::move(shared);
+        view.file = source->second.file;
         view.dma = std::move(lease);
         view.inode = dma.st_ino;
-        view.offset = source->second.offset;
+        view.dma_device = dma.st_dev;
+        view.key = {source->second.file_device, source->second.file_inode, source->second.offset,
+                    static_cast<size_t>(camera.stride) * camera.height};
         view.stride = camera.stride;
         view.time = time - (ir ? 0 : .00836);
-        view.device = camera.device;
-        publish(ir, ir ? AllMask : FrontMask);
+        view.device = camera.device.load();
+        publish(ir, ir ? AllMask : FrontMask, requeues);
     }
 
   public:
@@ -482,141 +721,245 @@ class CameraHook {
         std::lock_guard guard(mutex);
         for (auto entry = backing.begin(); entry != backing.end();) {
             struct stat current{};
-            if (fstat(entry->first, &current) < 0 || current.st_ino != entry->second.inode)
+            if (fstat(entry->first, &current) < 0 || current.st_ino != entry->second.inode ||
+                current.st_dev != entry->second.device)
                 entry = backing.erase(entry);
             else
                 ++entry;
         }
         if (backing.size() < 256)
-            backing.insert_or_assign(fd, Backing{std::move(source), dma.st_ino, request.offset});
+            backing.insert_or_assign(
+                fd, Backing{std::make_shared<FileDescriptor>(std::move(source)), dma.st_ino,
+                            dma.st_dev, file.st_ino, file.st_dev, request.offset});
     }
 
-    int camera_ioctl(int fd, unsigned long request, void *arg) {
-        auto next = ioctl_next();
-        if (!listener || !arg)
+    int close_fd(int fd) {
+        const int previous = errno;
+        const auto close = close_next();
+        if (!listener || fd < 0)
+            return close(fd);
+        Requeues requeues;
+        if (camera_fd(fd)) {
+            const std::scoped_lock streams(cameras[0].stream, cameras[1].stream, cameras[2].stream,
+                                           cameras[3].stream);
+            const std::lock_guard guard(mutex);
+            for (size_t i = 0; i < ViewCount; ++i) {
+                if (cameras[i].device.load() == fd) {
+                    reset_camera(i, requeues);
+                    cameras[i].device.store(-1);
+                }
+            }
+        }
+        const auto same_fd = [fd](const auto &entry) {
+            return entry.fd.load(std::memory_order_relaxed) == fd;
+        };
+        if (std::any_of(cameras.begin(), cameras.end(), [&](const auto &camera) {
+                return std::any_of(camera.metadata.begin(), camera.metadata.end(), same_fd);
+            })) {
+            int result, error;
+            {
+                const std::lock_guard guard(mutex);
+                for (auto &camera : cameras)
+                    for (auto &entry : camera.metadata)
+                        if (same_fd(entry))
+                            entry.reset();
+                errno = previous;
+                result = close(fd);
+                error = errno;
+            }
+            requeue(requeues);
+            errno = error;
+            return result;
+        }
+        requeue(requeues);
+        errno = previous;
+        return close(fd);
+    }
+
+    int configure(int fd, unsigned long request, void *arg) {
+        const auto next = ioctl_next();
+        const int previous = errno;
+        struct stat dev{};
+        std::string name;
+        if (!fstat(fd, &dev) && S_ISCHR(dev.st_mode) && major(dev.st_rdev) == 81) {
+            std::ifstream input("/sys/dev/char/81:" + std::to_string(minor(dev.st_rdev)) + "/name");
+            std::getline(input, name);
+        }
+        std::array<uint32_t, ViewCount> formats{};
+        for (size_t i = 0; i < ViewCount; ++i)
+            formats[i] = cameras[i].route.format(name);
+        errno = previous;
+        if (std::none_of(formats.begin(), formats.end(), [](auto format) { return format != 0; }))
             return next(fd, request, arg);
-        if (request == VIDIOC_S_FMT || request == SetPlaneLayout || request == VIDIOC_REQBUFS) {
-            std::lock_guard guard(mutex);
-            int result = next(fd, request, arg);
+        if (request != VIDIOC_REQBUFS) {
+            const int result = next(fd, request, arg);
             const int error = errno;
-            struct stat dev{};
-            if (!result && !fstat(fd, &dev) && S_ISCHR(dev.st_mode) && major(dev.st_rdev) == 81) {
-                std::ifstream device_name("/sys/dev/char/81:" + std::to_string(minor(dev.st_rdev)) +
-                                          "/name");
-                std::string video_name;
-                std::getline(device_name, video_name);
-                for (auto &camera : cameras) {
-                    const uint32_t pixel_format = camera.route.format(video_name);
-                    if (request != VIDIOC_REQBUFS) {
-                        if (pixel_format == V4L2_PIX_FMT_NV12) {
-                            if (request == SetPlaneLayout)
-                                camera.isp_luma =
-                                    static_cast<CamssPlaneLayout *>(arg)->linear_luma();
-                            else if (static_cast<v4l2_format *>(arg)->type == Capture)
-                                camera.isp_luma.reset();
-                        }
+            if (!result &&
+                std::find(formats.begin(), formats.end(), V4L2_PIX_FMT_NV12) != formats.end()) {
+                const std::lock_guard guard(mutex);
+                for (size_t i = 0; i < ViewCount; ++i) {
+                    if (formats[i] != V4L2_PIX_FMT_NV12)
                         continue;
+                    if (request == SetPlaneLayout)
+                        cameras[i].isp_luma = static_cast<CamssPlaneLayout *>(arg)->linear_luma();
+                    else if (static_cast<v4l2_format *>(arg)->type == Capture)
+                        cameras[i].isp_luma.reset();
+                }
+            }
+            errno = error;
+            return result;
+        }
+
+        Requeues requeues;
+        int result, error;
+        {
+            const std::scoped_lock streams(cameras[0].stream, cameras[1].stream, cameras[2].stream,
+                                           cameras[3].stream);
+            result = next(fd, request, arg);
+            error = errno;
+            const auto &buffers = *static_cast<v4l2_requestbuffers *>(arg);
+            if (!result && buffers.type == Capture) {
+                v4l2_format format{};
+                format.type = Capture;
+                const auto &pixels = format.fmt.pix_mp;
+                const bool valid = buffers.count >= MinBuffers &&
+                                   buffers.memory == V4L2_MEMORY_DMABUF &&
+                                   !next(fd, VIDIOC_G_FMT, &format) && pixels.num_planes == 2;
+                const std::lock_guard guard(mutex);
+                for (size_t i = 0; i < ViewCount; ++i) {
+                    auto &camera = cameras[i];
+                    if (camera.device.load() == fd) {
+                        reset_camera(i, requeues);
+                        camera.device.store(-1);
                     }
-                    const auto &buffers = *static_cast<v4l2_requestbuffers *>(arg);
-                    if (buffers.type != Capture)
-                        continue;
-                    // XRService reuses descriptor numbers when switching camera routes.
-                    if (camera.device == fd)
-                        camera.device = -1;
-                    if (!pixel_format || buffers.count < MinBuffers ||
-                        buffers.memory != V4L2_MEMORY_DMABUF)
-                        continue;
-                    v4l2_format format{};
-                    format.type = Capture;
-                    const auto &pixels = format.fmt.pix_mp;
-                    if (next(fd, VIDIOC_G_FMT, &format) || pixels.width != camera.width ||
-                        pixels.height != camera.height || pixels.pixelformat != pixel_format ||
-                        pixels.num_planes != 2)
+                    if (!valid || !formats[i] || pixels.width != camera.width ||
+                        pixels.height != camera.height || pixels.pixelformat != formats[i])
                         continue;
                     const auto &first = pixels.plane_fmt[0];
                     const LumaPlane reported{first.bytesperline, first.sizeimage};
-                    const auto plane = pixel_format == V4L2_PIX_FMT_NV12
+                    const auto plane = formats[i] == V4L2_PIX_FMT_NV12
                                            ? camera.isp_luma.value_or(reported)
                                            : reported;
                     if (!plane.fits(camera.width, camera.height,
                                     std::min<size_t>(first.sizeimage, camera.dma_size)))
                         continue;
-                    camera.device = fd;
+                    if (camera.device.load() >= 0)
+                        reset_camera(i, requeues);
                     camera.stride = plane.stride;
-                    camera.last_sof = 0;
+                    camera.device.store(fd);
                 }
             }
-            errno = error;
-            return result;
         }
+        requeue(requeues);
+        errno = error;
+        return result;
+    }
+
+    int camera_ioctl(int fd, unsigned long request, void *arg) {
+        const auto next = ioctl_next();
+        if (!listener || !arg)
+            return next(fd, request, arg);
+        if (request == VIDIOC_S_FMT || request == SetPlaneLayout || request == VIDIOC_REQBUFS)
+            return configure(fd, request, arg);
+        const auto camera = std::find_if(cameras.begin(), cameras.end(), [fd](const auto &item) {
+            return item.device.load() == fd;
+        });
+        if (fd < 0 || camera == cameras.end())
+            return next(fd, request, arg);
+
+        const auto index = static_cast<size_t>(camera - cameras.begin());
+        Requeues requeues;
         if (request == VIDIOC_DQBUF) {
             const int result = next(fd, request, arg);
             const int error = errno;
             const auto &buffer = *static_cast<v4l2_buffer *>(arg);
             if (!result && buffer.type == Capture && buffer.m.planes) {
-                std::lock_guard guard(mutex);
-                for (size_t i = 0; i < cameras.size(); ++i)
-                    if (cameras[i].device == fd) {
-                        dequeue(i, buffer);
-                        break;
-                    }
+                const std::lock_guard guard(mutex);
+                if (camera->device.load() == fd)
+                    dequeue(index, buffer, requeues);
             }
+            requeue(requeues);
             errno = error;
             return result;
         }
-
-        std::lock_guard guard(mutex);
-        const auto camera = std::find_if(cameras.begin(), cameras.end(),
-                                         [fd](const auto &item) { return item.device == fd; });
-        if (camera == cameras.end())
-            return next(fd, request, arg);
-        const auto index = static_cast<size_t>(camera - cameras.begin());
         if (request == VIDIOC_STREAMOFF) {
-            const int result = next(fd, request, arg);
-            const int error = errno;
-            if (result == 0) {
-                leased.views[index].queue = {};
-                for (auto &group : pending) {
-                    group.views[index].queue = {};
-                    clear(group);
+            int result, error;
+            {
+                const std::lock_guard stream(camera->stream);
+                result = next(fd, request, arg);
+                error = errno;
+                if (!result) {
+                    const std::lock_guard guard(mutex);
+                    if (camera->device.load() == fd)
+                        reset_camera(index, requeues);
                 }
-                camera->last_sof = 0;
             }
+            requeue(requeues);
             errno = error;
             return result;
         }
+        const int previous = errno;
         auto &buffer = *static_cast<v4l2_buffer *>(arg);
+        bool held = false;
         if (buffer.type == Capture && buffer.memory == V4L2_MEMORY_DMABUF && buffer.length == 2 &&
             buffer.m.planes) {
-            service_reader();
-            for (auto *group : {&leased, &pending[0], &pending[1]}) {
-                auto &view = group->views[index];
+            const std::lock_guard guard(mutex);
+            if (camera->device.load() == fd) {
+                service_reader(requeues);
+                const std::array<View *, 3> views = {&leased.views[index], &pending[0].views[index],
+                                                     &pending[1].views[index]};
                 struct stat dma{};
-                if (view.file && !fstat(buffer.m.planes[0].m.fd, &dma) &&
-                    dma.st_ino == view.inode) {
-                    // The remaining buffers continue streaming even if the reader is suspended.
-                    view.queue = buffer;
-                    std::copy_n(buffer.m.planes, 2, view.planes.begin());
-                    return 0;
+                if (std::any_of(views.begin(), views.end(),
+                                [](auto *view) { return bool(view->file); }) &&
+                    !fstat(buffer.m.planes[0].m.fd, &dma)) {
+                    for (auto *view : views) {
+                        if (view->file && dma.st_ino == view->inode &&
+                            dma.st_dev == view->dma_device) {
+                            // The remaining buffers continue streaming even if the reader is
+                            // suspended.
+                            view->device = fd;
+                            view->queue = buffer;
+                            std::copy_n(buffer.m.planes, 2, view->planes.begin());
+                            held = true;
+                            break;
+                        }
+                    }
                 }
             }
         }
-        return next(fd, request, arg);
+        requeue(requeues);
+        errno = previous;
+        return held ? 0 : next(fd, request, arg);
     }
 };
 
 CameraHook *camera_hook() {
+    // XRService threads may still be using the hooks during static teardown.
     static auto *hook = []() -> CameraHook * {
         const char *config = getenv("CONTROLLER_UTILS_CAMERA_CALIBRATION");
         char executable[1024]{};
         if (!config || readlink("/proc/self/exe", executable, sizeof(executable) - 1) <= 0)
             return nullptr;
         const char *name = strrchr(executable, '/');
-        return name && !strcmp(name, "/XRService") ? new CameraHook(config) : nullptr;
+        if (!name || strcmp(name, "/XRService"))
+            return nullptr;
+        auto *instance = new CameraHook(config);
+        active_hook.store(instance);
+        return instance;
     }();
     return hook;
 }
 } // namespace
+
+extern "C" __attribute__((visibility("default"))) int close(int fd) {
+    if (!inside_hook) {
+        if (auto *hook = active_hook.load()) {
+            const HookCall call;
+            return hook->close_fd(fd);
+        }
+    }
+    return close_next()(fd);
+}
 
 extern "C" __attribute__((visibility("default"))) int ioctl(int fd, unsigned long request, ...) {
     va_list arguments;
@@ -624,8 +967,10 @@ extern "C" __attribute__((visibility("default"))) int ioctl(int fd, unsigned lon
     const auto arg = va_arg(arguments, uintptr_t);
     va_end(arguments);
     const int previous = errno;
-    if (request == VIDIOC_S_FMT || request == SetPlaneLayout || request == VIDIOC_REQBUFS ||
-        request == VIDIOC_DQBUF || request == VIDIOC_QBUF || request == VIDIOC_STREAMOFF) {
+    if (!inside_hook &&
+        (request == VIDIOC_S_FMT || request == SetPlaneLayout || request == VIDIOC_REQBUFS ||
+         request == VIDIOC_DQBUF || request == VIDIOC_QBUF || request == VIDIOC_STREAMOFF)) {
+        const HookCall call;
         if (auto *hook = camera_hook()) {
             errno = previous;
             return hook->camera_ioctl(fd, request, reinterpret_cast<void *>(arg));
@@ -635,9 +980,11 @@ extern "C" __attribute__((visibility("default"))) int ioctl(int fd, unsigned lon
     auto next = ioctl_next();
     const int result = next(fd, request, arg);
     const int error = errno;
-    if (result >= 0 && request == UDMABUF_CREATE && arg)
+    if (!inside_hook && result >= 0 && request == UDMABUF_CREATE && arg) {
+        const HookCall call;
         if (auto *hook = camera_hook())
             hook->created(result, *reinterpret_cast<const udmabuf_create *>(arg));
+    }
     errno = error;
     return result;
 }

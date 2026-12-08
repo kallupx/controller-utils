@@ -19,7 +19,7 @@ import frame_debug
 import frame_raw_camera as raw
 import numpy as np  # noqa: E402
 from frame_camera_runtime import camera_device_warning
-from frame_led_tracking import LedTracker, centroids
+from frame_led_tracking import LedTracker
 from frame_palm_bootstrap import FramePalmModel, PalmBootstrap
 
 
@@ -34,9 +34,9 @@ def emit(op, **fields):
 
 
 class CameraTracking:
-    def __init__(self, cams, config, infer, executor=None):
+    def __init__(self, cams, config):
         self.led = LedTracker(cams)
-        self.palm = PalmBootstrap(config, infer)
+        self.palm = PalmBootstrap(config, None)
         self.front = tuple(k for k in cams)[:2]
         self.head = self.palm.head
         self.enabled_at = None
@@ -49,9 +49,51 @@ class CameraTracking:
         self.gravity = deque(maxlen=128)
         self.priors = deque(maxlen=12)
         self.scene = None
-        self.executor = executor
+        self.model = self.executor = None
         self.pending = None
         self.reset_palm = False
+        self.palm_retry = self.palm_log = 0
+
+    def start_palm(self):
+        now = time.monotonic()
+        if now < self.palm_retry:
+            return False
+        try:
+            self.model = FramePalmModel().__enter__()
+        except BlockingIOError as exc:
+            self.palm_retry = now + 0.25
+            if now >= self.palm_log:
+                frame_debug.failure("Palm helper launch", exc)
+                self.palm_log = now + 10
+            return False
+        self.palm.infer = self.model
+        self.executor = ThreadPoolExecutor(max_workers=1)
+        frame_debug.record("Palm helper started")
+        return True
+
+    def close(self):
+        if self.model is not None:
+            try:
+                if self.pending is not None and not self.pending.done():
+                    self.model.interrupt()
+            finally:
+                if self.executor is not None:
+                    self.executor.shutdown(cancel_futures=True)
+                self.model.__exit__(None, None, None)
+            self.palm.infer = self.model = self.executor = None
+        if self.pending is not None:
+            self.pending.cancel()
+            self.pending = None
+
+    def harvest(self, now):
+        if self.pending is None or not self.pending.done():
+            return []
+        future, self.pending = self.pending, None
+        if self.needs_seed and not self.reset_palm:
+            pose = future.result()
+            if pose and 0 <= now - pose.time < 0.45:
+                return [self.seed(pose)]
+        return []
 
     def reacquire(self):
         self.needs_seed = True
@@ -64,6 +106,8 @@ class CameraTracking:
         self.needs_seed = False
         self.check_resume = False
         self.scene = None
+        self.gravity.clear()
+        self.close()
 
     def seed(self, pose):
         self.accept_alignment()
@@ -91,7 +135,7 @@ class CameraTracking:
                     prior = point
             fix = self.led.update(
                 t,
-                {k: centroids(im) for k, im in images.items()},
+                None,
                 illuminated,
                 prior,
                 images,
@@ -107,16 +151,6 @@ class CameraTracking:
             if fix:
                 p, views = fix
                 self.fix = t, p
-                if self.pending is not None and self.pending.done():
-                    pose = self.pending.result()
-                    self.pending = None
-                    if (
-                        pose
-                        and self.needs_seed
-                        and not self.reset_palm
-                        and 0 <= t - pose.time < 0.45
-                    ):
-                        events.append(self.seed(pose))
                 if (self.seeded or self.check_resume) and timely(t):
                     events.append(
                         dict(
@@ -150,16 +184,15 @@ class CameraTracking:
         ir, p = self.fix
         if abs(scene - ir) > 0.020 or not timely(scene):
             return events
+        if self.model is None and not self.start_palm():
+            return events
         self.scene = None
         g = next((g for ts, g in reversed(self.gravity) if 0 <= scene - ts < 0.06), None)
         if self.reset_palm:
             self.palm.previous = None
             self.palm.streak = 0
             self.reset_palm = False
-        if self.executor is not None:
-            self.pending = self.executor.submit(self.palm.update, scene, images, ir, p, g)
-        elif pose := self.palm.update(scene, images, ir, p, g):
-            events.append(self.seed(pose))
+        self.pending = self.executor.submit(self.palm.update, scene, images, ir, p, g)
         return events
 
 
@@ -169,10 +202,16 @@ class Parent:
         self.last = time.monotonic()
         self.stopped = False
         self.dark_since = None
+        try:
+            stdin = sys.stdin.fileno()
+            os.fstat(stdin)
+            self.inputs = [stdin]
+        except (AttributeError, OSError, ValueError):
+            self.inputs = []
 
     def poll(self, track):
-        while select.select([0], [], [], 0)[0]:
-            chunk = os.read(0, 16384)
+        while self.inputs and select.select(self.inputs, [], [], 0)[0]:
+            chunk = os.read(self.inputs[0], 16384)
             if not chunk:
                 self.stopped = True
                 break
@@ -185,7 +224,7 @@ class Parent:
                     self.stopped = True
                     return
                 if op == "sample":
-                    if track is not None and "up" in msg:
+                    if track is not None and track.needs_seed and "up" in msg:
                         # Rig up = headset up rotated back through head_from_cal.
                         head_up, body_up = np.asarray(msg["up"]).reshape(2, 3)
                         track.gravity.append((msg["time"], [head_up @ track.head[:, :3], body_up]))
@@ -249,7 +288,10 @@ def camera_feed(headset, parent):
     while waiting(
         "Waiting for SteamVR to share its tracking cameras. Put Frame on or restart SteamVR."
     ):
-        with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as sock:
+        with ExitStack() as stack:
+            sock = stack.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET))
+            cache = raw.BufferCache()
+            stack.callback(cache.close)
             sock.settimeout(1)
             try:
                 sock.connect(str(raw.address()))
@@ -307,13 +349,15 @@ def camera_feed(headset, parent):
                             f"Camera calibration accepted views={len(calibration[0])}"
                         )
                         continue
-                    seq, live = raw.frame(sock, calibration[0], seq, first_ir)
+                    seq, live = raw.frame(
+                        sock, calibration[0], seq, first_ir, cache=cache, want_scene=lambda: True
+                    )
                 except EOFError:
                     frame_debug.record("Camera provider closed during startup")
                     break  # A provider can exit after calibration but before the first IR image.
                 if live:
                     frame_debug.record(f"First fresh camera IR views={live}")
-                    yield sock, *calibration, seq
+                    yield sock, *calibration, seq, cache
                     return
     yield None
 
@@ -328,33 +372,13 @@ def main(headset):
     signal.signal(signal.SIGINT, stop)
     with ExitStack() as stack:
         frame_debug.record("Camera worker starting")
-        busy = False
-        next_error_log = 0
-        while parent.poll(None):
-            try:
-                model = stack.enter_context(FramePalmModel())
-                frame_debug.record("Palm helper started")
-                break
-            except BlockingIOError as exc:
-                now = time.monotonic()
-                if now >= next_error_log:
-                    frame_debug.failure("Palm helper launch", exc)
-                    next_error_log = now + 10
-                if not busy:
-                    emit(
-                        "waiting",
-                        message="SteamOS is busy. Waiting to start palm tracking. Close unused apps if this persists.",
-                    )
-                    busy = True
-                time.sleep(0.25)
-        else:
-            return
         feed = stack.enter_context(camera_feed(headset, parent))
         if feed is None:
             return
-        sock, cams, config, seq = feed
-        pool = stack.enter_context(ThreadPoolExecutor(max_workers=1))
-        track = CameraTracking(cams, config, model, pool)
+        sock, cams, config, seq, cache = feed
+        track = CameraTracking(cams, config)
+        stack.callback(track.close)
+        inputs = [sock, *parent.inputs]
         parent.last = time.monotonic()
         emit("ready")
         last_ir = time.monotonic()
@@ -387,6 +411,9 @@ def main(headset):
 
         while parent.poll(track):
             now = time.monotonic()
+            if track.pending is not None:
+                for event in track.harvest(raw_time()):
+                    emit(**event)
             if now - stats_since >= 5:
                 current, active, _ = frame_debug.capture()
                 if recording and active and token == current:
@@ -402,10 +429,14 @@ def main(headset):
             if now - last_ir > 5:
                 frame_debug.record("Camera stream stalled: no fresh IR for five seconds")
                 break
-            if not select.select([sock], [], [], 0.05)[0]:
-                continue
             try:
-                seq, events = raw.frame(sock, cams, seq, consume)
+                cache.set_scene(sock, track.needs_seed)
+                ready = select.select(inputs, [], [], 0.05)[0]
+                if sock not in ready or any(fd in ready for fd in parent.inputs):
+                    continue
+                seq, events = raw.frame(
+                    sock, cams, seq, consume, cache=cache, want_scene=lambda: track.needs_seed
+                )
             except EOFError:
                 frame_debug.record("Camera provider disconnected while streaming")
                 break
@@ -416,7 +447,7 @@ def main(headset):
     # All camera leases and the palm helper are released before asking the app to rearm.
     emit("disconnected")
     while parent.poll(None):
-        select.select([0], [], [], 0.1)
+        select.select(parent.inputs, [], [], 0.1)
 
 
 if __name__ == "__main__":

@@ -44,6 +44,25 @@ class PalmBootstrapTest(unittest.TestCase):
             for patches in ([blank, texture], [texture, blank]):
                 self.assertIsNone(self.track._features(patches, [0, 0], side, 0.31))
 
+    def test_float32_projection_and_grayscale_sampling(self):
+        from tools.frame_palm_bootstrap import sample_gray
+
+        camera = self.track.cameras[0]
+        x, y = np.meshgrid(np.linspace(-0.2, 0.2, 64), np.linspace(-0.17, 0.17, 64))
+        plane = np.stack([x, y, np.full_like(x, 0.45)], axis=-1)
+        precise = camera.project(plane)
+        projected = camera.project(plane.astype(np.float32))
+        self.assertEqual(projected.dtype, np.float32)
+        np.testing.assert_allclose(projected, precise, rtol=0, atol=1e-5)
+        image = np.random.default_rng(42).integers(0, 256, camera.shape, dtype=np.uint8)
+        gray = sample_gray(image, projected[..., 0], projected[..., 1])
+        px, py = precise.transpose(2, 0, 1)
+        ix, iy = px.astype(int), py.astype(int)
+        dx, dy = px - ix, py - iy
+        ref = (image[iy, ix] * (1 - dx) + image[iy, ix + 1] * dx) * (1 - dy)
+        ref += (image[iy + 1, ix] * (1 - dx) + image[iy + 1, ix + 1] * dx) * dy
+        np.testing.assert_allclose(gray, ref.round(), rtol=0, atol=1)
+
     def test_stereo_geometry(self):
         points = np.array([[0.01 * i, 0.03, 0.45 + 0.01 * i] for i in range(6)])
         rays = points - self.track.origins[:, None]

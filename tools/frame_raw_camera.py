@@ -5,10 +5,11 @@ SEQPACKET). The first JSON packet contains version=1, device, rig and metadata
 (factory calibration and named camera serials). Subsequent packets contain seq,
 exposure ("ir" or "scene"), time (CLOCK_MONOTONIC_RAW seconds), and views, an
 array of [camera serial, row stride] in SCM_RIGHTS descriptor order. The Frame
-hook sends storage="udmabuf" with [serial, stride, offset] views. Those handles
-are read-only references to the memory behind the DMA buffer, with cache
-synchronization performed by the hook. A provider must keep a group immutable
-until it receives {"release": seq} or confirms the reader has exited.
+hook sends storage="udmabuf" with [serial, stride, offset] views. It advertises
+scene_control=1, and after the reader uses scene control, sends
+[serial, stride, offset, buf_id, fd_index], with fd_index=-1 for registered
+buffers. The hook synchronizes DMA access and keeps the group immutable until
+it receives {"release": seq} or confirms the reader has exited.
 """
 
 import array
@@ -20,15 +21,66 @@ import mmap
 import os
 import socket
 import struct
+from collections import OrderedDict
 from contextlib import ExitStack
 from pathlib import Path
 
 import numpy as np
 from frame_led_tracking import calibrated_cameras
-from frame_palm_bootstrap import PalmBootstrap
+from frame_palm_bootstrap import head_transform
 
 # Linux dma-buf UAPI: _IOW('b', 0, struct dma_buf_sync).
 DMA_BUF_IOCTL_SYNC = 0x40086200
+BUFFER_CACHE_SIZE = 64
+
+
+def send_control(sock, **fields):
+    try:
+        sock.sendall(json.dumps(fields).encode())
+    except (ConnectionError, TimeoutError) as exc:
+        raise EOFError("Raw camera feed disconnected") from exc
+
+
+class BufferCache:
+    def __init__(self):
+        self.buffers = OrderedDict()
+        self.scene_control = False
+        self.want_scene = True
+
+    def close(self):
+        for _, _, mapping in self.buffers.values():
+            mapping.close()
+        self.buffers.clear()
+
+    def set_scene(self, sock, want_scene):
+        if self.scene_control and self.want_scene != want_scene:
+            send_control(sock, scene=int(want_scene))
+            self.want_scene = want_scene
+
+    def view(self, stack, buf_id, fd, shape, stride, offset):
+        if (
+            type(buf_id) is not int
+            or not 0 < buf_id <= 2**64 - 1
+            or type(stride) is not int
+            or type(offset) is not int
+        ):
+            raise ValueError("Invalid raw camera buffer registration")
+        layout = shape, stride, offset
+        if fd is None:
+            entry = self.buffers.get(buf_id)
+            if entry is None or entry[0] != layout:
+                raise ValueError("Unknown camera buffer or changed layout")
+            self.buffers.move_to_end(buf_id)
+            return entry[1]
+        if buf_id in self.buffers:
+            raise ValueError("Repeated raw camera buffer registration")
+        with ExitStack() as mapping:
+            image = pixels(fd, shape, stride, mapping, offset=offset, udmabuf=True)
+            self.buffers[buf_id] = (layout, image, mapping.pop_all())
+        if len(self.buffers) > BUFFER_CACHE_SIZE:
+            _, (_, _, mapping) = self.buffers.popitem(last=False)
+            stack.callback(mapping.close)
+        return image
 
 
 def address():
@@ -75,7 +127,7 @@ def parse_calibration(packet, headset=None):
     cameras, config = calibrated_cameras(packet["rig"], packet["metadata"], packet["device"])
     if [camera.shape for camera in cameras.values()] != [(1024, 1056)] * 2 + [(480, 640)] * 2:
         raise ValueError("Invalid Frame camera dimensions")
-    PalmBootstrap(config, None)
+    head_transform(config)
     return cameras, config
 
 
@@ -119,7 +171,7 @@ def pixels(fd, shape, stride, stack, *, offset=0, udmabuf=False):
     return np.ndarray(shape, np.uint8, buf, strides=(stride, 1))
 
 
-def frame(sock, cameras, previous, consume):
+def frame(sock, cameras, previous, consume, *, cache=None, want_scene=None):
     with ExitStack() as stack:
         pkt, fds = receive(sock, stack)
         seq, t, views = pkt["seq"], pkt["time"], pkt["views"]
@@ -131,31 +183,49 @@ def frame(sock, cameras, previous, consume):
             or not math.isfinite(t)
             or t <= 0
             or not isinstance(views, list)
-            or not 0 < len(views) == len(fds) <= 4
+            or not 0 < len(views) <= 4
             or storage not in (None, "udmabuf")
         ):
             raise ValueError("Invalid raw camera group")
         images = {}
-        for view, fd in zip(views, fds, strict=True):
-            if storage == "udmabuf":
+        used = set()
+        for index, view in enumerate(views):
+            if not isinstance(view, list):
+                raise ValueError("Invalid raw camera view")
+            buf_id, fd_index = None, index
+            if storage == "udmabuf" and len(view) == 5:
+                serial, stride, offset, buf_id, fd_index = view
+                if cache is None or buf_id is None:
+                    raise ValueError("Invalid raw camera buffer registration")
+            elif storage == "udmabuf":
                 serial, stride, offset = view
             else:
                 serial, stride = view
                 offset = 0
             if serial not in cameras or serial in images:
                 raise ValueError("Unknown or repeated raw camera")
-            images[serial] = pixels(
-                fd,
-                cameras[serial].shape,
-                stride,
-                stack,
-                offset=offset,
-                udmabuf=storage == "udmabuf",
-            )
+            if type(fd_index) is not int or not -1 <= fd_index < len(fds) or fd_index in used:
+                raise ValueError("Invalid raw camera descriptor index")
+            fd = None
+            if fd_index >= 0:
+                used.add(fd_index)
+                fd = fds[fd_index]
+            shape = cameras[serial].shape
+            if buf_id is not None:
+                images[serial] = cache.view(stack, buf_id, fd, shape, stride, offset)
+            else:
+                images[serial] = pixels(
+                    fd, shape, stride, stack, offset=offset, udmabuf=storage == "udmabuf"
+                )
+        if len(used) != len(fds):
+            raise ValueError("Unexpected raw camera descriptors")
         events = consume(kind, t, images)
         images.clear()
-    try:
-        sock.sendall(json.dumps({"release": seq}).encode())
-    except (ConnectionError, TimeoutError) as exc:
-        raise EOFError("Raw camera feed disconnected") from exc
+    fields = {"release": seq}
+    if cache is not None:
+        cache.scene_control |= pkt.get("scene_control") == 1
+        if cache.scene_control and want_scene is not None:
+            cache.want_scene = want_scene()
+            fields["scene"] = int(cache.want_scene)
+    send_control(sock, **fields)
     return seq, events
