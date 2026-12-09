@@ -37,21 +37,45 @@
                    ? index
                    : -1;
     };
-    // Steam Client public beta 1796257707 rebundled both dispatchers without changing how they
-    // handle input. Check each dispatcher independently since they serve different input paths.
-    const menuDispatchers = [
-        [ 808, 0x1f133423 ], [ 739, 0xb77c4e20 ], [ 739, 0x4b2d0d4f ] // Public beta 1796257707.
-    ];
-    const systemDispatchers = [
-        [ 184, 0x73f93858 ], [ 178, 0x647ca763 ], [ 178, 0x925c4abf ] // Public beta 1796257707.
-    ];
-    const reviewed = (fn, signatures) => {
+    const signature = fn => {
         const text = Function.prototype.toString.call(fn);
-        let hash = 2166136261;
-        for (let i = 0; i < text.length; ++i)
-            hash = Math.imul(hash ^ text.charCodeAt(i), 16777619) >>> 0;
-        return signatures.some(([ length, expected ]) =>
-                                   text.length === length && hash === expected);
+        const match = /^[^(]*\(\s*([^)]*)\s*\)\s*\{([\s\S]*)\}$/.exec(text);
+        if (!match)
+            return null;
+        const params = match[1].split(",").map(p => p.trim().split("=")[0].trim());
+        if (params.some(p => !/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(p)))
+            return null;
+        return {params, body : match[2]};
+    };
+    const escape = id => id.replace(/\$/g, "\\$");
+    const validMenuDispatcher = fn => {
+        const parsed = signature(fn);
+        if (!parsed || parsed.params.length < 4)
+            return false;
+        const [down, button, source, index] = parsed.params.slice(0, 4).map(escape);
+        return new RegExp(
+                   `this\\.GetEventTarget\\(\\s*${button}\\s*,\\s*${source}\\s*,\\s*${down}\\s*\\)`)
+                   .test(parsed.body) &&
+               new RegExp(`this\\.ChangeNavigationSource\\(\\s*${source}\\s*,\\s*${index}\\s*[,)]`)
+                   .test(parsed.body) &&
+               new RegExp(
+                   `\\{\\s*button\\s*:\\s*${button}\\s*,\\s*source\\s*:\\s*${source}\\s*[,}]`)
+                   .test(parsed.body) &&
+               parsed.body.includes("vgp_onbuttondown") && parsed.body.includes("vgp_onbuttonup");
+    };
+    const validSystemDispatcher = fn => {
+        const parsed = signature(fn);
+        if (!parsed || parsed.params.length !== 2)
+            return false;
+        const [btn, ctrl] = parsed.params.map(escape);
+        const call = name =>
+            new RegExp(`this\\.${name}\\(\\s*${btn}\\s*,\\s*${ctrl}\\s*\\)`).test(parsed.body);
+        const optional =
+            new RegExp(`(?:^|[^A-Za-z0-9_$])${
+                           ctrl}\\s*(?:===\\s*(?:void\\s+0|undefined)|==\\s*null)(?![A-Za-z0-9_$])`)
+                .test(parsed.body);
+        return call("OnButtonDown") && call("OnButtonUp") && optional &&
+               parsed.body.includes("KEYBOARD_SIMULATOR") && parsed.body.includes("GAMEPAD");
     };
     if (request.systemOnly) {
         const systemKey = "__controllerutilsSystemInputV1";
@@ -84,8 +108,7 @@
         }
         if (!system?.active) {
             const original = source.OnSystemButtonPress;
-            if (Object.hasOwn(source, "OnSystemButtonPress") ||
-                !reviewed(original, systemDispatchers))
+            if (Object.hasOwn(source, "OnSystemButtonPress") || !validSystemDispatcher(original))
                 throw new Error("Unsupported Steam system button dispatcher");
             const priorTap = system?.owner === request.owner ? system.tap : request.tap;
             let timer;
@@ -349,7 +372,7 @@
         if (Object.hasOwn(nav, name) || typeof nav[name] !== "function")
             throw new Error("Unexpected Steam input dispatch owner");
         const original = nav[name];
-        if (!reviewed(original, menuDispatchers))
+        if (!validMenuDispatcher(original))
             throw new Error("Unsupported Steam input dispatcher version");
         const sources = nav.m_rgGamepadInputSources?.filter(
             s => typeof s.HandleControllerInputMessages === "function" &&
