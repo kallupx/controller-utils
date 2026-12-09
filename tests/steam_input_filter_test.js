@@ -66,9 +66,12 @@ function harness({menu = dispatchSource, system = systemSource} = {}) {
         w: {AE: dispatch},
         Uh: trace,
         $Pe: assert,
+        eFe: assert,
         G: {},
         Ac: sourceTypes,
+        jc: sourceTypes,
         hc: dispatch,
+        gc: dispatch,
         sourceTypeChanged: type => systemSourceTypes.push(type),
         sourceChanged : (...args) => sources.push(args)
     });
@@ -218,11 +221,19 @@ function test(name, fn) {
     }
 }
 
-test("menu and system reject unknown dispatchers independently", () => {
+test("menu and system reject incompatible dispatchers independently", () => {
     const cases = [
         [
-            'menu', dispatchSource, "Suppressing ", "suppressing ",
+            'menu', dispatchSource, /^([^(]*\()([^,]+),([^,]+),([^,]+),/, "$1$2,$4,$3,",
             /Unsupported Steam input dispatcher version/
+        ],
+        [
+            'menu', dispatchSource, "vgp_onbuttondown", "vgp_onactiondown",
+            /Unsupported Steam input dispatcher version/
+        ],
+        [
+            'system', systemSource, /^([^(]*\()([^,]+),([^)]+)\)/, "$1$3,$2)",
+            /Unsupported Steam system button dispatcher/
         ],
         [
             'system', systemSource, "KEYBOARD_SIMULATOR", "KEYBOARD_simulator",
@@ -232,7 +243,6 @@ test("menu and system reject unknown dispatchers independently", () => {
     for (const [lease, source, before, after, error] of cases) {
         const unknown = source.replace(before, after);
         assert.notEqual(unknown, source);
-        assert.equal(unknown.length, source.length);
 
         const h = harness({[lease] : unknown});
         const [acquire, patched, other] = lease === 'menu' ? [ h.renew, h.menuPatched, h.system ]
@@ -241,6 +251,23 @@ test("menu and system reject unknown dispatchers independently", () => {
         assert.equal(patched(), false);
         assert.equal(other().active, true);
     }
+});
+
+test("rebundled dispatchers with renamed minified identifiers still work", () => {
+    const rebundledMenu =
+        "OnButtonActionInternal($a,$b,$c,$d,i,a,o,s,c,l){for(let x=this.m_rgCatchAllGamepadInput.length-1;x>=0;x--)if(this.m_rgCatchAllGamepadInput[x]($b,$a,i??!1))return;eFe(!!a==!!o,`mismatch`);let u=a,d=o;(u==null||d==null)&&([u,d]=this.GetEventTarget($b,$c,$a)),d?.BIsGamepadInputSuppressed()&&!s?Uh(`suppressed`):(this.ChangeNavigationSource($c,$d,c,l),this.BatchedUpdate(()=>gc(u,$a?`vgp_onbuttondown`:`vgp_onbuttonup`,{button:$b,source:$c,is_repeat:i})))}";
+    const rebundledSystem =
+        "OnSystemButtonPress($b,$i){let n=$i===void 0;n&&this.SetSourceType(jc.KEYBOARD_SIMULATOR);try{this.OnButtonDown($b,$i),this.OnButtonUp($b,$i)}finally{n&&this.SetSourceType(jc.GAMEPAD)}}";
+    const h = harness({menu : rebundledMenu, system : rebundledSystem});
+    assert.equal(h.renew().active, true);
+    assert.equal(h.system().active, true);
+    h.button(true, 1);
+    assert.equal(h.delivered.length, 0);
+    h.source.OnSystemButtonPress(27, 2);
+    assert.equal(h.delivered.length, 0);
+    h.system(true, 1);
+    assert.deepEqual(h.delivered.map(event => event.type),
+                     [ "vgp_onbuttondown", "vgp_onbuttonup" ]);
 });
 
 test("simulated system button passes through", () => {
@@ -630,5 +657,19 @@ test("menu prototype replacement is rejected", () => {
     Object.getPrototypeOf(h.nav).OnButtonActionInternal = function changedVersion() {};
     assert.throws(() => h.renew(), /Unsupported/);
     assert.equal(h.menuPatched(), false);
+});
+
+test("reinstalling same filter preserves leases while updated filter replaces it", () => {
+    const h = harness();
+    assert.equal(h.renew(true, {systemOnly : true, tap : 0}).active, true);
+    const first = h.context.__ctFilter;
+    const same = vm.runInContext(`(${filterSource})`, h.context);
+    assert.equal(same({serial, owner, enabled : true, systemOnly : true, tap : 0}).active, true);
+    assert.equal(h.context.__ctFilter, first);
+    const updatedSource = filterSource.replace('"use strict";', '"use strict";/*next*/');
+    const updated = vm.runInContext(`(${updatedSource})`, h.context);
+    assert.equal(updated({serial, owner, enabled : true, systemOnly : true, tap : 0}).active, true);
+    assert.equal(h.context.__ctFilter, updated);
+    assert.notEqual(h.context.__ctFilter, first);
 });
 console.log("steam input filter JS lifecycle tests passed");
