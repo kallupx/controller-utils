@@ -77,9 +77,12 @@ function harness({menu = dispatchSource, system = systemSource} = {}) {
         w : {AE : dispatch},
         Uh : trace,
         $Pe : check,
+        eFe : check,
         G : {},
         Ac : sourceTypes,
+        jc : sourceTypes,
         hc : dispatch,
+        gc : dispatch,
         sourceTypeChanged : type => systemSourceTypes.push(type),
         sourceChanged : (...args) => sources.push(args)
     });
@@ -183,26 +186,46 @@ function harness({menu = dispatchSource, system = systemSource} = {}) {
 }
 
 {
-    // A changed method of a familiar length must still fail closed. The other path can
-    // acquire its own lease when its dispatcher is known.
-    const unknownMenu = dispatchSource.replace("Suppressing ", "suppressing ");
-    const unknownSystem = systemSource.replace("KEYBOARD_SIMULATOR", "KEYBOARD_simulator");
-    assert.notEqual(unknownMenu, dispatchSource);
-    assert.notEqual(unknownSystem, systemSource);
-    assert.equal(unknownMenu.length, dispatchSource.length);
-    assert.equal(unknownSystem.length, systemSource.length);
+    // Incompatible dispatcher signatures must still fail closed. The other path can
+    // acquire its own lease when its dispatcher is valid.
+    for (const [before, after] of [[ /^([^(]*\()([^,]+),([^,]+),([^,]+),/, "$1$2,$4,$3," ],
+                                   [ "vgp_onbuttondown", "vgp_onactiondown" ]]) {
+        const unknownMenu = dispatchSource.replace(before, after);
+        assert.notEqual(unknownMenu, dispatchSource);
+        const menu = harness({menu : unknownMenu});
+        assert.throws(() => menu.renew(), /Unsupported Steam input dispatcher version/);
+        assert.equal(Object.hasOwn(menu.nav, "OnButtonActionInternal"), false);
+        assert.equal(menu.renew(true, {systemOnly : true, tap : 0}).active, true);
+    }
 
-    const menu = harness({menu : unknownMenu});
-    assert.throws(() => menu.renew(), /Unsupported Steam input dispatcher version/);
-    assert.equal(Object.hasOwn(menu.nav, "OnButtonActionInternal"), false);
-    assert.equal(menu.renew(true, {systemOnly : true, tap : 0}).active, true);
+    for (const [before, after] of [[ /^([^(]*\()([^,]+),([^)]+)\)/, "$1$3,$2)" ],
+                                   [ "KEYBOARD_SIMULATOR", "KEYBOARD_simulator" ]]) {
+        const unknownSystem = systemSource.replace(before, after);
+        assert.notEqual(unknownSystem, systemSource);
+        const system = harness({system : unknownSystem});
+        const source = system.nav.m_rgGamepadInputSources[0];
+        assert.throws(() => system.renew(true, {systemOnly : true, tap : 0}),
+                      /Unsupported Steam system button dispatcher/);
+        assert.equal(Object.hasOwn(source, "OnSystemButtonPress"), false);
+        assert.equal(system.renew().active, true);
+    }
+}
 
-    const system = harness({system : unknownSystem});
-    const source = system.nav.m_rgGamepadInputSources[0];
-    assert.throws(() => system.renew(true, {systemOnly : true, tap : 0}),
-                  /Unsupported Steam system button dispatcher/);
-    assert.equal(Object.hasOwn(source, "OnSystemButtonPress"), false);
-    assert.equal(system.renew().active, true);
+{
+    const rebundledMenu =
+        "OnButtonActionInternal($a,$b,$c,$d,i,a,o,s,c,l){for(let x=this.m_rgCatchAllGamepadInput.length-1;x>=0;x--)if(this.m_rgCatchAllGamepadInput[x]($b,$a,i??!1))return;eFe(!!a==!!o,`mismatch`);let u=a,d=o;(u==null||d==null)&&([u,d]=this.GetEventTarget($b,$c,$a)),d?.BIsGamepadInputSuppressed()&&!s?Uh(`suppressed`):(this.ChangeNavigationSource($c,$d,c,l),this.BatchedUpdate(()=>gc(u,$a?`vgp_onbuttondown`:`vgp_onbuttonup`,{button:$b,source:$c,is_repeat:i})))}";
+    const rebundledSystem =
+        "OnSystemButtonPress($b,$i){let n=$i===void 0;n&&this.SetSourceType(jc.KEYBOARD_SIMULATOR);try{this.OnButtonDown($b,$i),this.OnButtonUp($b,$i)}finally{n&&this.SetSourceType(jc.GAMEPAD)}}";
+    const h = harness({menu : rebundledMenu, system : rebundledSystem});
+    assert.equal(h.renew().active, true);
+    assert.equal(h.renew(true, {systemOnly : true, tap : 0}).active, true);
+    h.button(true, 1);
+    assert.equal(h.delivered.length, 0);
+    h.nav.m_rgGamepadInputSources[0].OnSystemButtonPress(27, 2);
+    assert.equal(h.delivered.length, 0);
+    h.renew(true, {systemOnly : true, tap : 1});
+    assert.deepEqual(h.delivered.map(event => event.type),
+                     [ "vgp_onbuttondown", "vgp_onbuttonup" ]);
 }
 
 {
