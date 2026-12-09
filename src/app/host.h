@@ -24,6 +24,7 @@ class NativeApplicationHost final : public ApplicationHost {
     ApplicationRegistration registration_;
     std::unique_ptr<SteamUiSession> keyboard_;
     std::unique_ptr<SteamUiSession> system_input_;
+    bool keyboard_pending_ = false;
     std::unique_ptr<ChildChannel> camera_switch_;
     std::unique_ptr<ChildChannel> update_job_;
     std::optional<double> update_idle_;
@@ -37,6 +38,7 @@ class NativeApplicationHost final : public ApplicationHost {
     uint32_t system_tap_ = 0;
     std::optional<double> system_confirmed_, system_sent_;
     void send_system_input(double now);
+    std::optional<std::string> handle_keyboard(const std::vector<FilterEvent> &events);
     std::unique_ptr<OpenVrShortcutBackend> shortcut_backend_;
     std::unique_ptr<NativeShortcuts> shortcuts_;
     bool closed_ = false;

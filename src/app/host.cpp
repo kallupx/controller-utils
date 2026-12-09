@@ -156,6 +156,7 @@ bool NativeApplicationHost::system_input(bool enabled) {
     const auto serial = enabled && controller ? controller->serial() : std::string();
     if (serial != system_serial_ || (system_input_ && !system_input_->running())) {
         auto old = std::move(system_input_);
+        keyboard_pending_ = false;
         system_serial_.clear();
         system_confirmed_.reset();
         system_sent_.reset();
@@ -191,45 +192,73 @@ void NativeApplicationHost::shortcut_progress(std::optional<double> amount) {
     else if (shortcuts_)
         shortcuts_->progress(std::nullopt);
 }
-void NativeApplicationHost::request_keyboard() {
-    if (!keyboard_) {
-        keyboard_ = steam_ui_("keyboard-shortcut", true);
-        if (!keyboard_)
-            throw std::runtime_error("Keyboard shortcut helper could not start");
+std::optional<std::string>
+NativeApplicationHost::handle_keyboard(const std::vector<FilterEvent> &events) {
+    for (const auto &event : events) {
+        if (const auto error = std::get_if<FilterError>(&event))
+            return error->message;
+        const auto &state = std::get<FilterState>(event);
+        if (!state.keyboard_overlay.empty()) {
+            auto overlay = runtime_.overlay;
+            vr::VROverlayHandle_t window = vr::k_ulOverlayHandleInvalid;
+            if (!overlay || overlay->FindOverlay(state.keyboard_overlay.c_str(), &window) ||
+                !window)
+                throw std::runtime_error("The focused window is no longer available");
+            const auto error = overlay->ShowKeyboardForOverlay(
+                window, vr::k_EGamepadTextInputModeNormal,
+                vr::k_EGamepadTextInputLineModeSingleLine,
+                vr::KeyboardFlag_Minimal | vr::KeyboardFlag_HideDoneKey |
+                    vr::KeyboardFlag_ShowArrowKeys,
+                "", 1024, "", 0);
+            if (error)
+                throw std::runtime_error("Could not open the window keyboard: " +
+                                         std::to_string(error));
+            overlay->SetKeyboardPositionForOverlay(window, {});
+        }
     }
+    return std::nullopt;
+}
+void NativeApplicationHost::request_keyboard() {
+    if (keyboard_ || keyboard_pending_)
+        return;
+    if (system_input_ && system_input_->running()) {
+        system_input_->request_keyboard();
+        keyboard_pending_ = true;
+        return;
+    }
+    keyboard_ = steam_ui_("keyboard-shortcut", true);
+    if (!keyboard_)
+        throw std::runtime_error("Keyboard shortcut helper could not start");
 }
 std::optional<std::string> NativeApplicationHost::keyboard_error() {
+    if (keyboard_pending_) {
+        if (!system_input_) {
+            keyboard_pending_ = false;
+            return std::nullopt;
+        }
+        try {
+            const auto events = system_input_->poll_keyboard();
+            if (events.empty()) {
+                if (!system_input_->running())
+                    keyboard_pending_ = false;
+                return std::nullopt;
+            }
+            keyboard_pending_ = false;
+            return handle_keyboard(events);
+        } catch (const std::exception &error) {
+            keyboard_pending_ = false;
+            return error.what();
+        }
+    }
     if (!keyboard_ || keyboard_->running())
         return std::nullopt;
     auto request = std::move(keyboard_);
     try {
         request->close();
-        for (const auto &event : request->poll()) {
-            if (const auto error = std::get_if<FilterError>(&event))
-                return error->message;
-            const auto &state = std::get<FilterState>(event);
-            if (!state.keyboard_overlay.empty()) {
-                auto overlay = runtime_.overlay;
-                vr::VROverlayHandle_t window = vr::k_ulOverlayHandleInvalid;
-                if (!overlay || overlay->FindOverlay(state.keyboard_overlay.c_str(), &window) ||
-                    !window)
-                    throw std::runtime_error("The focused window is no longer available");
-                const auto error = overlay->ShowKeyboardForOverlay(
-                    window, vr::k_EGamepadTextInputModeNormal,
-                    vr::k_EGamepadTextInputLineModeSingleLine,
-                    vr::KeyboardFlag_Minimal | vr::KeyboardFlag_HideDoneKey |
-                        vr::KeyboardFlag_ShowArrowKeys,
-                    "", 1024, "", 0);
-                if (error)
-                    throw std::runtime_error("Could not open the window keyboard: " +
-                                             std::to_string(error));
-                overlay->SetKeyboardPositionForOverlay(window, {});
-            }
-        }
+        return handle_keyboard(request->poll());
     } catch (const std::exception &error) {
         return error.what();
     }
-    return std::nullopt;
 }
 ui::AppInfo NativeApplicationHost::app_info() {
     return debug_.info(version_);
@@ -331,6 +360,7 @@ void NativeApplicationHost::log(const std::string &message) {
         debug_.event("App error: " + message);
 }
 void NativeApplicationHost::close_keyboard() {
+    keyboard_pending_ = false;
     auto request = std::move(keyboard_);
     if (request)
         request->close();

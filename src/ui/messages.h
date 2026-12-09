@@ -3,7 +3,6 @@
 #include "interaction/bindings.h"
 #include "interaction/pointer_angle.h"
 #include "interaction/trackpad_sensitivity.h"
-#include "platform/json.h"
 #include "popup_settings.h"
 #include <functional>
 #include <tuple>
@@ -73,7 +72,6 @@ struct Feedback {
 using Command = std::variant<Operation, KeyboardTyping, std::unique_ptr<Status>, AppInfo, Controls,
                              Feedback, BodyPose>;
 static_assert(sizeof(Command) <= 96);
-std::optional<Command> command(const json_object *object);
 
 struct Action {
     std::string name;

@@ -43,7 +43,7 @@ TEST(platform_runtime, behavior) {
            (std::filesystem::perms::owner_read | std::filesystem::perms::owner_write));
     const auto saved = root / "app/settings.json";
     auto options = ct::load_settings(saved);
-    assert(options.tracking_enabled && options.pointer_buttons == 0x80);
+    assert(options.tracking_enabled && options.bindings[ct::BindingAction::Toggle][0] == 0x80);
     assert(options.steam_shortcuts);
     assert(options.smoothing_ms == 20 && options.trackpad_sensitivity_percent == 100);
     options.brightness = 60;

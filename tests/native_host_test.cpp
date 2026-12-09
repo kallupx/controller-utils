@@ -15,6 +15,8 @@ struct Log {
     std::optional<std::string> keyboard_failure;
     std::string keyboard_overlay;
     unsigned system_requests = 0;
+    unsigned system_keyboard_requests = 0;
+    bool system_keyboard_ready = false;
     bool system_closed = false;
     uint32_t system_tap = 0;
 };
@@ -56,11 +58,15 @@ class SteamUi final : public ct::SteamUiSession {
     explicit SteamUi(std::shared_ptr<Log> log, bool system = false)
         : log_(std::move(log)), system_(system) {}
     bool running() const override {
-        return log_->keyboard_running;
+        return system_ ? true : log_->keyboard_running;
     }
     void send(const ct::FilterRequest &request) override {
         CHECK(system_ && request.system_only && request.enabled && !request.details);
         log_->system_tap = request.tap;
+    }
+    void request_keyboard() override {
+        CHECK(system_);
+        ++log_->system_keyboard_requests;
     }
     std::vector<ct::FilterEvent> poll() override {
         if (system_)
@@ -71,6 +77,16 @@ class SteamUi final : public ct::SteamUiSession {
             return {ct::FilterState{false, -1, "keyboard-shortcut", ct::monotonic_time(), "off",
                                     log_->keyboard_overlay}};
         return {};
+    }
+    std::vector<ct::FilterEvent> poll_keyboard() override {
+        CHECK(system_);
+        if (!log_->system_keyboard_ready)
+            return {};
+        log_->system_keyboard_ready = false;
+        if (log_->keyboard_failure)
+            return {ct::FilterError{*log_->keyboard_failure}};
+        return {ct::FilterState{false, -1, "TEST1234", ct::monotonic_time(), "off",
+                                log_->keyboard_overlay}};
     }
     void close() override {
         if (system_)
@@ -181,6 +197,19 @@ TEST(native_host, behavior) {
               log->system_requests == 1);
         host.shortcut("dashboard");
         CHECK(log->system_tap == 1);
+        host.request_keyboard();
+        host.request_keyboard();
+        CHECK(log->keyboard_requests == 0 && log->system_keyboard_requests == 1 &&
+              !host.keyboard_error());
+        log->system_keyboard_ready = true;
+        log->keyboard_failure = "reused keyboard failure";
+        CHECK(host.keyboard_error() == "reused keyboard failure");
+        CHECK(!host.keyboard_error() && host.system_input(true));
+        log->keyboard_failure.reset();
+        host.request_keyboard();
+        CHECK(log->system_keyboard_requests == 2 && log->keyboard_requests == 0);
+        log->system_keyboard_ready = true;
+        CHECK(!host.keyboard_error() && host.system_input(true));
         CHECK(!state.home_passthrough);
         for (bool enabled : {true, false}) {
             host.shortcut("passthrough");

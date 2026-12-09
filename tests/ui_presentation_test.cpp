@@ -14,33 +14,7 @@ template <class Function> void rejects(Function function) {
     }
     assert(rejected);
 }
-auto parse_command(const std::string &text) {
-    return ct::ui::command(ct::json::parse(text).get());
-}
 } // namespace
-
-TEST(ui_presentation, boundary) {
-    using namespace ct::ui;
-    assert(!parse_command(R"({"op":"unknown"})"));
-    assert(std::get<Operation>(*parse_command(R"({"op":"input_off"})")) == Operation::InputOff);
-    auto feedback = parse_command(
-        R"({"op":"tracking_feedback","active":true,"state":"realign","message":"View + Menu","time":42,"progress":0.5})");
-    assert(std::get<Feedback>(*feedback).progress == .5);
-    auto pose = parse_command(
-        R"({"op":"native_pose","time":42,"position_time":42,"orientation_time":42,"position":[0,0,-0.4],"orientation":[1,0,0,0]})");
-    assert(std::get<BodyPose>(*pose).optical_time == 42);
-    for (
-        const auto text :
-        {R"({"op":"controls","time":1,"buttons":4294967296})",
-         R"({"op":"controls","time":101,"buttons":1e100})",
-         R"({"op":"keyboard_typing","active":1})", R"({"op":"keyboard_typing","active":null})",
-         R"({"op":"tracking_feedback","active":true,"state":"other","message":"","time":1,"progress":0})",
-         R"({"op":"tracking_feedback","active":true,"state":"palm","message":"test","time":10,"progress":1.1})",
-         R"({"op":"tracking_feedback","active":true,"state":"palm","message":"test","time":10})",
-         R"({"op":"tracking_feedback","active":false,"extra":1})",
-         R"({"op":"native_pose","time":42,"position_time":42,"orientation_time":42,"position":[0,0,-0.4],"orientation":[0,0,0,0]})"})
-        rejects([&] { parse_command(text); });
-}
 
 TEST(ui_presentation, bounded_discrete_queues_and_latest_samples) {
     using namespace ct::ui;

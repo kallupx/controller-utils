@@ -154,13 +154,13 @@ TEST(settings, saved_defaults_legacy_binding_and_invalid_fields) {
     CHECK(legacy.brightness == 0 && legacy.smoothing_ms == 150 && !legacy.tracking_enabled &&
           !legacy.autostart && !legacy.pinned && !legacy.steam_shortcuts &&
           !legacy.automatic_updates);
-    CHECK_EQ(legacy.effective_bindings()[BindingAction::Toggle][0], 131200u);
+    CHECK_EQ(legacy.bindings[BindingAction::Toggle][0], 131200u);
     const auto saved = legacy.to_json();
     CHECK_EQ(json::integer(json::field(saved.get(), "pointer_buttons")), 131200);
     CHECK(!json::find(saved.get(), "bindings"));
-    CHECK_EQ(
-        parse(R"({"brightness":100,"smoothing_ms":40,"pointer_buttons":1000})").pointer_buttons,
-        1000u);
+    CHECK_EQ(parse(R"({"brightness":100,"smoothing_ms":40,"pointer_buttons":1000})")
+                 .bindings[BindingAction::Toggle][0],
+             1000u);
     for (auto invalid : {"[]", "null", "{}", R"({"brightness":100})", R"({"smoothing_ms":40})",
                          R"({"brightness":100,"smoothing_ms":40,"extra":1})"})
         CHECK_THROWS(std::invalid_argument, parse(invalid));

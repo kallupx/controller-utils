@@ -289,12 +289,15 @@ TEST(steam_ui, keyboard_reuses_connection_without_taking_the_input_lease) {
             const auto prior = log->count();
             client.request_keyboard();
             wait([&] {
-                for (const auto &event : client.poll())
+                for (const auto &event : client.poll_keyboard())
                     if (const auto *result = std::get_if<FilterState>(&event);
                         result && result->keyboard_overlay == *log->keyboard_overlay)
                         return !result->active && result->serial == "TEST1234";
                 return false;
             });
+            for (const auto &event : client.poll())
+                if (const auto *result = std::get_if<FilterState>(&event))
+                    assert(!active || result->active);
             const auto action = log->last();
             if (owner.empty())
                 owner = action.owner;

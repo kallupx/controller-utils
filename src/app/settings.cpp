@@ -87,6 +87,7 @@ Settings Settings::from_json(json_object *value) {
     result.pinned = flag("pinned", result.pinned);
     result.steam_shortcuts = flag("steam_shortcuts", result.steam_shortcuts);
     result.automatic_updates = flag("automatic_updates", result.automatic_updates);
+    uint32_t pointer_buttons = result.bindings[BindingAction::Toggle][0];
     json_object *binding = nullptr;
     if (json_object_object_get_ex(value, "pointer_buttons", &binding)) {
         if (!binding || json_object_get_type(binding) != json_type_int ||
@@ -94,25 +95,15 @@ Settings Settings::from_json(json_object *value) {
             uint64_t(json_object_get_int64(binding)) > ButtonMask ||
             (uint64_t(json_object_get_int64(binding)) & ~uint64_t(ButtonMask)))
             throw std::invalid_argument("invalid pointer binding");
-        result.pointer_buttons = uint32_t(json_object_get_int64(binding));
+        pointer_buttons = uint32_t(json_object_get_int64(binding));
     }
-    result.bindings[BindingAction::Toggle][0] = result.pointer_buttons;
+    result.bindings[BindingAction::Toggle][0] = pointer_buttons;
     json_object *values = nullptr;
-    if (json_object_object_get_ex(value, "bindings", &values)) {
+    if (json_object_object_get_ex(value, "bindings", &values))
         result.bindings.read(values);
-        result.pointer_buttons = result.bindings[BindingAction::Toggle][0];
-    } else if (!result.pointer_buttons)
+    else if (!pointer_buttons)
         throw std::invalid_argument("invalid pointer binding");
     return result;
-}
-Bindings Settings::effective_bindings() const {
-    auto values = bindings;
-    values[BindingAction::Toggle][0] = pointer_buttons;
-    return values;
-}
-void Settings::set_bindings(const Bindings &values) {
-    bindings = values;
-    pointer_buttons = values[BindingAction::Toggle][0];
 }
 json::Value Settings::to_json() const {
     json::Value result(json_object_new_object());
@@ -130,6 +121,7 @@ json::Value Settings::to_json() const {
     json::set(result.get(), "tracking_enabled", tracking_enabled);
     json::set(result.get(), "autostart", autostart);
     json::set(result.get(), "pinned", pinned);
+    const uint32_t pointer_buttons = bindings[BindingAction::Toggle][0];
     if (pointer_buttons & ~ButtonMask)
         throw std::invalid_argument("invalid pointer binding");
     json::set(result.get(), "pointer_buttons", uint64_t(pointer_buttons));
@@ -139,9 +131,8 @@ json::Value Settings::to_json() const {
     auto legacy = Bindings{};
     if (pointer_buttons)
         legacy[BindingAction::Toggle][0] = pointer_buttons;
-    const auto values = effective_bindings();
-    if (values != legacy)
-        values.write(result.get());
+    if (bindings != legacy)
+        bindings.write(result.get());
     return result;
 }
 } // namespace ct

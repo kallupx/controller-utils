@@ -210,13 +210,13 @@ TEST(application, routes_pointer_and_captures_alternate_in_dashboard) {
 
     host.pending = {BindingEdit{"capture", BindingAction::Toggle, 1}};
     s.reports({0x80, 0, 0x100, 0x20100, 0x20000, 0}, .05);
-    CHECK(s.app.options().effective_bindings()[BindingAction::Toggle][1] == 0x20100);
+    CHECK(s.app.options().bindings[BindingAction::Toggle][1] == 0x20100);
     CHECK(toggles() == 1);
     s.report(0x20100);
     CHECK(toggles() == 2);
     host.pending = {BindingEdit{"activation", BindingAction::Toggle, 1, BindingMode::Hold}};
     s.report(0x20100);
-    const auto saved = s.app.options().effective_bindings();
+    const auto &saved = s.app.options().bindings;
     CHECK(saved.activation(BindingAction::Toggle, 0) == Activation::Press);
     CHECK(saved.activation(BindingAction::Toggle, 1) == Activation::CustomHold);
     s.reports({0, 0x20100, 0}, .05);
@@ -565,11 +565,11 @@ TEST(application, pointer_capture_rejects_reserved_steam_and_recovers) {
     s.host.pending = {capture};
     s.reports({0, 0x10000, 0});
     CHECK(s.host.last_status().binding_message == "Reserved button. Choose a different binding.");
-    CHECK(s.app.options().pointer_buttons == 0x80u);
+    CHECK(s.app.options().bindings[BindingAction::Toggle][0] == 0x80u);
     s.action("steam_shortcuts");
     s.host.pending = {capture};
     s.reports({0, 0x20000, 0});
-    CHECK(s.app.options().pointer_buttons == 0x20000u);
+    CHECK(s.app.options().bindings[BindingAction::Toggle][0] == 0x20000u);
     s.action("steam_shortcuts");
     CHECK(s.app.options().steam_shortcuts);
 }

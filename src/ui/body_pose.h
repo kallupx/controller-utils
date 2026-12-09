@@ -1,10 +1,7 @@
 #pragma once
 #include "interaction/pose_math.h"
 #include "tracking/body_pose.h"
-#include <json-c/json.h>
 #include <stdexcept>
-#include <string>
-#include <string_view>
 
 namespace ct::ui {
 struct BodyPose {
@@ -19,23 +16,6 @@ struct BodyPose {
                now - orientation_time <= max_age;
     }
 };
-
-inline double number(json_object *object) {
-    if (!object || (json_object_get_type(object) != json_type_double &&
-                    json_object_get_type(object) != json_type_int))
-        throw std::runtime_error("pose values must be numbers");
-    const double value = json_object_get_double(object);
-    if (!std::isfinite(value))
-        throw std::runtime_error("pose values must be finite");
-    return value;
-}
-
-inline json_object *field(const json_object *object, const char *key) {
-    json_object *value = nullptr;
-    if (!json_object_object_get_ex(object, key, &value))
-        throw std::runtime_error(std::string("missing pose field: ") + key);
-    return value;
-}
 
 inline BodyPose body_pose(const BodyPoseMessage &input, const BodyPose &previous = {}) {
     BodyPose next{input.time, input.position_time, input.orientation_time};
@@ -68,31 +48,5 @@ inline BodyPose body_pose(const BodyPoseMessage &input, const BodyPose &previous
     next.model[10] = 1 - 2 * (x * x + y * y);
     (void)inverse_rigid(next.model);
     return next;
-}
-
-inline void parse_body_pose(const json_object *root, BodyPose &pose) {
-    if (!root || json_object_get_type(root) != json_type_object)
-        throw std::runtime_error("invalid renderer JSON");
-    auto operation = field(root, "op");
-    if (json_object_get_type(operation) != json_type_string)
-        throw std::runtime_error("invalid renderer operation");
-    const std::string_view op = json_object_get_string(operation);
-    if (op != "native_pose" || json_object_object_length(root) != 6)
-        throw std::runtime_error("unsupported renderer command");
-    BodyPoseMessage input{};
-    input.time = number(field(root, "time"));
-    input.position_time = number(field(root, "position_time"));
-    input.orientation_time = number(field(root, "orientation_time"));
-    const auto read = [&](const char *key, auto &values) {
-        const auto array = field(root, key);
-        if (json_object_get_type(array) != json_type_array ||
-            json_object_array_length(array) != values.size())
-            throw std::runtime_error("invalid body pose dimensions");
-        for (size_t i = 0; i < values.size(); ++i)
-            values[i] = number(json_object_array_get_idx(array, i));
-    };
-    read("position", input.position);
-    read("orientation", input.orientation);
-    pose = body_pose(input, pose);
 }
 } // namespace ct::ui

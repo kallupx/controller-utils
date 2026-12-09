@@ -113,8 +113,7 @@ bool Application::action(const std::string &name) {
         auto next = options_;
         next.*flag = !(options_.*flag);
         if (flag == &Settings::steam_shortcuts) {
-            const auto values = options_.effective_bindings();
-            const auto &toggle = values[BindingAction::Toggle];
+            const auto &toggle = options_.bindings[BindingAction::Toggle];
             if (std::any_of(toggle.begin(), toggle.end(),
                             [](auto mask) { return mask & SteamButton; })) {
                 problems_[Input] =
@@ -160,10 +159,11 @@ bool Application::action(const std::string &name) {
 }
 
 void Application::save_bindings(const Bindings &values) {
-    auto next = options_;
-    next.set_bindings(values);
-    if (values != options_.effective_bindings())
+    if (values != options_.bindings) {
+        auto next = options_;
+        next.bindings = values;
         update_options(std::move(next));
+    }
     bindings_.reset();
 }
 
@@ -172,7 +172,7 @@ void Application::apply_binding(uint32_t buttons) {
         binding_message_ = "Reserved button. Choose a different binding.";
         return;
     }
-    auto values = options_.effective_bindings();
+    auto values = options_.bindings;
     if (const auto conflict = values.conflict(capture_action_, capture_slot_, buttons)) {
         binding_message_ = std::string("Already bound to ") +
                            BindingDefinitions[binding_index(*conflict)].label + ".";
@@ -206,7 +206,7 @@ void Application::edit_binding(const ui::BindingEdit &edit) {
     } else if (kind == "clear") {
         apply_binding(0);
     } else if (kind == "activation") {
-        auto values = options_.effective_bindings();
+        auto values = options_.bindings;
         if (!mode || *mode > BindingMode::Hold || !values.set_mode(*action, capture_slot_, *mode))
             throw std::invalid_argument("Invalid binding activation.");
         if (const auto conflict =
@@ -216,10 +216,10 @@ void Application::edit_binding(const ui::BindingEdit &edit) {
                                " with this activation.";
             return;
         }
-        if (values != options_.effective_bindings())
+        if (values != options_.bindings)
             save_bindings(values);
     } else if (kind == "reset") {
-        auto values = options_.effective_bindings();
+        auto values = options_.bindings;
         values.reset_action(*action);
         for (size_t i = 0; i < BindingSlots; ++i)
             if (const auto conflict = values.conflict(*action, i, values[*action][i])) {
@@ -321,7 +321,7 @@ void Application::step(bool awake, bool connected, const std::vector<ControllerI
         bindings_.reset();
         previous_local_input_ = local_input;
     }
-    auto values = options_.effective_bindings();
+    auto values = options_.bindings;
     if (!in_dashboard) {
         // Only the reserved Steam chords run outside the local dashboard. A flat
         // Remote Play session can own input even when SteamVR has no scene PID.
@@ -380,7 +380,7 @@ void Application::step(bool awake, bool connected, const std::vector<ControllerI
                     binding_message_ = "No buttons captured.";
                 capture_.reset();
                 bindings_.reset();
-                bindings_.update(options_.effective_bindings(), eligible, latest_buttons_, time,
+                bindings_.update(options_.bindings, eligible, latest_buttons_, time,
                                  local_input && fresh);
                 last_status_ = 0;
             }
@@ -587,7 +587,7 @@ void Application::step(bool awake, bool connected, const std::vector<ControllerI
                                                       input->keyboard_health == "recovering")))),
             host_.update_info(options_.automatic_updates, !awake),
             options_.popup,
-            options_.effective_bindings(),
+            options_.bindings,
             binding_message_};
         if (!last_ui_status_ || !(status == *last_ui_status_)) {
             last_ui_status_ = status;

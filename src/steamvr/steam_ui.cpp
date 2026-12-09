@@ -106,11 +106,23 @@ std::vector<FilterEvent> SteamUiClient::poll() {
     }
     return result;
 }
+std::vector<FilterEvent> SteamUiClient::poll_keyboard() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<FilterEvent> result;
+    result.swap(keyboard_events_);
+    return result;
+}
 void SteamUiClient::publish(FilterEvent event) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (events_.size() == 128)
         throw std::runtime_error("Steam input filter event limit exceeded");
     events_.push_back(std::move(event));
+}
+void SteamUiClient::publish_keyboard(FilterEvent event) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (keyboard_events_.size() == 128)
+        throw std::runtime_error("Steam input filter event limit exceeded");
+    keyboard_events_.push_back(std::move(event));
 }
 void SteamUiClient::run() {
     std::unique_ptr<SteamUiConnection> connection;
@@ -172,7 +184,7 @@ void SteamUiClient::run() {
                                 throw std::runtime_error("Steam UI connection is unavailable");
                             result = connection->renew({serial_, owner_, false, true, true});
                         }
-                        publish(confirmation(result.get(), serial_, clock_()));
+                        publish_keyboard(confirmation(result.get(), serial_, clock_()));
                         continue;
                     }
                     cleanup_needed = cleanup_needed || enabled || typing;
@@ -187,7 +199,7 @@ void SteamUiClient::run() {
                 } catch (const std::exception &error) {
                     connection.reset();
                     if (keyboard) {
-                        publish(FilterError{bounded(error.what())});
+                        publish_keyboard(FilterError{bounded(error.what())});
                     } else if (last_error != error.what()) {
                         last_error = error.what();
                         publish(FilterError{bounded(last_error)});

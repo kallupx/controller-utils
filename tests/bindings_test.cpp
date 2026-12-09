@@ -50,16 +50,16 @@ TEST(bindings, behavior) {
     const auto legacy = json::parse(
         R"({"brightness":100,"smoothing_ms":20,"pointer_buttons":131200,"steam_shortcuts":false})");
     const auto migrated = Settings::from_json(legacy.get());
-    assert(migrated.effective_bindings()[Action::Toggle][0] == 0x20080);
+    assert(migrated.bindings[Action::Toggle][0] == 0x20080);
     assert(!migrated.steam_shortcuts);
-    assert(migrated.effective_bindings()[Action::Keyboard][0] == 0x10004);
+    assert(migrated.bindings[Action::Keyboard][0] == 0x10004);
     auto saved = migrated;
-    auto values = migrated.effective_bindings();
+    auto values = migrated.bindings;
     values[Action::Secondary] = {};
     for (auto alternate : {0x100u, 0u}) {
         values[Action::Toggle] = {0, alternate, 0};
-        saved.set_bindings(values);
-        CHECK(Settings::from_json(saved.to_json().get()).effective_bindings() == values);
+        saved.bindings = values;
+        CHECK(Settings::from_json(saved.to_json().get()).bindings == values);
     }
     assert(!values.conflict(Action::Restart, 0, 0x4040));
     assert(!values.conflict(Action::Dashboard, 0, SteamButton));
@@ -68,7 +68,7 @@ TEST(bindings, behavior) {
         const auto older = json::parse(R"({"brightness":100,"smoothing_ms":20,
             "bindings":{"realign":[16448,1,0],"restart":[16448,0,0],"passthrough":[65536,0,0]}})");
         auto preferences = Settings::from_json(older.get());
-        auto slots = preferences.effective_bindings();
+        auto slots = preferences.bindings;
         assert(slots.activation(Action::Realign, 1) == Activation::Realign);
         assert(slots.activation(Action::Restart, 0) == Activation::Restart);
         assert(slots.activation(Action::Passthrough, 0) == Activation::DoubleTap);
@@ -80,8 +80,8 @@ TEST(bindings, behavior) {
         assert(slots.conflict(Action::Restart, 0, 0x4040) == Action::Realign);
         assert(slots.set_mode(Action::Realign, 1, BindingMode::DoubleTap));
         assert(slots.set_mode(Action::Passthrough, 2, BindingMode::Press)); // An unbound slot
-        preferences.set_bindings(slots);
-        assert(Settings::from_json(preferences.to_json().get()).effective_bindings() == slots);
+        preferences.bindings = slots;
+        assert(Settings::from_json(preferences.to_json().get()).bindings == slots);
         assert(!slots.set_mode(Action::Select, 0, BindingMode::DoubleTap));
         slots.reset_action(Action::Restart);
         assert(slots.activation(Action::Restart, 0) == Activation::Restart);
