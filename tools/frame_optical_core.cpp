@@ -560,8 +560,9 @@ std::optional<Fix> LedTracker::update(double t, const Images &images, bool illum
     time_ = t;
     bearing.reset();
     const bool predicted = last_ && t - last_time_ < .15;
-    auto fix = illuminated && prior ? associate(t, images, true, prior, resume, predicted, true)
-                                    : std::nullopt;
+    auto fix = illuminated && prior && predicted && !resume
+                   ? associate(t, images, true, prior, resume, predicted, true)
+                   : std::nullopt;
     if (!fix)
         fix = associate(t, images, illuminated, prior, resume, predicted, false);
     else

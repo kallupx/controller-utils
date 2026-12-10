@@ -4,6 +4,9 @@
 namespace ct::ui {
 ControllerPointer::ControllerPointer(Vr &runtime, EventSink events)
     : vr(runtime), emit(std::move(events)) {
+    refresh_eyes();
+}
+void ControllerPointer::refresh_eyes() {
     if (vr.system)
         for (size_t i = 0; i < projection.size(); ++i) {
             const auto eye = static_cast<vr::EVREye>(i);

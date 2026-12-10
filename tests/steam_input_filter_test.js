@@ -541,6 +541,12 @@ test("menu lease suppresses and restores physical analog input", () => {
     assert.equal(analog.calls.length, 3);
     h.advance(1001);
     assert.equal(down.Dispatch, original);
+    assert.equal(h.renew().active, true);
+    h.controllers[0].strSerialNumber = "OTHER00000001";
+    analog.Dispatch(19, 2, 160, 95);
+    assert.equal(down.Dispatch, original);
+    assert.equal(analog.calls.length, 4);
+    assert.equal(h.menuPatched(), false);
 });
 
 test("keyboard replacement restores patched dispatchers", () => {

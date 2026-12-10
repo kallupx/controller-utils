@@ -315,24 +315,33 @@ struct Session {
             scene.ir = fix->first;
             scene.led = fix->second;
             scene.reset = std::exchange(reset, false);
-            process.enable();
-            palm.submit(std::exchange(scene, {}));
+            const bool was_reset = scene.reset;
+            try {
+                process.enable();
+                palm.submit(std::exchange(scene, {}));
+            } catch (const std::system_error &error) {
+                reset |= was_reset;
+                retry_palm(error);
+            }
         }
         return output;
+    }
+    void retry_palm(const std::system_error &error) {
+        if (error.code().value() != EAGAIN)
+            throw;
+        const double now = monotonic_time();
+        retry = now + .25;
+        if (now >= next_palm_log) {
+            debug.record("Palm helper launch failed: " + std::string(error.what()));
+            next_palm_log = now + 10;
+        }
     }
     void harvest() {
         std::optional<PalmPose> pose;
         try {
             pose = palm.harvest(raw_time(), needs_seed && !reset);
         } catch (const std::system_error &error) {
-            if (error.code().value() != EAGAIN)
-                throw;
-            const double now = monotonic_time();
-            retry = now + .25;
-            if (now >= next_palm_log) {
-                debug.record("Palm helper launch failed: " + std::string(error.what()));
-                next_palm_log = now + 10;
-            }
+            retry_palm(error);
         }
         if (!pose)
             return;

@@ -375,6 +375,12 @@ TEST(tracked_input, behavior) {
     b.trigger = .6f;
     assert(ct::input_transition(a, b, 50.01));
     b.trigger = 0;
+    b.pad_x = .2f;
+    assert(!ct::input_transition(a, b, 50.01));
+    a.buttons = b.buttons = 16;
+    assert(ct::input_transition(a, b, 50.01));
+    a.buttons = b.buttons = 0;
+    b.pad_x = 0;
     b.pose_time = 49.8;
     assert(ct::input_transition(a, b, 50.01));
 }

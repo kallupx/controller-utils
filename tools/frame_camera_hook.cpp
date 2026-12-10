@@ -177,14 +177,14 @@ struct Camera {
     unsigned width, height;
     size_t dma_size;
     std::string serial;
-    std::atomic<int> device{-1};
+    std::atomic<int> device{-1}, retired{-1};
     double last_sof = 0;
     std::optional<LumaPlane> isp_luma = std::nullopt;
     uint32_t stride = 0;
     std::array<Metadata, VIDEO_MAX_FRAME> metadata{};
     size_t next_metadata = 0;
     std::mutex stream{};
-    uint64_t generation = 0;
+    uint64_t generation = 0, retired_generation = 0;
 };
 
 struct Backing {
@@ -341,16 +341,19 @@ class CameraHook {
 
     bool camera_fd(int fd) const {
         return fd >= 0 && std::any_of(cameras.begin(), cameras.end(), [fd](const auto &camera) {
-                   return camera.device.load() == fd;
+                   return camera.device.load() == fd || camera.retired.load() == fd;
                });
     }
 
     void clear(size_t index, View &view, Requeues &requeues) {
         if (view.dma)
             sync_read(view.dma.get(), DMA_BUF_SYNC_END);
-        if (view.queue.length)
-            requeues.jobs[requeues.count++] = {index, view.device, cameras[index].generation,
-                                               view.queue, view.planes};
+        if (view.queue.length) {
+            const auto &camera = cameras[index];
+            const auto gen = view.device == camera.retired.load() ? camera.retired_generation
+                                                                  : camera.generation;
+            requeues.jobs[requeues.count++] = {index, view.device, gen, view.queue, view.planes};
+        }
         view = {};
     }
 
@@ -366,7 +369,11 @@ class CameraHook {
             auto &camera = cameras[job.camera];
             // A stream reset cancels any QBUF detached before the reset.
             const std::lock_guard stream(camera.stream);
-            if (camera.device.load() != job.device || camera.generation != job.generation)
+            const bool active =
+                camera.device.load() == job.device && camera.generation == job.generation;
+            const bool retiring =
+                camera.retired.load() == job.device && camera.retired_generation == job.generation;
+            if (!active && !retiring)
                 continue;
             job.buffer.m.planes = job.planes.data();
             if (ioctl_next()(job.device, VIDIOC_QBUF, &job.buffer) < 0)
@@ -376,15 +383,31 @@ class CameraHook {
 
     void reset_camera(size_t index, Requeues &requeues) {
         auto &camera = cameras[index];
+        const int active = camera.device.load();
         ++camera.generation;
         camera.last_sof = 0;
         for (auto &entry : camera.metadata)
             entry.reset();
-        leased.views[index].queue = {};
+        if (leased.views[index].device == active)
+            leased.views[index].queue = {};
         for (auto &group : pending) {
-            group.views[index].queue = {};
+            if (group.views[index].device == active)
+                group.views[index].queue = {};
             clear(group, requeues);
         }
+    }
+
+    void reset_retired(size_t index) {
+        auto &camera = cameras[index];
+        const int old = camera.retired.exchange(-1);
+        if (old < 0)
+            return;
+        ++camera.retired_generation;
+        if (leased.views[index].device == old)
+            leased.views[index].queue = {};
+        for (auto &group : pending)
+            if (group.views[index].device == old)
+                group.views[index].queue = {};
     }
 
     bool control(std::string_view message, Requeues &requeues) {
@@ -749,6 +772,8 @@ class CameraHook {
                     reset_camera(i, requeues);
                     cameras[i].device.store(-1);
                 }
+                if (cameras[i].retired.load() == fd)
+                    reset_retired(i);
             }
         }
         const auto same_fd = [fd](const auto &entry) {
@@ -834,6 +859,8 @@ class CameraHook {
                         reset_camera(i, requeues);
                         camera.device.store(-1);
                     }
+                    if (camera.retired.load() == fd)
+                        reset_retired(i);
                     if (!valid || !formats[i] || pixels.width != camera.width ||
                         pixels.height != camera.height || pixels.pixelformat != formats[i])
                         continue;
@@ -845,8 +872,17 @@ class CameraHook {
                     if (!plane.fits(camera.width, camera.height,
                                     std::min<size_t>(first.sizeimage, camera.dma_size)))
                         continue;
-                    if (camera.device.load() >= 0)
-                        reset_camera(i, requeues);
+                    if (const int old = camera.device.load(); old >= 0) {
+                        reset_retired(i);
+                        camera.retired_generation = camera.generation;
+                        camera.retired.store(old);
+                        ++camera.generation;
+                        camera.last_sof = 0;
+                        for (auto &entry : camera.metadata)
+                            entry.reset();
+                        for (auto &group : pending)
+                            clear(group, requeues);
+                    }
                     camera.stride = plane.stride;
                     camera.device.store(fd);
                 }
@@ -863,9 +899,11 @@ class CameraHook {
             return next(fd, request, arg);
         if (request == VIDIOC_S_FMT || request == SetPlaneLayout || request == VIDIOC_REQBUFS)
             return configure(fd, request, arg);
-        const auto camera = std::find_if(cameras.begin(), cameras.end(), [fd](const auto &item) {
-            return item.device.load() == fd;
-        });
+        auto camera = std::find_if(cameras.begin(), cameras.end(),
+                                   [fd](const auto &item) { return item.device.load() == fd; });
+        if (fd >= 0 && camera == cameras.end())
+            camera = std::find_if(cameras.begin(), cameras.end(),
+                                  [fd](const auto &item) { return item.retired.load() == fd; });
         if (fd < 0 || camera == cameras.end())
             return next(fd, request, arg);
 
@@ -883,11 +921,13 @@ class CameraHook {
                     request == VIDIOC_DQBUF ? static_cast<v4l2_buffer *>(arg) : nullptr;
                 if (!result && (!buffer || (buffer->type == Capture && buffer->m.planes))) {
                     const std::lock_guard guard(mutex);
-                    if (camera->device.load() == fd) {
-                        if (buffer)
+                    if (buffer) {
+                        if (camera->device.load() == fd)
                             dequeue(index, *buffer, requeues);
-                        else
-                            reset_camera(index, requeues);
+                    } else if (camera->device.load() == fd) {
+                        reset_camera(index, requeues);
+                    } else if (camera->retired.load() == fd) {
+                        reset_retired(index);
                     }
                 }
             }
@@ -901,7 +941,7 @@ class CameraHook {
         if (buffer.type == Capture && buffer.memory == V4L2_MEMORY_DMABUF && buffer.length == 2 &&
             buffer.m.planes) {
             const std::lock_guard guard(mutex);
-            if (camera->device.load() == fd) {
+            if (camera->device.load() == fd || camera->retired.load() == fd) {
                 service_reader(requeues);
                 const std::array<View *, 3> views = {&leased.views[index], &pending[0].views[index],
                                                      &pending[1].views[index]};

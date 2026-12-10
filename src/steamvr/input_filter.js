@@ -420,9 +420,7 @@
                 const positions = new Map();
                 const wrappers =
                     dispatchers.map((callbacks, kind) => function(pad, sourceOrIndex, controller) {
-                        if (now() >= lease.deadline ||
-                            (kind === 2 ? !source.m_rgControllers?.has(index)
-                                        : controllerIndex(lease.serial) !== index)) {
+                        if (now() >= lease.deadline || controllerIndex(lease.serial) !== index) {
                             lease.close();
                             return originals[kind].apply(this, arguments);
                         }

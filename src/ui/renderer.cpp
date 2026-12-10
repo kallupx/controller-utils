@@ -185,6 +185,8 @@ struct Scene {
                 running = false;
                 dashboard.emit(ct::ui::Quit{});
             }
+            if (event.eventType == vr::VREvent_IpdChanged)
+                pointer.refresh_eyes();
             if (event.eventType == vr::VREvent_StandingZeroPoseReset ||
                 event.eventType == vr::VREvent_SeatedZeroPoseReset ||
                 event.eventType == vr::VREvent_ChaperoneUniverseHasChanged) {

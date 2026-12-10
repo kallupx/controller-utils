@@ -14,6 +14,7 @@ struct ControllerPointer {
     std::array<Matrix, 2> head_from_eye;
 
     ControllerPointer(Vr &runtime, EventSink events);
+    void refresh_eyes();
     bool accept(const Command &command);
     void set_enabled(bool value);
     void grips(const steamvr::GripState &state);

@@ -291,6 +291,17 @@ TEST(optical_worker, led_roi_dark_dimming_and_bearing) {
         baseline(tracker, off.views, before, true);
         CHECK(bool(track(tracker, weak.views, moved, true)) == (brightness == 25));
     }
+    tracker.reset();
+    baseline(tracker, dark.views);
+    Exposure wake(c);
+    const auto real_led = add(Led, {.17, 0, 0});
+    wake.point(real_led);
+    for (size_t i = 0; i < 2; ++i) {
+        const auto p = c[i].project(Led);
+        wake.pixel(i, std::nearbyint(p[0]), std::nearbyint(p[1]), 220);
+    }
+    const auto recovered = track(tracker, wake.views, Led, true);
+    CHECK(recovered && distance(recovered->point, real_led) < .005);
 }
 
 TEST(optical_worker, centroid_and_kannala_brandt_precision) {
