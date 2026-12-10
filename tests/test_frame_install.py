@@ -75,6 +75,24 @@ class InstallerServicesTest(InstallerFixture):
         with patch("time.sleep"):
             installer.start_service("steamvr.service")
 
+    def test_steamvr_retries_a_failed_dependency_once(self):
+        dependency = subprocess.CompletedProcess(["systemctl"], 1, "", "Dependency failed")
+        inactive = subprocess.CompletedProcess(["systemctl"], 0, "inactive")
+        started = subprocess.CompletedProcess(["systemctl"], 0)
+        systemctl = self.mock("systemctl", side_effect=[dependency, inactive, started])
+        with patch("time.sleep") as delay:
+            installer.start_service("steamvr.service")
+            delay.assert_called_once_with(2)
+        systemctl.side_effect = [dependency, inactive, dependency, inactive]
+        with (
+            patch("time.sleep") as delay,
+            contextlib.redirect_stderr(io.StringIO()) as notice,
+            self.assertRaises(subprocess.CalledProcessError),
+        ):
+            installer.start_service("steamvr.service")
+        delay.assert_called_once_with(2)
+        self.assertIn("Dependency failed", notice.getvalue())
+
     def test_readiness_requires_camera_and_supported_gate_sockets(self):
         optical, input_gate, beam = drivers = [
             f"@controller-utils.{name}.v1.{os.getuid()}" for name in ("optical", "input", "beam")

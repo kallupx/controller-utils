@@ -174,6 +174,7 @@ def calibration(source, package=None):
 def start_service(unit):
     result = systemctl("start", unit, check=False, capture=True)
     deadline = time.monotonic() + 20
+    retried_steamvr = False
     while result.returncode and time.monotonic() < deadline:
         state = systemctl("show", unit, "-p", "ActiveState", "--value", capture=True).stdout.strip()
         if state == "active":
@@ -181,10 +182,20 @@ def start_service(unit):
         if state == "activating":
             time.sleep(0.2)
             continue
-        # An irreversible stop on a dependency can still block this start (systemctl exit 4).
-        if result.returncode != 4 or state not in ("inactive", "deactivating"):
+        if result.returncode == 4 and state in ("inactive", "deactivating"):
+            # An irreversible stop on a dependency can still block this start.
+            time.sleep(0.2)
+        elif (
+            unit == "steamvr.service"
+            and result.returncode == 1
+            and state in ("inactive", "failed")
+            and not retried_steamvr
+        ):
+            # Gamescope can fail to reacquire the seat immediately after shutdown.
+            retried_steamvr = True
+            time.sleep(2)
+        else:
             break
-        time.sleep(0.2)
         result = systemctl("start", unit, check=False, capture=True)
     if result.returncode:
         if result.stderr:
