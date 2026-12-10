@@ -14,13 +14,39 @@ class Provider final : public vr::IServerTrackedDeviceProvider {
     ct::FileDescriptor listener, peer;
     std::unique_ptr<ct::TrackedInput> tracked;
     ct::optical::Packet current;
-    double last = 0;
+    double next_accept = 0;
+    bool pending = false;
     void release() {
         if (tracked)
             tracked->yield();
         peer.reset();
         current = {};
-        last = 0;
+        next_accept = 0;
+        pending = false;
+    }
+    bool flush(double t) {
+        if (!pending)
+            return true;
+        try {
+            if (!tracked->register_device(current.serial)) {
+                release();
+                return false;
+            }
+        } catch (const std::exception &) {
+            release();
+            return false;
+        }
+        const bool fresh = (current.input.flags & 3u) == 3u &&
+                           ct::wire::fresh_input_time(current.input.time, t) &&
+                           ct::wire::fresh_input_time(current.input.pose_time, t);
+        if (!fresh) {
+            tracked->yield();
+            pending = false;
+        } else if (tracked->device_index() != vr::k_unTrackedDeviceIndexInvalid) {
+            pending = false;
+            ct::publish_input(*tracked, current.input, t, current.trackpad_sensitivity_percent);
+        }
+        return true;
     }
 
   public:
@@ -54,7 +80,11 @@ class Provider final : public vr::IServerTrackedDeviceProvider {
     void RunFrame() override {
         if (!listener)
             return;
+        const auto t = now();
         if (!peer) {
+            if (t < next_accept)
+                return;
+            next_accept = t + .05;
             peer.reset(accept4(listener.get(), nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC));
             if (!peer)
                 return;
@@ -63,8 +93,6 @@ class Provider final : public vr::IServerTrackedDeviceProvider {
                 return;
             }
         }
-        const auto t = now();
-        bool updated = false;
         for (int i = 0; i < 32; ++i) {
             ct::optical::Packet p{};
             const auto n = recv(peer.get(), &p, sizeof(p), MSG_TRUNC | MSG_DONTWAIT);
@@ -74,29 +102,29 @@ class Provider final : public vr::IServerTrackedDeviceProvider {
                 release();
                 return;
             }
+            const auto last = current.input.time;
             if (!std::isfinite(p.input.session_start) || p.input.session_start <= 0 ||
                 !ct::wire::app_input(p.input, t, last,
                                      last ? current.input.session_start : p.input.session_start))
                 continue;
-            try {
-                if (!tracked->register_device(p.serial)) {
-                    release();
-                    return;
-                }
-            } catch (const std::exception &) {
+            if (!std::memchr(p.serial, '\0', sizeof(p.serial))) {
                 release();
                 return;
             }
+            if (last && std::strcmp(p.serial, current.serial) != 0) {
+                release();
+                return;
+            }
+            if (pending && ct::input_transition(current.input, p.input, t) && !flush(t))
+                return;
             current = p;
-            last = current.input.time;
-            ct::publish_input(*tracked, current.input, t, current.trackpad_sensitivity_percent);
-            updated = true;
+            pending = true;
         }
-        if (updated)
+        if (!flush(t))
             return;
-        if (last && t - last <= .15)
-            ct::publish_input(*tracked, current.input, t, current.trackpad_sensitivity_percent);
-        else
+        if ((current.input.flags & 3u) != 3u ||
+            !ct::wire::fresh_input_time(current.input.time, t) ||
+            !ct::wire::fresh_input_time(current.input.pose_time, t))
             tracked->yield();
     }
     bool ShouldBlockStandbyMode() override {

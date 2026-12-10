@@ -12,6 +12,7 @@
 #include "steamvr/module.h"
 #include "steamvr/compatibility.h"
 
+namespace ct::ui {
 inline double native_time() {
     timespec time{};
     if (clock_gettime(CLOCK_MONOTONIC_RAW, &time))
@@ -37,13 +38,11 @@ inline vr::HmdMatrix34_t matrix34(const ct::Matrix &input) {
 }
 
 struct Vr {
-    ct::Runtime *shared = nullptr;
     vr::IVRSystem *system = nullptr;
     vr::IVROverlay *overlay = nullptr;
     ct::steamvr::ControllerInput controller_input;
     Vr() = default;
-    explicit Vr(ct::Runtime &runtime)
-        : shared(&runtime), system(runtime.system), overlay(runtime.overlay) {
+    explicit Vr(ct::Runtime &runtime) : system(runtime.system), overlay(runtime.overlay) {
         if (!system || !overlay)
             throw std::logic_error("Renderer requires the shared overlay runtime");
         try {
@@ -63,11 +62,6 @@ struct Vr {
     }
     Vr(const Vr &) = delete;
     Vr &operator=(const Vr &) = delete;
-    void *interface(const char *version) {
-        if (!shared)
-            throw std::logic_error("Renderer requires the shared runtime");
-        return shared->interface(version);
-    }
     std::optional<ct::Matrix> head() {
         vr::TrackedDevicePose_t pose{};
         system->GetDeviceToAbsoluteTrackingPose(vr::TrackingUniverseStanding, .011f, &pose, 1);
@@ -83,3 +77,4 @@ inline void check(vr::EVROverlayError error, const char *operation) {
         throw std::runtime_error(std::string("body overlay ") + operation + ": " +
                                  std::to_string(error));
 }
+} // namespace ct::ui

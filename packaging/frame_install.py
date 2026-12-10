@@ -2,13 +2,12 @@
 """Install a shared-camera package for the active Steam Frame channel."""
 
 import argparse
-import fcntl
+import errno
 import hashlib
 import json
 import os
 import platform
 import re
-import runpy
 import shutil
 import signal
 import stat
@@ -19,12 +18,31 @@ import time
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 
+if __name__ == "__main__":
+    # Interpreter caches are outside the signed package manifest.
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from frame_common import (  # noqa: E402
+    BASE,
+    CHANNELS,
+    GATES,
+    HOOK_NAMES,
+    atomic_write,
+    camera_device_warning,
+    file_lock,
+    load_debug,
+    os_release,
+    socket_paths,
+    steamos_branch,
+    unix_listeners,
+)
+
 VR = Path("/opt/steamvr/bin/linuxarm64")
 PALM = Path(
     "/opt/steamvr/drivers/cv/resources/minControllerFeatureNNModel/K2V3/"
     "2024-12-13_16-02_StereoSQRT2-half-WithLongSleevesSynthetic_ch199_partial_AU_WU.onnx"
 )
-BASE = Path.home() / ".local/share/controller-utils"
 DEBUG = None
 UNITS = Path.home() / ".local/share/systemd/user"
 RULE = Path("/etc/udev/rules.d/70-controller-utils.rules")
@@ -75,7 +93,7 @@ def verify_package(package):
     record = json.loads((package / "frame-package.json").read_bytes())
     if (
         record["schema"] != 1
-        or record["channel"] not in ("stable", "beta")
+        or record["channel"] not in CHANNELS
         or not re.fullmatch(r"[0-9]{8}\.[0-9]+", record["steamos_build"])
     ):
         raise ValueError("Invalid Frame package")
@@ -156,6 +174,7 @@ def calibration(source, package=None):
 def start_service(unit):
     result = systemctl("start", unit, check=False, capture=True)
     deadline = time.monotonic() + 20
+    retried_steamvr = False
     while result.returncode and time.monotonic() < deadline:
         state = systemctl("show", unit, "-p", "ActiveState", "--value", capture=True).stdout.strip()
         if state == "active":
@@ -163,10 +182,20 @@ def start_service(unit):
         if state == "activating":
             time.sleep(0.2)
             continue
-        # An irreversible stop on a dependency can still block this start (systemctl exit 4).
-        if result.returncode != 4 or state not in ("inactive", "deactivating"):
+        if result.returncode == 4 and state in ("inactive", "deactivating"):
+            # An irreversible stop on a dependency can still block this start.
+            time.sleep(0.2)
+        elif (
+            unit == "steamvr.service"
+            and result.returncode == 1
+            and state in ("inactive", "failed")
+            and not retried_steamvr
+        ):
+            # Gamescope can fail to reacquire the seat immediately after shutdown.
+            retried_steamvr = True
+            time.sleep(2)
+        else:
             break
-        time.sleep(0.2)
         result = systemctl("start", unit, check=False, capture=True)
     if result.returncode:
         if result.stderr:
@@ -193,24 +222,19 @@ def stop_services(*, check=True):
 
 
 def ready(required_gates):
-    runtime = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"))
-    names = ("optical", *required_gates)
-    expected = {f"@controller-utils.{name}.v1.{os.getuid()}" for name in names}
-    camera_runtime = runpy.run_path(str(BASE / "app/optical/frame_camera_runtime.py"))
-    if warning := camera_runtime["camera_device_warning"]():
+    sockets = socket_paths()
+    expected = {sockets[name] for name in ("optical", *required_gates)}
+    if warning := camera_device_warning():
         # XRService can abort before creating its socket when the kernel has no camera devices.
         print(warning, file=sys.stderr, flush=True)
         if DEBUG:
             DEBUG["record"]("Setup: " + warning)
     else:
-        expected.add(str(runtime / "controller-utils-camera.sock"))
+        expected.add(sockets["camera"])
     deadline = time.monotonic() + 90
     listening = set()
     while time.monotonic() < deadline:
-        entries = (
-            line.split(maxsplit=7) for line in Path("/proc/net/unix").read_text().splitlines()
-        )
-        listening = {parts[7] for parts in entries if len(parts) == 8 and parts[3] == "00010000"}
+        listening = unix_listeners()
         if expected <= listening:
             return
         time.sleep(0.2)
@@ -227,19 +251,6 @@ def ready(required_gates):
     raise RuntimeError("SteamVR did not start all Controller Utils connections")
 
 
-def atomic_text(path, content, mode):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", delete=False) as out:
-        temporary = Path(out.name)
-        try:
-            out.write(content)
-            out.flush()
-            os.fchmod(out.fileno(), mode)
-            os.replace(temporary, path)
-        finally:
-            temporary.unlink(missing_ok=True)
-
-
 def legacy_installation():
     if not any(item.exists() or item.is_symlink() for item in LEGACY):
         return False
@@ -251,36 +262,25 @@ def legacy_installation():
     return True
 
 
-def retire_legacy(sources, receipt, migrate, missing, required_gates):
+def retire_legacy(sources, receipt, required_gates):
     stop_services()
     try:
-        if migrate:
-            command("sudo", "-n", str(LEGACY_UPDATER), "--confirm")
-            if not all(policy_present(path, source) for path, source in sources.items()):
-                raise RuntimeError("Legacy migration did not install the Frame policies")
-            created = {RULE.name, *(path.name for path in missing)}
-        else:
-            command("sudo", str(LEGACY_UPDATER), "--uninstall")
-            created = set()
-            if not policy_present(RULE, sources[RULE]):
-                command("sudo", "install", "-m", "0644", sources[RULE], RULE)
-                reload_rules()
-                created.add(RULE.name)
-        if created:
+        command("sudo", str(LEGACY_UPDATER), "--uninstall")
+        if not policy_present(RULE, sources[RULE]):
+            command("sudo", "install", "-m", "0644", sources[RULE], RULE)
+            reload_rules()
             owned = set(json.loads(receipt.read_text())) if receipt.is_file() else set()
-            atomic_text(receipt, json.dumps(sorted(owned | created)), 0o600)
+            atomic_write(receipt, json.dumps(sorted(owned | {RULE.name})), 0o600)
     finally:
         start_services()
     ready(required_gates)
 
 
-def validate_calibration(package, data, camera_config):
+def validate_calibration(package, camera_config):
     command(
-        sys.executable,
-        "-B",
-        package / "app/optical/frame_camera_runtime.py",
-        "--validate-calibration",
-        data,
+        package / "app/optical/frame_optical_worker",
+        "--check-calibration",
+        "-",
         input=camera_config,
     )
 
@@ -336,39 +336,79 @@ def service_files():
     )
 
 
-@contextmanager
 def setup_lock(data):
-    with (data / "frame-install.lock").open("a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise RuntimeError(
-                "Another Controller Utils setup is running. Wait for it to finish before trying again."
-            ) from None
+    return file_lock(
+        data / "frame-install.lock",
+        "Another Controller Utils setup is running. Wait for it to finish before trying again.",
+    )
+
+
+@contextmanager
+def rollback_step():
+    try:
         yield
+    except BaseException as error:
+        print(f"Controller Utils rollback: {error}", file=sys.stderr)
 
 
-def install(
-    package, camera_config, unattended=False, migrate=False, required_gates=("input", "beam")
-):
+class BackupTransaction:
+    def __init__(self, base):
+        self.directory = Path(tempfile.mkdtemp(prefix="previous-frame-", dir=base))
+        self.saved = {}
+
+    @staticmethod
+    def move_path(source, target):
+        try:
+            os.replace(source, target)
+        except OSError as error:
+            if error.errno != errno.EXDEV or source.is_dir() and not source.is_symlink():
+                raise
+            with tempfile.TemporaryDirectory(dir=target.parent) as temp:
+                staged = Path(temp) / "file"
+                shutil.copy2(source, staged, follow_symlinks=False)
+                os.replace(staged, target)
+            source.unlink()
+
+    def save(self, path, *, move=False):
+        saved = self.directory / f"{len(self.saved)}-{path.name}"
+        if path.exists() or path.is_symlink():
+            if move:
+                self.move_path(path, saved)
+            else:
+                shutil.copy2(path, saved)
+        elif move:
+            return False
+        self.saved[path] = saved
+        return True
+
+    def rollback(self):
+        for path, saved in reversed(self.saved.items()):
+            with rollback_step():
+                if saved.exists() or saved.is_symlink():
+                    self.move_path(saved, path)
+                else:
+                    path.unlink(missing_ok=True)
+
+    def prune(self):
+        for previous in self.directory.parent.glob("previous-frame-*"):
+            if previous != self.directory and not previous.is_symlink() and previous.is_dir():
+                try:
+                    shutil.rmtree(previous)
+                except OSError as error:
+                    print(f"Could not remove old Controller Utils backup: {error}", file=sys.stderr)
+
+
+def install(package, camera_config, unattended=False, required_gates=GATES):
     data, app = BASE / "app-data", BASE / "app"
     data.mkdir(parents=True, exist_ok=True, mode=0o700)
     with setup_lock(data):
-        validate_calibration(package, data, camera_config)
+        validate_calibration(package, camera_config)
         sources = policy_sources(package)
         legacy = legacy_installation()
         missing = [path for path, source in sources.items() if not policy_present(path, source)]
-        if migrate and (
-            not legacy
-            or command(
-                "sudo", "-n", str(LEGACY_UPDATER), "--repair-status", capture=True
-            ).stdout.strip()
-            != "controller-utils-frame-migration-v1"
-        ):
-            raise ValueError("The signed legacy migration authorization is unavailable.")
         if unattended and (legacy or missing):
             raise ValueError("This upgrade needs administrator authorization. Run install.py.")
-        if not migrate and (legacy or missing):
+        if legacy or missing:
             command("sudo", "-v")
         driver = BASE / "native-driver"
         if (driver.exists() or driver.is_symlink()) and (
@@ -377,50 +417,48 @@ def install(
             raise ValueError("Existing driver path belongs to another installation")
         if app.is_symlink():
             raise ValueError("Existing app directory is a symlink")
-        backup = Path(tempfile.mkdtemp(prefix="previous-frame-", dir=BASE))
-        stage = backup / "replacement"
-        shutil.copytree(package / "app", stage)
         launcher = BASE / "controller-utils"
         config = data / "camera-calibration.json"
         camera_env, merged_env, input_env, drop_ins = service_files()
         receipt = data / "frame-policies.json"
         owned = set(json.loads(receipt.read_text())) if receipt.is_file() else set()
         managed = {launcher, config, camera_env, merged_env, input_env, DESKTOP, receipt, *drop_ins}
-        old = {}
         for item in managed:
             if item.is_symlink() or (item.exists() and not item.is_file()):
                 raise ValueError(f"Unsafe setup path {item}")
-            if item.is_file():
-                saved = backup / item.name
-                shutil.copy2(item, saved)
-                old[item] = saved
-        updater = LEGACY_UNIT
-        legacy_enabled = systemctl("is-enabled", "--quiet", updater, check=False).returncode == 0
-        moved = installed = driver_created = False
+        transaction = BackupTransaction(BASE)
+        backup = transaction.directory
+        stage = backup / "replacement"
+        shutil.copytree(package / "app", stage)
+        for item in sorted(managed):
+            transaction.save(item)
+        legacy_enabled = (
+            systemctl("is-enabled", "--quiet", LEGACY_UNIT, check=False).returncode == 0
+        )
+        stopped = installed = driver_created = False
         created_policies = []
         try:
             if legacy_enabled:
-                systemctl("disable", updater)
+                systemctl("disable", LEGACY_UNIT)
             stop_services()
-            if app.exists():
-                app.rename(backup / "app")
-                moved = True
+            stopped = True
+            moved = transaction.save(app, move=True)
             stage.rename(app)
             installed = True
             shutil.copy2(package / "controller-utils", backup / "launcher-next")
             os.replace(backup / "launcher-next", launcher)
-            atomic_text(config, camera_config, 0o600)
-            optical = app / "optical"
-            atomic_text(
+            atomic_write(config, camera_config, 0o600)
+            camera_hook, input_hook = (app / "optical" / name for name in HOOK_NAMES)
+            atomic_write(
                 camera_env,
-                f"LD_PRELOAD={optical}/frame_camera_hook.so:{optical}/frame_input_hook.so\n"
+                f"LD_PRELOAD={camera_hook}:{input_hook}\n"
                 f"CONTROLLER_UTILS_CAMERA_CALIBRATION={config}\n",
                 0o600,
             )
             merged_env.unlink(missing_ok=True)
-            atomic_text(input_env, f"LD_PRELOAD={optical}/frame_input_hook.so\n", 0o600)
+            atomic_write(input_env, f"LD_PRELOAD={input_hook}\n", 0o600)
             for path, contents in drop_ins.items():
-                atomic_text(path, contents, 0o644)
+                atomic_write(path, contents, 0o644)
             if not driver.is_symlink():
                 driver.symlink_to("app/native-driver", target_is_directory=True)
                 driver_created = True
@@ -429,13 +467,13 @@ def install(
             systemctl("daemon-reload")
             start_services()
             ready(required_gates)
-            for path in () if migrate else missing:
+            for path in missing:
                 command("sudo", "install", "-m", "0644", sources[path], path)
                 created_policies.append(path)
             if RULE in created_policies:
                 reload_rules()
             if created_policies:
-                atomic_text(
+                atomic_write(
                     receipt,
                     json.dumps(sorted(owned | {path.name for path in created_policies})),
                     0o600,
@@ -443,29 +481,29 @@ def install(
             if not moved:
                 command(app / "controller-utils", "--register")
         except BaseException:
-            stop_services(check=False)
+            with rollback_step():
+                stop_services(check=False)
             if installed:
-                app.rename(backup / "failed")
-            if moved:
-                (backup / "app").rename(app)
+                with rollback_step():
+                    app.rename(backup / "failed")
             if driver_created:
-                command(VR / "vrpathreg", "removedriver", driver, check=False)
-                driver.unlink()
-            for item in managed:
-                if item in old:
-                    os.replace(old[item], item)
-                else:
-                    item.unlink(missing_ok=True)
+                with rollback_step():
+                    command(VR / "vrpathreg", "removedriver", driver, check=False)
+                    driver.unlink()
+            if stopped:
+                transaction.rollback()
             if legacy_enabled:
-                systemctl("enable", updater, check=False)
-            systemctl("daemon-reload")
-            try:
+                with rollback_step():
+                    systemctl("enable", LEGACY_UNIT, check=False)
+            with rollback_step():
+                systemctl("daemon-reload")
+            with rollback_step():
                 remove_policies(created_policies)
-            finally:
+            with rollback_step():
                 start_services()
             raise
         if legacy:
-            retire_legacy(sources, receipt, migrate, missing, required_gates)
+            retire_legacy(sources, receipt, required_gates)
         old_unit = UNITS / LEGACY_UNIT
         if (
             not old_unit.is_symlink()
@@ -474,6 +512,7 @@ def install(
         ):
             old_unit.unlink()
             systemctl("daemon-reload")
+        transaction.prune()
     print(f"Controller Utils installed. Previous files are in {backup}.")
 
 
@@ -504,42 +543,48 @@ def uninstall(package):
                 raise ValueError(f"Existing Steam service configuration differs at {drop}")
         if paths:
             command("sudo", "-v")
-        backup = Path(tempfile.mkdtemp(prefix="removed-frame-", dir=BASE))
+        transaction = BackupTransaction(BASE)
         files = (app, launcher, camera_env, merged_env, input_env, receipt, *drop_ins)
-        driver_removed = False
-        command(app / "controller-utils", "--unregister")
+        driver_removed = unregistered = False
+        policies_to_restore = ()
         try:
+            command(app / "controller-utils", "--unregister")
+            unregistered = True
             stop_services()
+            policies_to_restore = paths
             remove_policies(paths)
             command(VR / "vrpathreg", "removedriver", driver)
             driver_removed = True
             driver.unlink()
             for path in files:
-                if path.exists():
-                    path.rename(backup / path.name)
+                transaction.save(path, move=True)
             systemctl("daemon-reload")
             start_services()
         except BaseException:
-            stop_services(check=False)
-            for path in files:
-                saved = backup / path.name
-                if saved.exists():
-                    saved.rename(path)
-            try:
+            if unregistered:
+                with rollback_step():
+                    stop_services(check=False)
+                transaction.rollback()
                 if driver_removed:
-                    if not driver.is_symlink():
-                        driver.symlink_to("app/native-driver", target_is_directory=True)
-                    command(VR / "vrpathreg", "adddriver", driver)
-                for path in paths:
-                    if not policy_present(path, sources[path]):
-                        command("sudo", "install", "-m", "0644", sources[path], path)
-                if RULE in paths:
-                    reload_rules()
-            finally:
-                systemctl("daemon-reload")
-                start_services()
-            command(app / "controller-utils", "--register")
+                    with rollback_step():
+                        if not driver.is_symlink():
+                            driver.symlink_to("app/native-driver", target_is_directory=True)
+                        command(VR / "vrpathreg", "adddriver", driver)
+                for path in policies_to_restore:
+                    with rollback_step():
+                        if not policy_present(path, sources[path]):
+                            command("sudo", "install", "-m", "0644", sources[path], path)
+                if RULE in policies_to_restore:
+                    with rollback_step():
+                        reload_rules()
+                with rollback_step():
+                    systemctl("daemon-reload")
+                with rollback_step():
+                    start_services()
+                with rollback_step():
+                    command(app / "controller-utils", "--register")
             raise
+        transaction.prune()
     print(f"Controller Utils was removed. Settings and calibration remain in {data}.")
 
 
@@ -562,33 +607,28 @@ def main():
     action.add_argument("--check", action="store_true", help="Check the Frame without installing")
     action.add_argument("--uninstall", action="store_true", help="Remove Controller Utils")
     action.add_argument("--unattended", action="store_true", help=argparse.SUPPRESS)
-    action.add_argument("--legacy-migration", action="store_true", help=argparse.SUPPRESS)
-    action.add_argument("--expect-branch", help=argparse.SUPPRESS)
+    parser.add_argument("--expect-branch", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if os.geteuid() == 0:
         raise ValueError("Run this installer as the Steam Frame user")
     package = Path(__file__).resolve().parent
     channel, build_id = verify_package(package)
     if (BASE / "app-data/debug-capture.json").is_file():
-        DEBUG = runpy.run_path(str(package / "app/optical/frame_debug.py"))
+        DEBUG = load_debug(package / "app")
         mode = "check" if args.check else "uninstall" if args.uninstall else "install"
         DEBUG["record"](f"Setup {mode} started package_channel={channel} package_build={build_id}")
-    branch = command("atomupd-manager", "tracked-branch", capture=True).stdout.strip()
     variant = command("atomupd-manager", "tracked-variant", capture=True).stdout.strip()
     if platform.machine() != "aarch64" or variant != "vr":
         raise ValueError(f"This package requires Steam Frame's {channel} channel")
-    if args.expect_branch is not None and (
-        args.expect_branch != branch or branch in ("stable", "beta")
-    ):
+    branch = steamos_branch() if not args.uninstall or args.expect_branch is not None else None
+    if args.expect_branch is not None and (args.expect_branch != branch or branch in CHANNELS):
         raise ValueError("The SteamOS channel changed during setup. Run the installer again.")
     if args.uninstall:
         uninstall(package)
         if DEBUG:
             DEBUG["record"]("Uninstall finished")
         return
-    if not re.fullmatch(r"[a-z][a-z0-9._-]{0,63}", branch):
-        raise ValueError("Could not identify the SteamOS channel")
-    if branch in ("stable", "beta"):
+    if branch in CHANNELS:
         if branch != channel:
             raise ValueError(f"This package requires Steam Frame's {channel} channel")
     else:
@@ -596,17 +636,12 @@ def main():
             raise ValueError(
                 "Setup on an untested SteamOS channel requires the SteamOS Beta package"
             )
-        if args.unattended or args.legacy_migration:
+        if args.unattended:
             raise ValueError("Setup on an untested SteamOS channel requires interactive consent")
         if not confirm_untested_channel(branch, args.check):
             print("Setup cancelled.")
             return
-    installed = {
-        key: value.strip('"')
-        for key, _, value in (
-            line.partition("=") for line in Path("/etc/os-release").read_text().splitlines()
-        )
-    }
+    installed = os_release()
     if installed.get("BUILD_ID") != build_id:
         print(
             f"Package tested on SteamOS {build_id}. Running {installed.get('BUILD_ID', 'unknown')}."
@@ -614,8 +649,10 @@ def main():
     camera_config = calibration(args.calibration, package)
     if DEBUG:
         DEBUG["record"]("Setup loaded camera calibration")
+    if args.check:
+        validate_calibration(package, camera_config)
     compatibility = command(package / "frame-compatibility", check=False)
-    gates = {0: ("input", "beam"), 3: ("beam",), 4: ("input",), 5: ()}.get(compatibility.returncode)
+    gates = {0: GATES, 3: ("beam",), 4: ("input",), 5: ()}.get(compatibility.returncode)
     if gates is None:
         compatibility.check_returncode()
     if DEBUG:
@@ -634,13 +671,7 @@ def main():
     if args.check:
         print(f"Frame {branch} package preflight passed")
     else:
-        install(
-            package,
-            camera_config,
-            args.unattended,
-            args.legacy_migration,
-            gates,
-        )
+        install(package, camera_config, args.unattended, gates)
     if DEBUG:
         DEBUG["record"]("Setup finished")
 

@@ -3,9 +3,9 @@
 #include "interaction/bindings.h"
 #include "interaction/pointer_angle.h"
 #include "interaction/trackpad_sensitivity.h"
-#include "platform/json.h"
 #include "popup_settings.h"
 #include <functional>
+#include <tuple>
 #include <variant>
 #include <vector>
 
@@ -17,22 +17,46 @@ struct KeyboardTyping {
 struct SoftwareUpdate {
     std::string message;
     bool automatic, busy, ready;
+
+    bool operator==(const SoftwareUpdate &other) const {
+        return std::tie(message, automatic, busy, ready) ==
+               std::tie(other.message, other.automatic, other.busy, other.ready);
+    }
 };
 struct Status {
-    std::string message, pointer_label;
+    std::string message;
     bool enabled, binding_capture, steam_shortcuts, autostart, pinned;
-    double brightness, smoothing;
-    int pointer_buttons, pointer_angle_deg, trackpad_sensitivity_percent;
+    int smoothing;
+    int pointer_angle_deg, trackpad_sensitivity_percent;
     std::optional<bool> gamepad_connected, status_attention;
     std::optional<SoftwareUpdate> update;
     PopupSettings popup;
     Bindings bindings;
     std::string binding_message;
+
+  private:
+    auto fields() const -> decltype(auto) {
+        return std::tie(message, enabled, binding_capture, steam_shortcuts, autostart, pinned,
+                        smoothing, pointer_angle_deg, trackpad_sensitivity_percent,
+                        gamepad_connected, status_attention, update, popup.size, popup.position,
+                        bindings, binding_message);
+    }
+
+  public:
+    bool operator==(const Status &other) const {
+        return fields() == other.fields();
+    }
 };
 struct AppInfo {
     std::string version;
     bool recording = false, debug_available = false, debug_busy = false;
     std::string debug_message;
+
+    bool operator==(const AppInfo &other) const {
+        return std::tie(version, recording, debug_available, debug_busy, debug_message) ==
+               std::tie(other.version, other.recording, other.debug_available, other.debug_busy,
+                        other.debug_message);
+    }
 };
 struct Controls {
     double time;
@@ -45,9 +69,9 @@ struct Feedback {
     std::string state, message;
     double time = 0, progress = -1;
 };
-using Command =
-    std::variant<Operation, KeyboardTyping, Status, AppInfo, Controls, Feedback, BodyPose>;
-std::optional<Command> command(json_object *object);
+using Command = std::variant<Operation, KeyboardTyping, std::unique_ptr<Status>, AppInfo, Controls,
+                             Feedback, BodyPose>;
+static_assert(sizeof(Command) <= 96);
 
 struct Action {
     std::string name;
@@ -75,11 +99,10 @@ struct BindingEdit {
     std::optional<BindingMode> mode = {};
 };
 struct OriginChanged {
-    std::array<float, 12> transform;
+    std::array<double, 12> transform;
 };
 struct Quit {};
 using Event = std::variant<Action, PointerEnabled, PointerAngle, TrackpadSensitivity, PopupChanged,
                            KeyboardState, OriginChanged, BindingEdit, Quit>;
 using EventSink = std::function<void(Event)>;
-json::Value event_json(const Event &event);
 } // namespace ct::ui

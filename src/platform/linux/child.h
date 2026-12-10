@@ -28,6 +28,7 @@ class ChildProcess final : public ChildChannel {
     std::optional<int> status_;
     std::optional<std::string> failure_;
     bool input_closed_ = false, output_closed_ = false;
+    json::Tokener parser_ = json::tokener();
     std::string buffer_;
     std::deque<std::pair<json::Value, size_t>> messages_;
     size_t queued_bytes_ = 0;

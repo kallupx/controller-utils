@@ -50,7 +50,7 @@ int main(int argc, char **argv) {
             if (count != pixels.size())
                 throw std::runtime_error("Incomplete stereo image pair");
             std::transform(pixels.begin(), pixels.end(), normalized.begin(),
-                           [](unsigned char pixel) { return pixel / 255.0f; });
+                           [](unsigned char pixel) { return pixel * (1.0f / 255.0f); });
             auto features = model.Run(Ort::RunOptions{nullptr}, inputs, &tensor, 1, outputs, 4);
             for (const auto &feature : features) {
                 const auto info = feature.GetTensorTypeAndShapeInfo();

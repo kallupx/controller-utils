@@ -1,6 +1,5 @@
 #include "runtime.h"
 #include "compatibility.h"
-#include "module.h"
 #include <array>
 #include <cstring>
 #include <dlfcn.h>
@@ -85,12 +84,21 @@ std::optional<unsigned> Runtime::primary_dashboard_device() {
     }
     return std::nullopt;
 }
+const steamvr::Module &Runtime::vrclient_module(const void *address) {
+    if (!initialized_)
+        throw std::logic_error("OpenVR runtime is closed");
+    if (!vrclient_module_)
+        vrclient_module_ = steamvr::Module::loaded(address, steamvr::compatibility::VrClient.path);
+    if (!vrclient_module_->contains(address, 1))
+        throw std::runtime_error("Native shared module is unavailable");
+    return *vrclient_module_;
+}
 uint64_t Runtime::path_handle(const char *name) {
     if (!name || !*name)
         throw std::invalid_argument("OpenVR path is empty");
-    const auto table = interface("FnTable:IVRPaths_002");
-    const auto module = steamvr::Module::loaded(table, steamvr::compatibility::VrClient.path);
-    const auto functions = steamvr::read_functions<4>(table, module);
+    const auto table = paths_ ? paths_ : interface("FnTable:IVRPaths_002");
+    const auto functions = steamvr::read_functions<4>(table, vrclient_module(table));
+    paths_ = table;
     const auto convert = reinterpret_cast<int (*)(uint64_t *, char *)>(functions[2]);
     uint64_t handle = 0;
     if (convert(&handle, const_cast<char *>(name)) || !handle)
@@ -114,6 +122,8 @@ bool Runtime::set_menu_cursor(MenuCursor mode) {
 }
 void Runtime::close() {
     set_menu_cursor(MenuCursor::Inactive);
+    paths_ = nullptr;
+    vrclient_module_.reset();
     if (initialized_) {
         initialized_ = false;
         shutdown_();

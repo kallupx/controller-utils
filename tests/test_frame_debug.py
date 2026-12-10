@@ -45,6 +45,8 @@ class FrameDebugTest(unittest.TestCase):
         with (
             tempfile.TemporaryDirectory() as directory,
             patch.object(Path, "home", return_value=Path(directory)),
+            patch.object(debug, "steamos_branch", return_value="private-branch"),
+            patch.object(debug, "unix_listeners", return_value=set()),
         ):
             home = Path(directory)
             data, downloads = home / "app-data", home / "Downloads"
@@ -105,6 +107,8 @@ class FrameDebugTest(unittest.TestCase):
             report = target.read_text()
             for part in (
                 "Capture still active",
+                "channel=unknown",
+                "Listening sockets optical=False input=False beam=False camera=False",
                 "Camera ready",
                 "registered cameras=5",
                 "passthrough accessory connected=0",
@@ -120,6 +124,7 @@ class FrameDebugTest(unittest.TestCase):
             ):
                 self.assertIn(part, report)
             self.assertNotIn("PRIVATE", report)
+            self.assertNotIn("private-branch", report)
             self.assertNotIn("STREAMOFF", report)
             with patch.object(
                 debug, "journal", side_effect=subprocess.TimeoutExpired("journalctl", 8)

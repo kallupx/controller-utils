@@ -2,6 +2,8 @@
 #include "runtime.h"
 #include <algorithm>
 #include <cmath>
+#include <cinttypes>
+#include <cstdio>
 #include <iostream>
 
 namespace ct {
@@ -132,8 +134,12 @@ bool TouchpadCursor::update(vr::IVROverlay &overlay, const RigidPose &head) {
         if (std::abs(current - next) <= current * .005f)
             return true;
         // Arm the guard before writing. An interrupted write can leave either width in use.
-        guard->send(std::to_string(handle) + " " + std::to_string(width.original) + " " +
-                    std::to_string(current) + " " + std::to_string(next) + "\n");
+        char message[96];
+        const int length = std::snprintf(message, sizeof(message), "%" PRIu64 " %.9g %.9g %.9g\n",
+                                         handle, width.original, current, next);
+        if (length < 0 || size_t(length) >= sizeof(message))
+            return false;
+        guard->send(std::string(message, size_t(length)));
         if (overlay.SetOverlayWidthInMeters(handle, next))
             return false;
         width.previous = current;

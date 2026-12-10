@@ -1,10 +1,9 @@
+#include "test_harness.h"
 #include "steamvr/ui_gate.h"
 #include "steamvr/code.h"
 #include "steamvr/image.h"
-#include <cassert>
 #include <cstring>
 #include <elf.h>
-#include <iostream>
 #include <stdexcept>
 #include <string>
 
@@ -73,70 +72,62 @@ std::string image(size_t window, size_t plt_size = 0x40,
 std::string digest(const std::string &data, size_t window) {
     return ct::steamvr::code_signature(data.data() + window, 128);
 }
-template <class F> void rejects(F fn) {
-    bool failed = false;
-    try {
-        fn();
-    } catch (const std::exception &) {
-        failed = true;
-    }
-    assert(failed);
-}
 } // namespace
-int main() {
+TEST(resilience_gates, behavior) {
     using namespace ct::steamvr;
     auto first = image(0x1100);
     auto second = image(0x1400, 0x80);
     const auto signature = digest(first, 0x1100);
-    rejects([&] { resolve_gate_layout(GateKind::Input, first); });
+    CHECK_THROWS(std::exception, resolve_gate_layout(GateKind::Input, first));
     auto a = resolve_gate_reviewed(GateKind::Input, first, signature.c_str());
     auto b = resolve_gate_reviewed(GateKind::Input, second, "other reviewed context", 11,
                                    signature.c_str());
-    assert(a.site == 0x112c && a.cave == 0x480);
-    assert(b.site == 0x142c && b.cave == 0x4c0);
+    CHECK(a.site == 0x112c && a.cave == 0x480);
+    CHECK(b.site == 0x142c && b.cave == 0x4c0);
     uint32_t branch;
     std::memcpy(&branch, b.redirect.data(), 4);
-    assert(branch == aarch64_branch(b.site, b.cave));
+    CHECK(branch == aarch64_branch(b.site, b.cave));
     std::memcpy(&branch, b.payload.data() + 20, 4);
-    assert(branch == aarch64_branch(b.cave + 20, b.site + 4));
+    CHECK(branch == aarch64_branch(b.cave + 20, b.site + 4));
     auto duplicate = first;
     std::memcpy(duplicate.data() + 0x1500, first.data() + 0x1100, 128);
-    rejects([&] { resolve_gate_reviewed(GateKind::Input, duplicate, signature.c_str()); });
-    auto changed = first;
-    changed[0x1100] ^= 1;
-    rejects([&] { resolve_gate_reviewed(GateKind::Input, changed, signature.c_str()); });
-    auto following = first;
-    following[0x1100 + 48] ^= 1;
-    rejects([&] { resolve_gate_reviewed(GateKind::Input, following, signature.c_str()); });
-    auto occupied = first;
-    occupied[0x480] = 1;
-    rejects([&] { resolve_gate_reviewed(GateKind::Input, occupied, signature.c_str()); });
+    CHECK_THROWS(std::exception,
+                 resolve_gate_reviewed(GateKind::Input, duplicate, signature.c_str()));
+    for (size_t offset : {0x1100, 0x1100 + 48, 0x480}) {
+        auto modified = first;
+        modified[offset] ^= 1;
+        CHECK_THROWS(std::exception,
+                     resolve_gate_reviewed(GateKind::Input, modified, signature.c_str()));
+    }
     auto tail = image(0x1100, 0x40, GateKind::Beam);
     const auto beam_signature = digest(tail, 0x1100);
-    rejects([&] { resolve_gate_layout(GateKind::Beam, tail); });
+    CHECK_THROWS(std::exception, resolve_gate_layout(GateKind::Beam, tail));
     const auto beam = resolve_gate_reviewed(GateKind::Beam, tail, beam_signature.c_str());
-    assert(beam.site == 0x1140 && beam.cave == 0x2850);
+    CHECK(beam.site == 0x1140 && beam.cave == 0x2850);
     auto moved = image(0x1500, 0x40, GateKind::Beam);
     const auto relocated = resolve_gate_reviewed(GateKind::Beam, moved, beam_signature.c_str());
-    assert(relocated.site == 0x1540 && relocated.cave == 0x2850);
+    CHECK(relocated.site == 0x1540 && relocated.cave == 0x2850);
     std::memcpy(&branch, relocated.payload.data() + 52, 4);
-    assert(branch == aarch64_branch(relocated.cave + 52, relocated.site + 4));
+    CHECK(branch == aarch64_branch(relocated.cave + 52, relocated.site + 4));
     auto duplicate_beam = tail;
     std::memcpy(duplicate_beam.data() + 0x1500, tail.data() + 0x1100, 128);
-    rejects([&] { resolve_gate_reviewed(GateKind::Beam, duplicate_beam, beam_signature.c_str()); });
+    CHECK_THROWS(std::exception,
+                 resolve_gate_reviewed(GateKind::Beam, duplicate_beam, beam_signature.c_str()));
     auto changed_beam = tail;
     changed_beam[0x1100] ^= 1;
-    rejects([&] { resolve_gate_reviewed(GateKind::Beam, changed_beam, beam_signature.c_str()); });
+    CHECK_THROWS(std::exception,
+                 resolve_gate_reviewed(GateKind::Beam, changed_beam, beam_signature.c_str()));
     ct::steamvr::Image tail_image(tail);
     const auto tail_cave = tail_image.padding(false, 60);
-    assert(tail_cave == 0x2850);
-    assert(tail_image.mapped_tail(tail_cave, 60, 4096));
-    rejects([&] { tail_image.at(tail_cave, 60, true); });
+    CHECK(tail_cave == 0x2850);
+    CHECK(tail_image.mapped_tail(tail_cave, 60, 4096));
+    CHECK_THROWS(std::exception, tail_image.at(tail_cave, 60, true));
     tail[tail_cave] = 1;
-    rejects([&] { resolve_gate_reviewed(GateKind::Beam, tail, beam_signature.c_str()); });
-    rejects([&] { tail_image.mapped_tail(tail_cave, 60, 4096); });
-    rejects([] { place_gate(GateKind::Input, 0, 0x8000000); });
-    rejects([] { place_gate(GateKind::Input, UINTPTR_MAX - 4, 0); });
+    CHECK_THROWS(std::exception,
+                 resolve_gate_reviewed(GateKind::Beam, tail, beam_signature.c_str()));
+    CHECK_THROWS(std::exception, tail_image.mapped_tail(tail_cave, 60, 4096));
+    CHECK_THROWS(std::exception, place_gate(GateKind::Input, 0, 0x8000000));
+    CHECK_THROWS(std::exception, place_gate(GateKind::Input, UINTPTR_MAX - 4, 0));
     for (const auto &shape : {std::pair{0x13cu, 11u}, {0x14cu, 11u}, {0x14cu, 19u}}) {
         const auto slot = shape.first, beam_register = shape.second;
         auto bytes = image(0x11c0, 0x40, GateKind::Beam);
@@ -154,38 +145,34 @@ int main() {
             {0x200, 0x400, body_hash.c_str(), context_hash.c_str(), beam_register}};
         const auto resolved = resolve_beam_reviewed(bytes, contracts);
         std::memcpy(&branch, resolved.payload.data() + 16, 4);
-        assert(branch == (0xb94003f0 | (((slot + 32) / 4) << 10)));
+        CHECK(branch == (0xb94003f0 | (((slot + 32) / 4) << 10)));
         std::memcpy(&branch, resolved.payload.data() + 12, 4);
-        assert(branch == (0xbd441280 | beam_register));
+        CHECK(branch == (0xbd441280 | beam_register));
         std::memcpy(&branch, resolved.payload.data() + 36, 4);
-        assert(branch == (0x1e2703e0 | beam_register));
-        rejects([&] { resolve_gate_layout(static_cast<GateKind>(99), bytes); });
-        rejects([&] {
-            resolve_beam_reviewed(
-                bytes, {{0x200, 16388, body_hash.c_str(), context_hash.c_str(), beam_register}});
-        });
+        CHECK(branch == (0x1e2703e0 | beam_register));
+        CHECK_THROWS(std::exception, resolve_gate_layout(static_cast<GateKind>(99), bytes));
+        CHECK_THROWS(std::exception,
+                     resolve_beam_reviewed(bytes, {{0x200, 16388, body_hash.c_str(),
+                                                    context_hash.c_str(), beam_register}}));
         auto unrelated = bytes;
         unrelated += "unrelated vendor update";
-        assert(resolve_beam_reviewed(unrelated, contracts).payload == resolved.payload);
+        CHECK(resolve_beam_reviewed(unrelated, contracts).payload == resolved.payload);
+        CHECK_THROWS(std::exception, resolve_beam_reviewed(bytes, {contracts[0], contracts[0]}));
+        for (size_t offset : {0x1080, 0x2850}) {
+            auto altered = bytes;
+            altered[offset] ^= 1;
+            CHECK_THROWS(std::exception, resolve_beam_reviewed(altered, contracts));
+        }
         auto altered = bytes;
-        altered[0x1080] ^= 1;
-        rejects([&] { resolve_beam_reviewed(altered, contracts); });
-        rejects([&] { resolve_beam_reviewed(bytes, {contracts[0], contracts[0]}); });
-        altered = bytes;
         std::memcpy(altered.data() + 0x1500, prototype.original.data(), 4);
         std::memcpy(altered.data() + 0x1504, prototype.following.data(), 8);
-        rejects([&] { resolve_beam_reviewed(altered, contracts); });
-        altered = bytes;
-        altered[0x2850] = 1;
-        rejects([&] { resolve_beam_reviewed(altered, contracts); });
-        rejects([&] { resolve_beam_reviewed(bytes.substr(0, 0x1200), contracts); });
+        CHECK_THROWS(std::exception, resolve_beam_reviewed(altered, contracts));
+        CHECK_THROWS(std::exception, resolve_beam_reviewed(bytes.substr(0, 0x1200), contracts));
         altered = bytes;
         put(altered, 0x106c, uint32_t(0xb90003e0 | (0x3ff << 10)));
         const auto invalid_hash = ct::steamvr::code_signature(altered.data() + 0x1000, 0x400);
-        rejects([&] {
-            resolve_beam_reviewed(altered, {{0x200, 0x400, invalid_hash.c_str(),
-                                             context_hash.c_str(), beam_register}});
-        });
+        CHECK_THROWS(std::exception,
+                     resolve_beam_reviewed(altered, {{0x200, 0x400, invalid_hash.c_str(),
+                                                      context_hash.c_str(), beam_register}}));
     }
-    std::cout << "gate discovery relocation and rejection passed\n";
 }

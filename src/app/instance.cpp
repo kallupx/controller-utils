@@ -1,4 +1,5 @@
 #include "instance.h"
+#include "platform/linux/error.h"
 #include "platform/linux/files.h"
 #include <algorithm>
 #include <cerrno>
@@ -24,27 +25,23 @@ std::filesystem::path parent(const std::filesystem::path &path) {
     std::filesystem::create_directories(path.parent_path());
     return path.parent_path();
 }
-void check(int result, const char *operation) {
-    if (result < 0)
-        throw std::system_error(errno, std::generic_category(), operation);
-}
 void lock_identity(int fd, const std::filesystem::path &path) {
     struct stat opened{}, expected{};
-    check(fstat(fd, &opened), "inspect application lock");
-    check(lstat(path.c_str(), &expected), "inspect application lock path");
+    check_errno(fstat(fd, &opened), "inspect application lock");
+    check_errno(lstat(path.c_str(), &expected), "inspect application lock path");
     if (!S_ISREG(opened.st_mode) || opened.st_uid != getuid() || opened.st_nlink != 1 ||
         (opened.st_mode & 0022) || !S_ISREG(expected.st_mode) || opened.st_dev != expected.st_dev ||
         opened.st_ino != expected.st_ino)
         throw std::invalid_argument("Invalid Controller Utils app lock");
     const auto flags = fcntl(fd, F_GETFL);
-    check(flags, "inspect application lock access");
+    check_errno(flags, "inspect application lock access");
     if ((flags & O_ACCMODE) != O_RDWR)
         throw std::invalid_argument("Controller Utils app lock must be writable");
 }
 bool alive(int descriptor) {
     pollfd pending{descriptor, POLLIN, 0};
     const auto result = poll(&pending, 1, 0);
-    check(result, "check application process");
+    check_errno(result, "check application process");
     return !result;
 }
 bool notify(int lock, const struct stat &expected) {
@@ -61,7 +58,7 @@ bool notify(int lock, const struct stat &expected) {
     if (!directory)
         return false;
     struct stat owner{};
-    check(fstat(directory.get(), &owner), "inspect application process owner");
+    check_errno(fstat(directory.get(), &owner), "inspect application process owner");
     if (owner.st_uid != getuid())
         return false;
     FileDescriptor image(openat(directory.get(), "exe", O_RDONLY | O_CLOEXEC));
@@ -69,7 +66,7 @@ bool notify(int lock, const struct stat &expected) {
     if (!image || !status)
         return false;
     struct stat opened{};
-    check(fstat(image.get(), &opened), "inspect running application image");
+    check_errno(fstat(image.get(), &opened), "inspect running application image");
     if (opened.st_dev != expected.st_dev || opened.st_ino != expected.st_ino)
         return false;
     std::istringstream lines(read_file(status.get(), 65536));
@@ -95,12 +92,12 @@ ApplicationLock::ApplicationLock(const std::filesystem::path &path)
     descriptor_.reset(openat(directory_.descriptor(), path.filename().c_str(),
                              O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0600));
     if (!descriptor_)
-        check(-1, "open application lock");
+        check_errno(-1, "open application lock");
     lock_identity(descriptor_.get(), path_);
     if (!flock(descriptor_.get(), LOCK_EX | LOCK_NB))
         primary_ = true;
     else if (errno != EWOULDBLOCK)
-        check(-1, "acquire application lock");
+        check_errno(-1, "acquire application lock");
 }
 void ApplicationLock::publish() {
     if (!primary_)
@@ -113,21 +110,10 @@ void ApplicationLock::publish() {
         throw std::logic_error("application show signal is not ready");
     directory_.verify();
     lock_identity(descriptor_.get(), path_);
-    check(ftruncate(descriptor_.get(), 0), "replace application lock owner");
-    check(int(lseek(descriptor_.get(), 0, SEEK_SET)), "rewind application lock owner");
-    const auto contents = std::to_string(getpid());
-    size_t written = 0;
-    while (written < contents.size()) {
-        const auto count =
-            write(descriptor_.get(), contents.data() + written, contents.size() - written);
-        if (count < 0 && errno == EINTR)
-            continue;
-        if (count <= 0)
-            throw std::system_error(count < 0 ? errno : EIO, std::generic_category(),
-                                    "publish application lock owner");
-        written += size_t(count);
-    }
-    check(fsync(descriptor_.get()), "flush application lock owner");
+    check_errno(ftruncate(descriptor_.get(), 0), "replace application lock owner");
+    check_errno(lseek(descriptor_.get(), 0, SEEK_SET), "rewind application lock owner");
+    write_all(descriptor_.get(), std::to_string(getpid()));
+    check_errno(fsync(descriptor_.get()), "flush application lock owner");
 }
 bool ApplicationLock::show_running(const std::filesystem::path &executable, double timeout) {
     if (!std::isfinite(timeout) || timeout < 0 || timeout > 15)
@@ -136,9 +122,9 @@ bool ApplicationLock::show_running(const std::filesystem::path &executable, doub
         return false;
     FileDescriptor image(open(executable.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
     if (!image)
-        check(-1, "open expected application image");
+        check_errno(-1, "open expected application image");
     struct stat expected{};
-    check(fstat(image.get(), &expected), "inspect expected application image");
+    check_errno(fstat(image.get(), &expected), "inspect expected application image");
     if (!S_ISREG(expected.st_mode) || (expected.st_mode & 0022))
         throw std::invalid_argument("invalid expected application image");
     const auto end = monotonic_time() + timeout;

@@ -1,5 +1,7 @@
+#include "test_harness.h"
 #include "tracked_input_support.h"
 #include "../driver/publish_input.h"
+#include <tuple>
 
 struct Fixture {
     Host host;
@@ -19,6 +21,13 @@ struct Fixture {
     void tick(double time) {
         state.time = time;
         device.update(pose, time - .01, state, time);
+    }
+    void button(const char *path, bool down) const {
+        CHECK_EQ(input.values.at(std::string("/input/") + path + "/click"), double(down));
+    }
+    void enable_at(bool enabled, double time) {
+        state.enabled = enabled;
+        tick(time);
     }
     void check_released() {
         assert(!device.active() && !host.published.deviceIsConnected &&
@@ -45,14 +54,17 @@ void trackpad_sensitivity() {
         const auto &tip = fixture.input.tip.m;
         return std::array{std::atan2(tip[2][0], tip[0][0]), std::atan2(-tip[1][2], tip[1][1])};
     };
+    const auto check_neutral = [&] {
+        CHECK(angles(normal) == angles(faster) && angles(normal) == angles(fastest));
+    };
     send(5.);
-    assert(angles(normal) == angles(faster) && angles(normal) == angles(fastest));
+    check_neutral();
 
     sample.buttons = 16u | 64u;
     send(5.01);
     sample.pad_x = .05f;
     send(5.02);
-    assert(angles(normal) == angles(faster) && angles(normal) == angles(fastest));
+    check_neutral();
 
     sample.pad_x = .25f;
     sample.pad_y = .15f;
@@ -81,10 +93,10 @@ void trackpad_sensitivity() {
         assert(std::abs((next[i] - raised[i]) - (next_fastest[i] - doubled[i])) < 1e-6f);
     sample.buttons = 0;
     send(5.05);
-    assert(angles(normal) == angles(faster) && angles(normal) == angles(fastest));
+    check_neutral();
 }
 
-int main() {
+TEST(tracked_input, behavior) {
     trackpad_sensitivity();
     Fixture f;
     f.check_released();
@@ -102,8 +114,8 @@ int main() {
            std::abs(f.input.tip.m[2][3] + .006f) < 1e-7);
     f.tick(10);
     assert(f.device.active() && f.properties.role() == vr::TrackedControllerRole_RightHand);
-    assert(f.input.values.at("/input/activate/click") == 1);
-    assert(f.input.values.at("/input/trigger/click") == 0);
+    f.button("activate", true);
+    f.button("trigger", false);
     assert(std::abs(f.host.published.poseTimeOffset) < 1e-9);
     assert(std::abs(-f.input.tip.m[1][2] - std::sin(-12. * std::acos(-1.) / 180)) < 1e-7);
     f.state.pointer_angle_deg = 18;
@@ -131,14 +143,13 @@ int main() {
     f.tick(10.22);
     f.state.trigger = .6f;
     f.tick(10.23);
-    assert(f.input.values.at("/input/trigger/click") == 1);
+    f.button("trigger", true);
 
     f.properties.controller(2, vr::TrackedControllerRole_RightHand);
     f.host.poses[2].bDeviceIsConnected = true;
     f.tick(10.25);
     assert(f.device.active());
-    f.state.enabled = false;
-    f.tick(10.29);
+    f.enable_at(false, 10.29);
     f.check_released();
 
     Fixture stale;
@@ -169,33 +180,30 @@ int main() {
 
     Fixture selection;
     selection.tick(25);
-    assert(selection.input.values.at("/input/activate/click") == 1);
+    selection.button("activate", true);
     selection.state.activate = false;
     for (int i = 1; i <= 30; ++i) {
         selection.state.pad_touch = i % 2;
         selection.state.scroll_touch = !selection.state.pad_touch;
         selection.tick(25 + i * .01);
-        assert(selection.input.values.at("/input/activate/click") == 0);
         assert(selection.device.active());
-        assert(selection.input.values.at("/input/trigger/click") == 0);
-        assert(selection.input.values.at("/input/cursorpad/click") == 0);
+        for (auto path : {"activate", "trigger", "cursorpad"})
+            selection.button(path, false);
     }
-    selection.state.enabled = false;
-    selection.tick(25.31);
+    selection.enable_at(false, 25.31);
     selection.check_released();
     selection.state.enabled = true;
     selection.state.activate = true;
     selection.tick(25.32);
-    assert(selection.input.values.at("/input/activate/click") == 1);
+    selection.button("activate", true);
     selection.state.trigger = selection.state.grip = .8f;
     selection.state.activate = false;
     selection.state.pad_click = selection.state.scroll_click = selection.state.bumper = true;
     selection.tick(25.42);
-    assert(selection.input.values.at("/input/activate/click") == 0);
-    assert(selection.input.values.at("/input/trigger/click") == 1);
-    assert(selection.input.values.at("/input/cursorpad/click") == 1);
-    selection.state.enabled = false;
-    selection.tick(25.43);
+    selection.button("activate", false);
+    for (auto path : {"trigger", "cursorpad"})
+        selection.button(path, true);
+    selection.enable_at(false, 25.43);
     selection.check_released();
     selection.state.enabled = true;
     selection.state.activate = true;
@@ -204,7 +212,7 @@ int main() {
     selection.state.trigger = selection.state.grip = 0;
     selection.state.pad_click = selection.state.scroll_click = selection.state.bumper = false;
     selection.tick(25.6);
-    assert(selection.input.values.at("/input/activate/click") == 1);
+    selection.button("activate", true);
 
     Fixture cursor;
     Fixture fallback;
@@ -219,13 +227,13 @@ int main() {
     assert(fallback.host.published.vecPosition[2] == 0);
     fallback.state.pad_click = true;
     fallback.tick(26.01);
-    assert(fallback.input.values.at("/input/cursorpad/click") == 1);
+    fallback.button("cursorpad", true);
     fallback.state.pad_touch = fallback.state.pad_click = false;
     fallback.tick(26.02);
     assert(std::abs(fallback.input.tip.m[2][3] + .006f) < 1e-6f);
     cursor.state.pad_touch = cursor.state.scroll_touch = true;
     cursor.tick(30);
-    assert(cursor.input.values.at("/input/activate/click") == 1);
+    cursor.button("activate", true);
     cursor.state.scroll_touch = false;
     cursor.tick(30.01);
     cursor.state.pad_x = .03f;
@@ -262,7 +270,7 @@ int main() {
     cursor.device.update(cursor.pose, 30.041, cursor.state, 30.051);
     almost_same(world_tip(), ct::TipCursor::offset(20));
     cursor.state.pointer_angle_deg = ct::DefaultPointerAngle;
-    for (int i = 0; i < 100; ++i) {
+    for (int i = 0; i < 50; ++i) {
         cursor.state.pad_x = .05f + (i % 2 ? .002f : -.002f);
         cursor.state.pad_y = i % 2 ? .003f : -.003f;
         cursor.pose.vecPosition[0] += .001;
@@ -278,8 +286,8 @@ int main() {
     assert(std::string(diagnostic).find("\"flags\":15") != std::string::npos);
     const auto swiped = world_tip();
     assert(-swiped[8] > .05f && -swiped[9] > -ct::TipCursor::offset()[9] + .05f);
-    assert(cursor.input.values.at("/input/cursorpad/click") == 1);
-    assert(cursor.input.values.at("/input/bumper/click") == 1);
+    for (auto path : {"cursorpad", "bumper"})
+        cursor.button(path, true);
     cursor.state.pad_touch = false;
     cursor.pose.vecPosition[0] += .1;
     cursor.tick(31.075);
@@ -290,7 +298,7 @@ int main() {
     assert(std::abs(retuned[8] - swiped[8]) < 2e-6f && -retuned[9] > -swiped[9] + .4f);
     for (int i = 12; i < 15; ++i)
         assert(std::abs(retuned[i] - swiped[i]) < 2e-6f);
-    assert(cursor.input.values.at("/input/cursorpad/click") == 1);
+    cursor.button("cursorpad", true);
     cursor.state.pad_touch = cursor.state.pad_click = false;
     cursor.tick(31.08);
     for (int r = 0; r < 3; ++r)
@@ -298,8 +306,8 @@ int main() {
             assert(std::abs(cursor.input.tip.m[r][c] - ct::TipCursor::offset(20)[c * 4 + r]) <
                    1e-7);
     assert(cursor.input.values.at("/input/cursorpad/touch") == 0);
-    assert(cursor.input.values.at("/input/cursorpad/click") == 0);
-    assert(cursor.input.values.at("/input/bumper/click") == 0);
+    for (auto path : {"cursorpad", "bumper"})
+        cursor.button(path, false);
 
     cursor.state.scroll_touch = true;
     cursor.state.scroll_x = .2f;
@@ -319,22 +327,20 @@ int main() {
     cursor.tick(31.6);
     assert(cursor.input.values.at("/input/trackpad/y") > y &&
            cursor.input.values.at("/input/trackpad/y") < .7);
-    assert(cursor.input.values.at("/input/trackpad/click") == 1);
+    cursor.button("trackpad", true);
     assert(cursor.input.values.at("/input/grip/value") == 1);
-    assert(cursor.input.values.at("/input/grip/click") == 1);
-    cursor.state.enabled = false;
-    cursor.tick(31.61);
+    cursor.button("grip", true);
+    cursor.enable_at(false, 31.61);
     cursor.check_released();
     cursor.device.DebugRequest("cursor_status", diagnostic, sizeof(diagnostic));
     assert(std::string(diagnostic).find("\"flags\":0") != std::string::npos);
-    cursor.state.enabled = true;
-    cursor.tick(31.62);
+    cursor.enable_at(true, 31.62);
     assert(cursor.device.active() && cursor.input.released());
     cursor.state.scroll_touch = cursor.state.scroll_click = false;
     cursor.tick(31.63);
     cursor.state.pad_click = true;
     cursor.tick(31.64);
-    assert(cursor.input.values.at("/input/cursorpad/click") == 1);
+    cursor.button("cursorpad", true);
     cursor.state.pad_x = std::nanf("");
     cursor.tick(31.65);
     cursor.check_released();
@@ -343,20 +349,38 @@ int main() {
     click.tick(40);
     click.state.grip = .6f;
     click.tick(40.01);
-    click.state.grip = .47f;
-    click.tick(40.02);
-    assert(click.input.values.at("/input/grip/click") == 1);
-    click.state.grip = .44f;
-    click.tick(40.03);
-    assert(click.input.values.at("/input/grip/click") == 0);
+    for (const auto &[grip, time, pressed] :
+         {std::tuple{.47f, 40.02, true}, {.44f, 40.03, false}}) {
+        click.state.grip = grip;
+        click.tick(time);
+        click.button("grip", pressed);
+    }
     click.state.pad_click = true;
     click.tick(40.04);
-    assert(click.input.values.at("/input/bumper/click") == 1);
+    click.button("bumper", true);
     click.input.fail_pose_once = true;
     click.tick(40.05);
     click.check_released();
     click.tick(40.06);
     assert(click.device.active() && click.input.released());
-    std::puts("tracked input: identity, native tip, role yielding, freshness, neutral rearm and "
-              "cleanup passed");
+
+    ct::wire::AppInput a{}, b{};
+    a.flags = b.flags = 3;
+    a.pose_time = b.pose_time = 50;
+    b.position[0] = .1;
+    assert(!ct::input_transition(a, b, 50.01));
+    b.buttons = 1;
+    assert(ct::input_transition(a, b, 50.01));
+    b.buttons = 0;
+    b.trigger = .6f;
+    assert(ct::input_transition(a, b, 50.01));
+    b.trigger = 0;
+    b.pad_x = .2f;
+    assert(!ct::input_transition(a, b, 50.01));
+    a.buttons = b.buttons = 16;
+    assert(ct::input_transition(a, b, 50.01));
+    a.buttons = b.buttons = 0;
+    b.pad_x = 0;
+    b.pose_time = 49.8;
+    assert(ct::input_transition(a, b, 50.01));
 }

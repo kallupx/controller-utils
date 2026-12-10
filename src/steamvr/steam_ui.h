@@ -3,7 +3,6 @@
 #include <variant>
 #include <vector>
 #include "steam_ui_transport.h"
-#include "platform/curl.h"
 #include <condition_variable>
 #include <mutex>
 #include <thread>
@@ -35,13 +34,16 @@ class SteamUiSession {
     virtual ~SteamUiSession() = default;
     virtual bool running() const = 0;
     virtual void send(const FilterRequest &request) = 0;
+    virtual void request_keyboard() {}
     virtual std::vector<FilterEvent> poll() = 0;
+    virtual std::vector<FilterEvent> poll_keyboard() {
+        return {};
+    }
     virtual void close() = 0;
 };
 using SteamUiFactory = std::function<std::unique_ptr<SteamUiSession>(const std::string &, bool)>;
 
 class SteamUiClient final : public SteamUiSession {
-    CurlLibrary library_;
     std::string serial_, owner_;
     bool keyboard_only_;
     SteamUiConnect connect_;
@@ -50,11 +52,12 @@ class SteamUiClient final : public SteamUiSession {
     std::condition_variable changed_;
     FilterRequest request_;
     double heartbeat_ = -1e30;
-    bool immediate_ = false, stopping_ = false, running_ = true;
-    std::vector<FilterEvent> events_;
+    bool immediate_ = false, keyboard_requested_ = false, stopping_ = false, running_ = true;
+    std::vector<FilterEvent> events_, keyboard_events_;
     std::optional<std::string> terminal_error_, cleanup_error_;
     std::thread worker_;
     void publish(FilterEvent event);
+    void publish_keyboard(FilterEvent event);
     void run();
 
   public:
@@ -65,7 +68,9 @@ class SteamUiClient final : public SteamUiSession {
     SteamUiClient &operator=(const SteamUiClient &) = delete;
     bool running() const override;
     void send(const FilterRequest &request) override;
+    void request_keyboard() override;
     std::vector<FilterEvent> poll() override;
+    std::vector<FilterEvent> poll_keyboard() override;
     void close() override;
 };
 } // namespace ct

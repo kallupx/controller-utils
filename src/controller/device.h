@@ -6,17 +6,23 @@
 #include <filesystem>
 #include <memory>
 #include <optional>
+#include <poll.h>
 #include <vector>
 
 namespace ct {
 enum class ControllerConnection { Puck, Bluetooth };
+
+struct HidPacket {
+    std::array<uint8_t, 64> data{};
+    uint8_t size = 0;
+};
 
 class HidTransport {
   public:
     virtual ~HidTransport() = default;
     virtual void send(const std::array<uint8_t, 64> &report) = 0;
     virtual std::array<uint8_t, 64> feature() = 0;
-    virtual std::optional<std::vector<uint8_t>> receive(double timeout) = 0;
+    virtual std::optional<HidPacket> receive(double timeout) = 0;
     virtual double now() = 0;
     virtual void wait(double seconds) = 0;
     virtual bool menu_reports(bool) {
@@ -24,6 +30,9 @@ class HidTransport {
     }
     virtual bool reset_menu_reports() {
         return false;
+    }
+    virtual std::array<pollfd, 2> pollfds() const {
+        return {{{-1, POLLIN, 0}, {-1, POLLIN, 0}}};
     }
     virtual void close() noexcept = 0;
 };
@@ -36,17 +45,20 @@ class LinuxHidTransport final : public HidTransport {
     bool bluetooth_ = false;
 
   public:
-    static std::filesystem::path discover(ControllerConnection connection,
-                                          const std::filesystem::path &sysfs = "/sys/class/hidraw",
-                                          const std::filesystem::path &devices = "/dev");
+    static std::optional<std::filesystem::path>
+    discover(ControllerConnection connection,
+             const std::filesystem::path &sysfs = "/sys/class/hidraw",
+             const std::filesystem::path &devices = "/dev");
     explicit LinuxHidTransport(ControllerConnection connection);
+    LinuxHidTransport(ControllerConnection connection, const std::filesystem::path &path);
     void send(const std::array<uint8_t, 64> &report) override;
     std::array<uint8_t, 64> feature() override;
-    std::optional<std::vector<uint8_t>> receive(double timeout) override;
+    std::optional<HidPacket> receive(double timeout) override;
     double now() override;
     void wait(double seconds) override;
     bool menu_reports(bool enabled) override;
     bool reset_menu_reports() override;
+    std::array<pollfd, 2> pollfds() const override;
     void close() noexcept override;
 };
 
@@ -72,6 +84,9 @@ class ControllerDevice {
     ~ControllerDevice();
     std::string serial();
     std::optional<ControllerInput> read(double timeout);
+    std::array<pollfd, 2> pollfds() const {
+        return transport_->pollfds();
+    }
     bool menu_reports(bool enabled) {
         return !closed_ && transport_->menu_reports(enabled);
     }

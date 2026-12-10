@@ -1,3 +1,6 @@
+#include "test_harness.h"
+#include "fake_openvr.h"
+#include "platform/linux/process.h"
 #include "platform/linux/files.h"
 #include "app/settings.h"
 #include "platform/linux/resource.h"
@@ -8,34 +11,26 @@
 #include <cstdlib>
 #include <dlfcn.h>
 #include <filesystem>
-#include <iostream>
 #include <stdexcept>
 #include <string>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <tuple>
 
 namespace {
-template <class Function> void rejects(Function function, const std::string &message = "") {
+template <class Function> void rejects(Function function, std::string_view message) {
     bool rejected = false;
     try {
         function();
     } catch (const std::exception &error) {
-        rejected = std::string(error.what()).find(message) != std::string::npos;
+        rejected = std::string_view(error.what()).find(message) != std::string_view::npos;
     }
     assert(rejected);
 }
 } // namespace
-int main() {
-    const auto root = std::filesystem::temp_directory_path() /
-                      ("controller-utils-platform-" + std::to_string(getpid()));
-    if (!std::filesystem::create_directory(root))
-        throw std::runtime_error("test directory already exists");
-    struct Cleanup {
-        std::filesystem::path path;
-        ~Cleanup() {
-            std::filesystem::remove_all(path);
-        }
-    } cleanup{root};
+TEST(platform_runtime, behavior) {
+    const ct::test::TempDir directory("platform");
+    const auto &root = directory.path;
     const auto settings = root / "data/settings.json";
     ct::atomic_write(settings, "abc");
     assert(ct::read_file(settings, 3) == "abc");
@@ -48,7 +43,7 @@ int main() {
            (std::filesystem::perms::owner_read | std::filesystem::perms::owner_write));
     const auto saved = root / "app/settings.json";
     auto options = ct::load_settings(saved);
-    assert(options.tracking_enabled && options.pointer_buttons == 0x80);
+    assert(options.tracking_enabled && options.bindings[ct::BindingAction::Toggle][0] == 0x80);
     assert(options.steam_shortcuts);
     assert(options.smoothing_ms == 20 && options.trackpad_sensitivity_percent == 100);
     options.brightness = 60;
@@ -60,17 +55,21 @@ int main() {
     auto loaded = ct::load_settings(saved);
     assert(loaded.brightness == 60 && !loaded.tracking_enabled);
     assert(!loaded.steam_shortcuts && loaded.trackpad_sensitivity_percent == 150);
-    options.trackpad_sensitivity_percent = 205;
-    rejects([&] { ct::save_settings(saved, options); }, "invalid trackpad sensitivity");
-    assert(ct::read_file(saved, 131072) == contents);
     options.trackpad_sensitivity_percent = 100;
     ct::save_settings(saved, options);
-    assert(ct::load_settings(saved).trackpad_sensitivity_percent == 100);
+    CHECK_EQ(ct::load_settings(saved).trackpad_sensitivity_percent, 100);
     options.trackpad_sensitivity_percent = 150;
     ct::save_settings(saved, options);
-    options.smoothing_ms = 151;
-    rejects([&] { ct::save_settings(saved, options); }, "invalid smoothing_ms");
-    assert(ct::read_file(saved, 131072) == contents);
+    const std::tuple<int ct::Settings::*, int, const char *> invalid[] = {
+        {&ct::Settings::trackpad_sensitivity_percent, 205, "invalid trackpad sensitivity"},
+        {&ct::Settings::smoothing_ms, 151, "invalid smoothing_ms"},
+    };
+    for (const auto &[field, value, message] : invalid) {
+        auto updated = options;
+        updated.*field = value;
+        rejects([&] { ct::save_settings(saved, updated); }, message);
+        CHECK_EQ(ct::read_file(saved, 131072), contents);
+    }
     ct::atomic_write(saved, R"({"brightness":80,"smoothing_ms":40})");
     loaded = ct::load_settings(saved);
     assert(loaded.brightness == 80);
@@ -97,7 +96,8 @@ int main() {
     ct::atomic_write(settings, "replacement", 0640);
     assert(ct::read_file(settings, 100) == "replacement");
     std::filesystem::create_directory(root / "occupied");
-    rejects([&] { ct::atomic_write(root / "occupied", "must not replace a directory"); });
+    CHECK_THROWS(std::exception,
+                 ct::atomic_write(root / "occupied", "must not replace a directory"));
     assert(std::filesystem::is_directory(root / "occupied"));
     for (const auto &entry : std::filesystem::recursive_directory_iterator(root))
         assert(entry.path().filename().string().find(".pending-") == std::string::npos);
@@ -106,49 +106,56 @@ int main() {
     assert(mono > 0 && raw > 0);
     ct::sleep_for(.001);
     assert(ct::monotonic_time() > mono && ct::raw_time() > raw);
-    rejects([&] { ct::sleep_for(-1); });
+    CHECK_THROWS(std::exception, ct::sleep_for(-1));
     rejects([&] { ct::Runtime runtime(false, "/missing/controller-utils-openvr.so"); },
             "unavailable");
-    const auto library = std::filesystem::absolute("build/fake_openvr.so").string();
-    void *handle = dlopen(library.c_str(), RTLD_NOW | RTLD_LOCAL);
-    assert(handle);
-    const auto reset = reinterpret_cast<void (*)()>(dlsym(handle, "ct_test_reset"));
-    const auto initialized = reinterpret_cast<unsigned (*)()>(dlsym(handle, "ct_test_initialized"));
-    const auto shutdown = reinterpret_cast<unsigned (*)()>(dlsym(handle, "ct_test_shutdown"));
-    const auto type = reinterpret_cast<unsigned (*)()>(dlsym(handle, "ct_test_application_type"));
-    assert(reset && initialized && shutdown && type);
-    const auto reset_address = reinterpret_cast<const void *>(reset);
+    const ct_test::Library fake;
+    const auto &library = fake.path;
+    auto &state = fake.state();
+    const auto reset_address = reinterpret_cast<const void *>(fake.get);
     const auto module = ct::steamvr::Module::loaded(reset_address, library.c_str());
     assert(module.contains(reset_address, 1, true));
-    rejects([&] { ct::steamvr::Module::loaded(reset_address, "/wrong/fake_openvr.so"); });
-    reset();
+    CHECK_THROWS(std::exception,
+                 ct::steamvr::Module::loaded(reset_address, "/wrong/fake_openvr.so"));
+    state.reset();
     {
         ct::Runtime runtime(false, library);
-        assert(initialized() == 1 && !shutdown() && type() == 3);
+        assert(state.initialized == 1 && !state.shutdown && state.application_type == 3);
         rejects([&] { runtime.path_handle("/user/head"); }, "FnTable:IVRPaths_002");
         rejects([&] { runtime.path_handle(""); }, "empty");
         runtime.close();
         runtime.close();
-        assert(shutdown() == 1);
+        assert(state.shutdown == 1);
         rejects([&] { runtime.head_pose(); }, "closed");
         rejects([&] { runtime.path_handle("/user/head"); }, "closed");
     }
-    reset();
+    state.reset();
     {
         ct::Runtime runtime(true, library);
-        assert(type() == 2 && runtime.overlay);
+        assert(state.application_type == 2 && runtime.overlay);
     }
-    assert(initialized() == 1 && shutdown() == 1);
-    reset();
-    setenv("CT_TEST_OPENVR_INIT_FAILURE", "1", 1);
-    rejects([&] { ct::Runtime runtime(false, library); }, "OpenVR background init: 100");
-    unsetenv("CT_TEST_OPENVR_INIT_FAILURE");
-    assert(initialized() == 1 && !shutdown());
-    reset();
-    setenv("CT_TEST_OPENVR_INTERFACE_FAILURE", "1", 1);
-    rejects([&] { ct::Runtime runtime(false, library); }, "IVRSystem_026: 105");
-    unsetenv("CT_TEST_OPENVR_INTERFACE_FAILURE");
-    assert(initialized() == 1 && shutdown() == 1);
-    dlclose(handle);
-    std::cout << "platform/runtime: atomic data, hashing, bounded IO and OpenVR ownership passed\n";
+    assert(state.initialized == 1 && state.shutdown == 1);
+    const std::tuple<bool ct_test::State::*, const char *, unsigned> failures[] = {
+        {&ct_test::State::init_failure, "OpenVR background init: 100", 0},
+        {&ct_test::State::interface_failure, "IVRSystem_026: 105", 1},
+    };
+    for (const auto &[field, message, shutdown] : failures) {
+        state.reset();
+        state.*field = true;
+        rejects([&] { ct::Runtime runtime(false, library); }, message);
+        state.*field = false;
+        CHECK(state.initialized == 1 && state.shutdown == shutdown);
+    }
+}
+
+TEST(platform_runtime, mappings_keep_paths_from_owned_input) {
+    const auto copy = [] {
+        auto mappings =
+            ct::process_mappings("1000-2000 r-xp 00001000 00:01 123   /file path.so (deleted)\n"
+                                 "2000-3000 rw-s 00000000 00:00 0");
+        assert(mappings.size() == 2 && mappings[1].path.empty());
+        return mappings.front();
+    }();
+    assert(copy.path == "/file path.so (deleted)" && copy.offset == 4096 && copy.inode == 123);
+    assert(copy.contains(0x1fff, 1) && !copy.contains(0x1fff, 2));
 }

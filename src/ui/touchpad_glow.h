@@ -9,8 +9,8 @@ struct TouchpadGlow {
     std::array<std::array<float, 4>, 2> contacts{};
     double last_frame = 0;
 
-    void update(uint32_t buttons, const float (&left)[3], const float (&right)[3],
-                double input_time, double now, bool visible) {
+    void update(uint32_t buttons, const std::array<float, 3> &left,
+                const std::array<float, 3> &right, double input_time, double now, bool visible) {
         if (!visible || !std::isfinite(now) || !std::isfinite(input_time) || input_time <= 0 ||
             now - input_time > .15 || now - input_time < -.02) {
             for (auto &filter : motion)
@@ -21,7 +21,7 @@ struct TouchpadGlow {
         }
         const double dt = last_frame ? std::clamp(now - last_frame, 0., .05) : 1. / 90;
         last_frame = now;
-        const float *pads[]{left, right};
+        const float *pads[]{left.data(), right.data()};
         for (size_t side = 0; side < motion.size(); ++side) {
             const bool touching = buttons & masks[side];
             auto &filter = motion[side];

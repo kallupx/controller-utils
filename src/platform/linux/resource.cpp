@@ -2,18 +2,12 @@
 #include <cerrno>
 #include <cmath>
 #include <fcntl.h>
-#include <pthread.h>
-#include <signal.h>
 #include <stdexcept>
 #include <system_error>
 #include <time.h>
 
 namespace ct {
 namespace {
-void pipe_error(int value, const char *operation) {
-    if (value)
-        throw std::system_error(value, std::generic_category(), operation);
-}
 double read_clock(clockid_t clock) {
     timespec value{};
     if (clock_gettime(clock, &value))
@@ -53,26 +47,5 @@ void sleep_for(double seconds) {
     while (nanosleep(&remaining, &remaining))
         if (errno != EINTR)
             throw std::system_error(errno, std::generic_category(), "nanosleep");
-}
-ssize_t write_pipe(int descriptor, const void *data, size_t size) {
-    sigset_t block, previous, pending;
-    sigemptyset(&block);
-    sigaddset(&block, SIGPIPE);
-    pipe_error(pthread_sigmask(SIG_BLOCK, &block, &previous), "block pipe signal");
-    if (sigpending(&pending)) {
-        const auto error = errno;
-        pthread_sigmask(SIG_SETMASK, &previous, nullptr);
-        pipe_error(error, "read pending pipe signal");
-    }
-    const auto count = write(descriptor, data, size);
-    const auto error = errno;
-    if (count < 0 && error == EPIPE && !sigismember(&pending, SIGPIPE)) {
-        const timespec immediate{};
-        while (sigtimedwait(&block, nullptr, &immediate) < 0 && errno == EINTR) {
-        }
-    }
-    pipe_error(pthread_sigmask(SIG_SETMASK, &previous, nullptr), "restore pipe signal mask");
-    errno = error;
-    return count;
 }
 } // namespace ct

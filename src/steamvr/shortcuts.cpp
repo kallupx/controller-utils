@@ -1,6 +1,4 @@
 #include "shortcuts.h"
-#include "compatibility.h"
-#include "module.h"
 #include "platform/linux/resource.h"
 #include <cmath>
 #include <cstring>
@@ -93,7 +91,7 @@ void OpenVrShortcutBackend::prepare_events() {
         throw std::runtime_error("SteamVR shortcut event object unavailable");
     const auto table = static_cast<const uintptr_t *>(table_address);
     try {
-        const auto module = steamvr::Module::loaded(table, steamvr::compatibility::VrClient.path);
+        const auto &module = runtime_.vrclient_module(table);
         if (!validate_progress_table(
                 module, table, 180,
                 "c166aa2b8ac8ab97ea0593ef162c3c967b85779c2ed209d2a8bedaca48dd55a0"))

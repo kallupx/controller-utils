@@ -1,9 +1,10 @@
+#include "test_harness.h"
 #include "ui/gaze.h"
 #include <cassert>
 #include <limits>
 #include <cstdio>
 
-int main() {
+TEST(gaze, behavior) {
     vr::HmdMatrix44_t projection{};
     projection.m[0][0] = 1.4f;
     projection.m[1][1] = 1.7f;
@@ -47,6 +48,4 @@ int main() {
     assert(!ct::gaze_ray({{0, 0}}, bad, eye));
     eye[12] = nan;
     assert(!ct::gaze_ray({{0, 0}}, projection, eye));
-    std::puts(
-        "gaze ray: asymmetric projections, eye origin, world rotation and invalid data passed");
 }

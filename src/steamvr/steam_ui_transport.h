@@ -23,5 +23,5 @@ class SteamUiConnection {
     virtual json::Value renew(const SteamUiRequest &request) = 0;
 };
 using SteamUiConnect = std::function<std::unique_ptr<SteamUiConnection>()>;
-std::unique_ptr<SteamUiConnection> connect_steam_ui();
+std::unique_ptr<SteamUiConnection> connect_steam_ui(uint16_t port = 8080);
 } // namespace ct

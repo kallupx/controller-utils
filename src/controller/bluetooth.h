@@ -2,11 +2,14 @@
 #include "platform/linux/resource.h"
 #include <cstdint>
 #include <memory>
-#include <systemd/sd-bus.h>
+struct sd_bus;
 
 namespace ct {
+struct BusUnref {
+    void operator()(sd_bus *bus) const;
+};
 struct BluetoothReports {
-    std::unique_ptr<sd_bus, decltype(&sd_bus_unref)> bus{nullptr, sd_bus_unref};
+    std::unique_ptr<sd_bus, BusUnref> bus;
     FileDescriptor socket;
     uint8_t id = 0;
 };

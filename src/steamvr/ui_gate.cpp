@@ -6,30 +6,38 @@
 #include <array>
 #include <cstring>
 #include <unistd.h>
-#include <limits>
+#include <map>
 #include <stdexcept>
 
 namespace ct::steamvr {
 namespace {
-Bytes hex(const std::string &text) {
-    if (text.size() % 2)
-        throw std::logic_error("invalid compiled patch bytes");
-    Bytes out;
-    auto digit = [](char c) -> unsigned {
-        if (c >= '0' && c <= '9')
-            return unsigned(c - '0');
-        if (c >= 'a' && c <= 'f')
-            return unsigned(c - 'a' + 10);
-        throw std::logic_error("invalid compiled patch bytes");
-    };
-    for (size_t i = 0; i < text.size(); i += 2)
-        out.push_back(uint8_t(digit(text[i]) * 16 + digit(text[i + 1])));
-    return out;
+constexpr uint32_t BeamPattern[] = {0xbd44128b, 0x1e210996, 0x1e210a25};
+constexpr uint32_t BeamPattern19[] = {0xbd441293, 0x1e21098b, 0x1e210a2a};
+constexpr uint32_t InputPattern[] = {0xf9409021, 0xd63f0020, 0xf9402e77};
+constexpr uint32_t BeamPayload[] = {0xa9be47f0, 0xd53b4210, 0xf9000bf0, 0xbd44128b, 0xb9415ff0,
+                                    0x10000131, 0xb9400231, 0x6b11021f, 0x54000041, 0x1e2703eb,
+                                    0xf9400bf0, 0xd51b4210, 0xa8c247f0, 0x17ec3a4c, 0xffffffff};
+constexpr uint32_t InputPayload[] = {0xf9409021, 0xb94006b0, 0x180000b1, 0x6b11021f,
+                                     0x54000040, 0x1405bf1b, 0x1405bf1b, 0xffffffff};
+
+const uint32_t (&gate_pattern(GateKind kind, unsigned beam_register))[3] {
+    if (kind == GateKind::Input && beam_register == 11)
+        return InputPattern;
+    if (kind == GateKind::Beam && beam_register == 11)
+        return BeamPattern;
+    if (kind == GateKind::Beam && beam_register == 19)
+        return BeamPattern19;
+    throw std::invalid_argument("unsupported native gate kind or register");
 }
-Bytes word(uint32_t value) {
-    Bytes bytes(4);
-    std::memcpy(bytes.data(), &value, 4);
-    return bytes;
+
+Bytes instruction_bytes(const uint32_t *words, size_t size) {
+    const auto *bytes = reinterpret_cast<const uint8_t *>(words);
+    return Bytes(bytes, bytes + size);
+}
+
+std::optional<uintptr_t> find_site(const Image &image, GateKind kind, unsigned beam_register) {
+    const auto &pattern = gate_pattern(kind, beam_register);
+    return image.find_unique(pattern, sizeof(pattern));
 }
 } // namespace
 uint32_t aarch64_branch(uintptr_t source, uintptr_t destination) {
@@ -44,41 +52,24 @@ uint32_t aarch64_branch(uintptr_t source, uintptr_t destination) {
 GateLayout place_gate(GateKind kind, uintptr_t site, uintptr_t cave, unsigned beam_register) {
     if (site > UINTPTR_MAX - 12 || cave > UINTPTR_MAX - 60)
         throw std::invalid_argument("native gate address overflow");
-    GateLayout layout;
-    if (kind == GateKind::Beam)
-        layout = {
-            kind,
-            site,
-            cave,
-            hex("8b1244bd"),
-            hex("9609211e250a211e"),
-            {},
-            hex("f047bea910423bd5f00b00f98b1244bdf05f41b931010010310240b91f02116b41000054eb0327"
-                "1ef00b40f910421bd5f047c2a84c3aec17ffffffff"),
-            56,
-            64};
-    else if (kind == GateKind::Input)
-        layout = {kind,
-                  site,
-                  cave,
-                  hex("219040f9"),
-                  hex("20003fd6772e40f9"),
-                  {},
-                  hex("219040f9b00640b9b10000181f02116b400000541bbf05141bbf0514ffffffff"),
-                  28,
-                  16};
-    else
-        throw std::invalid_argument("unknown native gate kind");
-    if (beam_register != 11 && (kind != GateKind::Beam || beam_register != 19))
-        throw std::invalid_argument("unsupported native beam register");
+    const auto &pattern = gate_pattern(kind, beam_register);
+    const bool beam = kind == GateKind::Beam;
+    const auto redirect = aarch64_branch(site, cave);
+    GateLayout layout{kind,
+                      site,
+                      cave,
+                      instruction_bytes(pattern, 4),
+                      instruction_bytes(pattern + 1, 8),
+                      instruction_bytes(&redirect, 4),
+                      beam ? instruction_bytes(BeamPayload, sizeof(BeamPayload))
+                           : instruction_bytes(InputPayload, sizeof(InputPayload)),
+                      beam ? 56u : 28u,
+                      beam ? 64u : 16u};
     if (beam_register == 19) {
-        layout.original = hex("931244bd");
-        layout.following = hex("8b09211e2a0a211e");
-        std::copy(layout.original.begin(), layout.original.end(), layout.payload.begin() + 12);
-        const auto clear = word(0x1e2703f3);
-        std::copy(clear.begin(), clear.end(), layout.payload.begin() + 36);
+        std::memcpy(layout.payload.data() + 12, pattern, 4);
+        constexpr uint32_t clear = 0x1e2703f3;
+        std::memcpy(layout.payload.data() + 36, &clear, 4);
     }
-    layout.redirect = word(aarch64_branch(site, cave));
     auto relocate = [&](size_t offset, uintptr_t target) {
         const auto branch = aarch64_branch(cave + offset, site + target);
         std::memcpy(layout.payload.data() + offset, &branch, 4);
@@ -90,13 +81,9 @@ GateLayout place_gate(GateKind kind, uintptr_t site, uintptr_t cave, unsigned be
         relocate(52, 4);
     return layout;
 }
-GateLayout resolve_gate_reviewed(GateKind kind, const std::string &bytes, const char *expected,
-                                 unsigned beam_register = 11, const char *alternate = nullptr) {
-    const auto prototype = place_gate(kind, 0, 0, beam_register);
-    auto pattern = prototype.original;
-    pattern.insert(pattern.end(), prototype.following.begin(), prototype.following.end());
-    steamvr::Image image(bytes);
-    const auto site = image.unique(pattern);
+namespace {
+GateLayout resolve_site(const Image &image, GateKind kind, uintptr_t site, const char *expected,
+                        unsigned beam_register, const char *alternate = nullptr) {
     const uintptr_t before = kind == GateKind::Input ? 44 : 64;
     if (site < before)
         throw std::runtime_error("native gate context is outside the image");
@@ -105,37 +92,50 @@ GateLayout resolve_gate_reviewed(GateKind kind, const std::string &bytes, const 
     const auto signature = steamvr::code_signature(image.at(site - before, 128, true), 128);
     if (signature != expected && (!alternate || signature != alternate))
         throw std::runtime_error("native gate context signature mismatch");
-    const auto cave = image.padding(kind == GateKind::Input, prototype.payload.size());
     const auto page_size = sysconf(_SC_PAGESIZE);
     if (page_size <= 0)
         throw std::runtime_error("native page size is unavailable");
-    const auto data = kind == GateKind::Input
-                          ? image.at(cave, prototype.payload.size(), true)
-                          : image.mapped_tail(cave, prototype.payload.size(), size_t(page_size));
-    if (!std::all_of(data, data + prototype.payload.size(), [](char byte) { return !byte; }))
-        throw std::runtime_error("native gate padding is occupied");
+    const auto cave = image.padding(
+        kind == GateKind::Input,
+        kind == GateKind::Input ? sizeof(InputPayload) : sizeof(BeamPayload), size_t(page_size));
     return place_gate(kind, site, cave, beam_register);
+}
+} // namespace
+
+GateLayout resolve_gate_reviewed(GateKind kind, const std::string &bytes, const char *expected,
+                                 unsigned beam_register = 11, const char *alternate = nullptr) {
+    const Image image(bytes);
+    const auto site = find_site(image, kind, beam_register);
+    if (!site)
+        throw std::runtime_error("Native instruction signature is unavailable");
+    return resolve_site(image, kind, *site, expected, beam_register, alternate);
 }
 GateLayout resolve_beam_reviewed(const std::string &bytes,
                                  const std::vector<BeamContract> &contracts) {
     steamvr::Image image(bytes);
     std::optional<GateLayout> result;
+    std::map<unsigned, std::optional<uintptr_t>> sites;
+    std::map<std::pair<uintptr_t, size_t>, std::string> signatures;
     for (const auto &contract : contracts) {
-        const auto prototype = place_gate(GateKind::Beam, 0, 0, contract.beam_register);
-        auto pattern = prototype.original;
-        pattern.insert(pattern.end(), prototype.following.begin(), prototype.following.end());
-        const auto found = image.find_unique(pattern);
+        auto [entry, first_scan] = sites.try_emplace(contract.beam_register);
+        if (first_scan)
+            entry->second = find_site(image, GateKind::Beam, contract.beam_register);
+        const auto found = entry->second;
         if (!found)
             continue;
         const auto site = *found;
         if (site < contract.before || !contract.signature || contract.size < 0x70 ||
             contract.size > 16384 || contract.size % 4 || contract.before > contract.size - 12)
             continue;
-        const auto body = image.at(site - contract.before, contract.size, true);
-        if (steamvr::code_signature(body, contract.size) != contract.signature)
+        const auto start = site - contract.before;
+        auto [signature, first_hash] = signatures.try_emplace(std::pair{start, contract.size});
+        if (first_hash)
+            signature->second = code_signature(image.at(start, contract.size, true), contract.size);
+        if (signature->second != contract.signature)
             continue;
         if (result)
             throw std::runtime_error("ambiguous native beam contract");
+        const auto body = image.at(start, contract.size, true);
         uint32_t frame, initialize, store;
         std::memcpy(&frame, body, 4);
         std::memcpy(&initialize, body + 0x68, 4);
@@ -146,7 +146,7 @@ GateLayout resolve_beam_reviewed(const std::string &bytes,
             (store & 0xffc003ff) != 0xb90003e0 || slot + 4 > frame_size || slot + 32 > 0x3ffc)
             throw std::runtime_error("native beam stack layout changed");
         result =
-            resolve_gate_reviewed(GateKind::Beam, bytes, contract.context, contract.beam_register);
+            resolve_site(image, GateKind::Beam, site, contract.context, contract.beam_register);
         const uint32_t load = 0xb94003f0 | (((slot + 32) / 4) << 10);
         std::memcpy(result->payload.data() + 16, &load, 4);
     }
