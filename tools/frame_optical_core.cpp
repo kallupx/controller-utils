@@ -77,25 +77,16 @@ Pixel Camera::project(const Vector3 &point) const {
 }
 std::optional<Vector3> Camera::direction(const Pixel &pixel) const {
     const double x = (pixel[0] - center[0]) / focal[0], y = (pixel[1] - center[1]) / focal[1];
-    const double radius = std::hypot(x, y),
-                 target = std::min(radius, distorted(HalfPi, distortion));
-    const auto [a, b, c, d] = distortion;
-    double angle = std::min(radius, HalfPi), step = 0;
-    for (int i = 0; i < 5; ++i) {
-        const double t = angle * angle;
-        const double slope = 1 + t * (3 * a + t * (5 * b + t * (7 * c + t * 9 * d)));
-        step = (distorted(angle, distortion) - target) / std::max(slope, 1e-12);
-        angle = std::clamp(angle - step, 0., HalfPi);
+    const double radius = std::hypot(x, y);
+    if (!std::isfinite(radius))
+        return {};
+    double low = 0, high = HalfPi;
+    for (int i = 0; i < 24; ++i) {
+        const double mid = (low + high) / 2;
+        (distorted(mid, distortion) < radius ? low : high) = mid;
     }
-    if (!(std::abs(step) <= 1e-9) || std::abs(angle - (HalfPi - 1e-6)) < 1e-7) {
-        double low = 0, high = HalfPi;
-        for (int i = 0; i < 24; ++i) {
-            const double mid = (low + high) / 2;
-            (distorted(mid, distortion) < radius ? low : high) = mid;
-        }
-        angle = (low + high) / 2;
-    }
-    if (!(angle < HalfPi - 1e-6) || !std::isfinite(radius))
+    const double angle = (low + high) / 2;
+    if (!(angle < HalfPi - 1e-6))
         return {};
     const double factor = std::sin(angle) / std::max(radius, 1e-15);
     return world(axes, {x * factor, y * factor, std::cos(angle)});

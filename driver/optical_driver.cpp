@@ -24,6 +24,30 @@ class Provider final : public vr::IServerTrackedDeviceProvider {
         next_accept = 0;
         pending = false;
     }
+    bool flush(double t) {
+        if (!pending)
+            return true;
+        try {
+            if (!tracked->register_device(current.serial)) {
+                release();
+                return false;
+            }
+        } catch (const std::exception &) {
+            release();
+            return false;
+        }
+        const bool fresh = (current.input.flags & 3u) == 3u &&
+                           ct::wire::fresh_input_time(current.input.time, t) &&
+                           ct::wire::fresh_input_time(current.input.pose_time, t);
+        if (!fresh) {
+            tracked->yield();
+            pending = false;
+        } else if (tracked->device_index() != vr::k_unTrackedDeviceIndexInvalid) {
+            pending = false;
+            ct::publish_input(*tracked, current.input, t, current.trackpad_sensitivity_percent);
+        }
+        return true;
+    }
 
   public:
     vr::EVRInitError Init(vr::IVRDriverContext *context) override {
@@ -69,7 +93,6 @@ class Provider final : public vr::IServerTrackedDeviceProvider {
                 return;
             }
         }
-        bool reset = false, updated = false;
         for (int i = 0; i < 32; ++i) {
             ct::optical::Packet p{};
             const auto n = recv(peer.get(), &p, sizeof(p), MSG_TRUNC | MSG_DONTWAIT);
@@ -92,34 +115,17 @@ class Provider final : public vr::IServerTrackedDeviceProvider {
                 release();
                 return;
             }
-            current = p;
-            updated = true;
-            reset |=
-                (p.input.flags & 3u) != 3u || !ct::wire::fresh_input_time(p.input.pose_time, t);
-        }
-        if (updated) {
-            try {
-                if (!tracked->register_device(current.serial)) {
-                    release();
-                    return;
-                }
-            } catch (const std::exception &) {
-                release();
+            if (pending && ct::input_transition(current.input, p.input, t) && !flush(t))
                 return;
-            }
+            current = p;
             pending = true;
         }
-        const bool fresh = (current.input.flags & 3u) == 3u &&
-                           ct::wire::fresh_input_time(current.input.time, t) &&
-                           ct::wire::fresh_input_time(current.input.pose_time, t);
-        if (reset || !fresh)
-            tracked->yield();
-        if (!fresh)
+        if (!flush(t))
             return;
-        if (pending && tracked->device_index() != vr::k_unTrackedDeviceIndexInvalid) {
-            pending = false;
-            ct::publish_input(*tracked, current.input, t, current.trackpad_sensitivity_percent);
-        }
+        if ((current.input.flags & 3u) != 3u ||
+            !ct::wire::fresh_input_time(current.input.time, t) ||
+            !ct::wire::fresh_input_time(current.input.pose_time, t))
+            tracked->yield();
     }
     bool ShouldBlockStandbyMode() override {
         return false;

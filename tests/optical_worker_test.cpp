@@ -304,7 +304,9 @@ TEST(optical_worker, centroid_and_kannala_brandt_precision) {
     CHECK_NEAR(bright.values[0][1], 200 + 240. / 420, 1e-12);
     auto camera = c[0];
     for (auto k : {std::array{.05, -.004, 0., 0.}, std::array{.22, .03, .01, .005},
-                   std::array{-.12, .004, 0., 0.}}) {
+                   std::array{-.12, .004, 0., 0.},
+                   std::array{-.11175013333559036, .17656682431697845, -.08423992246389389,
+                              .009321467950940132}}) {
         camera.distortion = k;
         for (int i = 0; i < 1200; ++i) {
             const double radius = 2.2 * i / 1199;

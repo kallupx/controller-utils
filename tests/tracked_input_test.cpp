@@ -363,4 +363,18 @@ TEST(tracked_input, behavior) {
     click.check_released();
     click.tick(40.06);
     assert(click.device.active() && click.input.released());
+
+    ct::wire::AppInput a{}, b{};
+    a.flags = b.flags = 3;
+    a.pose_time = b.pose_time = 50;
+    b.position[0] = .1;
+    assert(!ct::input_transition(a, b, 50.01));
+    b.buttons = 1;
+    assert(ct::input_transition(a, b, 50.01));
+    b.buttons = 0;
+    b.trigger = .6f;
+    assert(ct::input_transition(a, b, 50.01));
+    b.trigger = 0;
+    b.pose_time = 49.8;
+    assert(ct::input_transition(a, b, 50.01));
 }
