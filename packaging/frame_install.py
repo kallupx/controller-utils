@@ -32,7 +32,18 @@ KEEP = Path("/etc/atomic-update.conf.d/controller-utils-frame.conf")
 DESKTOP = Path.home() / ".local/share/applications/org.controllerutils.frame.desktop"
 DATASETS = Path.home() / ".config/openvr/config/cv/xrservice/datasets"
 PERSIST = Path("/persist")
-LEGACY_UPDATER = Path("/var/lib/controller-utils/controller-utils-updater")
+LEGACY_OWNER = 0
+LEGACY_APP_DIR = Path("/var/lib/controller-utils")
+LEGACY_CACHE_DIR = Path("/var/lib/controller-utils-updates")
+LEGACY_TRACKING_DIR = Path("/var/lib/controllertracking")
+LEGACY_TRACKING_HOME = Path.home() / ".local/share/controllertracking"
+LEGACY_MAINTENANCE_SERVICE = Path("/etc/systemd/system/controller-utils-maintenance.service")
+LEGACY_MAINTENANCE_LINK = Path(
+    "/etc/systemd/system/multi-user.target.wants/controller-utils-maintenance.service"
+)
+LEGACY_KEEP = Path("/etc/atomic-update.conf.d/controller-utils.conf")
+LEGACY_SUDOERS = Path("/etc/sudoers.d/zz-controller-utils-updater")
+LEGACY_UPDATER = LEGACY_APP_DIR / "controller-utils-updater"
 LEGACY_UNIT = "controller-utils-update.service"
 LEGACY_UNIT_TEXT = """[Unit]
 Description=Install verified Controller Utils updates
@@ -47,17 +58,79 @@ TimeoutStartSec=180
 [Install]
 WantedBy=steamvr.service
 """
-LEGACY = tuple(
-    map(
-        Path,
-        (
-            "/var/lib/controller-utils",
-            "/var/lib/controller-utils-updates",
-            "/etc/systemd/system/controller-utils-maintenance.service",
-            "/etc/systemd/system/multi-user.target.wants/controller-utils-maintenance.service",
-            "/etc/atomic-update.conf.d/controller-utils.conf",
-        ),
-    )
+LEGACY_UNIT_TEXTS = (
+    LEGACY_UNIT_TEXT,
+    LEGACY_UNIT_TEXT.replace("/var/lib/controller-utils/", "/var/lib/controllertracking/"),
+)
+LEGACY_MAINTENANCE_SERVICES = tuple(
+    (
+        f"[Unit]\n"
+        f"Description=Restore Controller Utils permissions\n"
+        f"After=systemd-udevd.service\n"
+        f"Before=user@1000.service\n"
+        f"RequiresMountsFor={root} /var/lib/controller-utils-updates\n"
+        f"\n"
+        f"[Service]\n"
+        f"Type=oneshot\n"
+        f"ExecStart={root}/controller-utils-updater --repair\n"
+        f"TimeoutStartSec=20\n"
+        f"UMask=0077\n"
+        f"NoNewPrivileges=yes\n"
+        f"ProtectHome=yes\n"
+        f"PrivateTmp=yes\n"
+        f"\n"
+        f"[Install]\n"
+        f"WantedBy=multi-user.target\n"
+    ).encode()
+    for root in ("/var/lib/controller-utils", "/var/lib/controllertracking")
+)
+LEGACY_KEEP_BYTES = (
+    b"/etc/atomic-update.conf.d/controller-utils.conf\n"
+    b"/etc/sudoers.d/zz-controller-utils-updater\n"
+    b"/etc/udev/rules.d/70-controller-utils.rules\n"
+    b"/etc/systemd/system/controller-utils-maintenance.service\n"
+    b"/etc/systemd/system/multi-user.target.wants/controller-utils-maintenance.service\n"
+)
+LEGACY_SUDOERS_TEXTS = tuple(
+    f"steamos ALL=(root) NOPASSWD: {root}/controller-utils-updater --apply, "
+    f"{root}/controller-utils-updater --confirm, "
+    f"{root}/controller-utils-updater --repair, "
+    f"{root}/controller-utils-updater --repair-status\n"
+    f"steamos ALL=(root) NOPASSWD: {root}/controller-utils-helper --private\n"
+    for root in ("/var/lib/controller-utils", "/var/lib/controllertracking")
+)
+LEGACY_SUDOERS_INSPECT = """import errno, os, stat, sys
+path, owner = sys.argv[1], int(sys.argv[2])
+try:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+except OSError as error:
+    if error.errno == errno.ENOENT:
+        sys.exit(2)
+    if error.errno == errno.ELOOP:
+        sys.exit(3)
+    raise
+with os.fdopen(fd, "rb") as source:
+    info = os.fstat(source.fileno())
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or info.st_uid != owner
+        or info.st_mode & 0o022
+        or info.st_size > 16384
+        or os.path.realpath(path) != path
+    ):
+        sys.exit(3)
+    try:
+        sys.stdout.write(source.read().decode("utf-8"))
+    except UnicodeDecodeError:
+        sys.exit(3)
+"""
+LEGACY = (
+    LEGACY_APP_DIR,
+    LEGACY_CACHE_DIR,
+    LEGACY_TRACKING_DIR,
+    LEGACY_MAINTENANCE_SERVICE,
+    LEGACY_MAINTENANCE_LINK,
+    LEGACY_KEEP,
 )
 
 
@@ -240,15 +313,128 @@ def atomic_text(path, content, mode):
             temporary.unlink(missing_ok=True)
 
 
+def read_legacy_bytes(path, info):
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or info.st_uid != LEGACY_OWNER
+        or info.st_mode & 0o022
+        or info.st_size > 16384
+        or path.resolve() != path
+    ):
+        return None
+    try:
+        return path.read_bytes()
+    except OSError:
+        return None
+
+
+def validate_legacy_remnants(present):
+    tracking_app = LEGACY_TRACKING_HOME / "app"
+    if LEGACY_TRACKING_DIR in present and (tracking_app.exists() or tracking_app.is_symlink()):
+        raise ValueError(
+            f"Uninstall the previous version first: {LEGACY_TRACKING_HOME / 'app/uninstall.sh'}"
+        )
+    for path in present:
+        info = os.lstat(path)
+        if path in (LEGACY_APP_DIR, LEGACY_CACHE_DIR, LEGACY_TRACKING_DIR):
+            valid = (
+                stat.S_ISDIR(info.st_mode)
+                and info.st_uid == LEGACY_OWNER
+                and not (info.st_mode & 0o022)
+                and path.resolve() == path
+            )
+        elif path == LEGACY_MAINTENANCE_SERVICE:
+            valid = read_legacy_bytes(path, info) in LEGACY_MAINTENANCE_SERVICES
+        elif path == LEGACY_MAINTENANCE_LINK:
+            valid = (
+                stat.S_ISLNK(info.st_mode)
+                and info.st_uid == LEGACY_OWNER
+                and path.parent.resolve() == path.parent
+                and os.readlink(path)
+                in ("../controller-utils-maintenance.service", str(LEGACY_MAINTENANCE_SERVICE))
+            )
+        elif path == LEGACY_KEEP:
+            valid = read_legacy_bytes(path, info) == LEGACY_KEEP_BYTES
+        else:
+            raise ValueError(
+                f"The original Controller Utils uninstaller is missing (found {path})."
+            )
+        if not valid:
+            raise ValueError(
+                f"The original Controller Utils uninstaller is missing and {path} requires review."
+            )
+    return present
+
+
 def legacy_installation():
-    if not any(item.exists() or item.is_symlink() for item in LEGACY):
+    present = [item for item in LEGACY if item.exists() or item.is_symlink()]
+    if not present:
         return False
-    if not LEGACY_UPDATER.is_file() or LEGACY_UPDATER.resolve() != LEGACY_UPDATER:
-        raise ValueError("The original Controller Utils uninstaller is missing.")
-    info = LEGACY_UPDATER.stat()
-    if info.st_uid != 0 or not stat.S_ISREG(info.st_mode) or info.st_mode & 0o022:
-        raise ValueError("The original Controller Utils uninstaller is not root-owned.")
+    try:
+        updater_info = os.lstat(LEGACY_UPDATER)
+    except (FileNotFoundError, NotADirectoryError):
+        updater_info = None
+    except PermissionError:
+        raise ValueError(
+            f"The original Controller Utils uninstaller is unreadable at {LEGACY_UPDATER}."
+        ) from None
+    if updater_info is not None:
+        if not stat.S_ISREG(updater_info.st_mode) or LEGACY_UPDATER.resolve() != LEGACY_UPDATER:
+            raise ValueError("The original Controller Utils uninstaller is missing.")
+        if updater_info.st_uid != LEGACY_OWNER or updater_info.st_mode & 0o022:
+            raise ValueError("The original Controller Utils uninstaller is not root-owned.")
+        return True
+    return validate_legacy_remnants(present)
+
+
+def inspect_legacy_sudoers():
+    result = command(
+        "sudo",
+        sys.executable,
+        "-I",
+        "-B",
+        "-c",
+        LEGACY_SUDOERS_INSPECT,
+        str(LEGACY_SUDOERS),
+        str(LEGACY_OWNER),
+        check=False,
+        capture=True,
+    )
+    if result.returncode == 2:
+        return False
+    if result.returncode == 3:
+        raise ValueError(
+            f"The original Controller Utils uninstaller is missing and {LEGACY_SUDOERS} requires review."
+        )
+    result.check_returncode()
+    if result.stdout not in LEGACY_SUDOERS_TEXTS:
+        raise ValueError(
+            f"The original Controller Utils uninstaller is missing and {LEGACY_SUDOERS} requires review."
+        )
     return True
+
+
+def retire_legacy_remnants(remnants, remove_sudoers, receipt):
+    files = [
+        path
+        for path in remnants
+        if path in (LEGACY_MAINTENANCE_LINK, LEGACY_MAINTENANCE_SERVICE, LEGACY_KEEP)
+    ]
+    if remove_sudoers:
+        files.append(LEGACY_SUDOERS)
+    dirs = [
+        path for path in remnants if path in (LEGACY_APP_DIR, LEGACY_CACHE_DIR, LEGACY_TRACKING_DIR)
+    ]
+    if files:
+        command("sudo", "rm", "-f", "--", *files)
+    if dirs:
+        command("sudo", "rm", "-rf", "--", *dirs)
+    if LEGACY_MAINTENANCE_SERVICE in files or LEGACY_MAINTENANCE_LINK in files:
+        command("sudo", "systemctl", "daemon-reload")
+    if RULE.exists():
+        owned = set(json.loads(receipt.read_text())) if receipt.is_file() else set()
+        if RULE.name not in owned:
+            atomic_text(receipt, json.dumps(sorted(owned | {RULE.name})), 0o600)
 
 
 def retire_legacy(sources, receipt, migrate, missing, required_gates):
@@ -359,7 +545,7 @@ def install(
         legacy = legacy_installation()
         missing = [path for path, source in sources.items() if not policy_present(path, source)]
         if migrate and (
-            not legacy
+            legacy is not True
             or command(
                 "sudo", "-n", str(LEGACY_UPDATER), "--repair-status", capture=True
             ).stdout.strip()
@@ -370,6 +556,7 @@ def install(
             raise ValueError("This upgrade needs administrator authorization. Run install.py.")
         if not migrate and (legacy or missing):
             command("sudo", "-v")
+        legacy_sudoers = inspect_legacy_sudoers() if isinstance(legacy, list) else False
         driver = BASE / "native-driver"
         if (driver.exists() or driver.is_symlink()) and (
             not driver.is_symlink() or os.readlink(driver) != "app/native-driver"
@@ -464,13 +651,15 @@ def install(
             finally:
                 start_services()
             raise
-        if legacy:
+        if legacy is True:
             retire_legacy(sources, receipt, migrate, missing, required_gates)
+        elif legacy:
+            retire_legacy_remnants(legacy, legacy_sudoers, receipt)
         old_unit = UNITS / LEGACY_UNIT
         if (
             not old_unit.is_symlink()
             and old_unit.is_file()
-            and old_unit.read_text() == LEGACY_UNIT_TEXT
+            and old_unit.read_text() in LEGACY_UNIT_TEXTS
         ):
             old_unit.unlink()
             systemctl("daemon-reload")

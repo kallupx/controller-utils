@@ -4,6 +4,7 @@ import io
 import json
 import os
 import runpy
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -577,3 +578,324 @@ class FramePackageTest(unittest.TestCase):
         for migrate in (False, True):
             with self.subTest(migrate=migrate):
                 self.exercise_legacy_upgrade(migrate)
+
+    def test_legacy_remnants_are_verified_and_cleaned_during_interactive_install(self):
+        for full_remnants in (False, True):
+            with self.subTest(full_remnants=full_remnants):
+                install = runpy.run_path(str(ROOT / "packaging/frame_install.py"))["install"]
+                code = install.__globals__
+                with tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory).resolve()
+                    base, package = root / "installed", root / "package"
+                    rule = root / "70-controller-utils.rules"
+                    keep = root / "controller-utils-frame.conf"
+                    units = root / "systemd"
+                    units.mkdir()
+                    (package / "app/optical").mkdir(parents=True)
+                    (package / "app/controller-utils").write_text("new app")
+                    (package / "controller-utils").write_text("launcher")
+                    for path in (rule, keep):
+                        (package / path.name).write_text(path.name)
+
+                    app_dir = root / "var/lib/controller-utils"
+                    cache_dir = root / "var/lib/controller-utils-updates"
+                    tracking_dir = root / "var/lib/controllertracking"
+                    tracking_home = root / "home-controllertracking"
+                    service = root / "etc/systemd/system/controller-utils-maintenance.service"
+                    wants_link = (
+                        root
+                        / "etc/systemd/system/multi-user.target.wants"
+                        / "controller-utils-maintenance.service"
+                    )
+                    legacy_keep = root / "etc/atomic-update.conf.d/controller-utils.conf"
+                    sudoers = root / "etc/sudoers.d/zz-controller-utils-updater"
+
+                    cache_dir.mkdir(parents=True, mode=0o700)
+                    (cache_dir / "update.lock").touch()
+                    if full_remnants:
+                        app_dir.mkdir(parents=True, mode=0o755)
+                        tracking_dir.mkdir(parents=True, mode=0o755)
+                        service.parent.mkdir(parents=True, exist_ok=True)
+                        service.write_bytes(code["LEGACY_MAINTENANCE_SERVICES"][0])
+                        service.chmod(0o644)
+                        wants_link.parent.mkdir(parents=True, exist_ok=True)
+                        wants_link.symlink_to("../controller-utils-maintenance.service")
+                        legacy_keep.parent.mkdir(parents=True, exist_ok=True)
+                        legacy_keep.write_bytes(code["LEGACY_KEEP_BYTES"])
+                        legacy_keep.chmod(0o644)
+                        sudoers.parent.mkdir(parents=True, exist_ok=True)
+                        sudoers.write_text(code["LEGACY_SUDOERS_TEXTS"][0])
+                        sudoers.chmod(0o440)
+                        rule.write_text(rule.name)
+                        unit = units / code["LEGACY_UNIT"]
+                        unit.write_text(code["LEGACY_UNIT_TEXTS"][1])
+
+                    calls = []
+
+                    def command(*args, **kwargs):
+                        calls.append(args)
+                        if args[:2] == ("sudo", sys.executable):
+                            return subprocess.run(
+                                args[1:],
+                                check=kwargs.get("check", True),
+                                text=True,
+                                capture_output=kwargs.get("capture", False),
+                            )
+                        if args[:2] == ("sudo", "install"):
+                            args[-1].write_bytes(args[-2].read_bytes())
+                        if args[:3] == ("sudo", "rm", "-f"):
+                            for path in args[4:]:
+                                path.unlink(missing_ok=True)
+                        if args[:3] == ("sudo", "rm", "-rf"):
+                            for path in args[4:]:
+                                shutil.rmtree(path, ignore_errors=True)
+                        return SimpleNamespace(returncode=int(args[0] == "is-enabled"))
+
+                    patches = {
+                        "BASE": base,
+                        "UNITS": units,
+                        "DESKTOP": root / "app.desktop",
+                        "RULE": rule,
+                        "KEEP": keep,
+                        "LEGACY_OWNER": os.getuid(),
+                        "LEGACY_APP_DIR": app_dir,
+                        "LEGACY_CACHE_DIR": cache_dir,
+                        "LEGACY_TRACKING_DIR": tracking_dir,
+                        "LEGACY_TRACKING_HOME": tracking_home,
+                        "LEGACY_MAINTENANCE_SERVICE": service,
+                        "LEGACY_MAINTENANCE_LINK": wants_link,
+                        "LEGACY_KEEP": legacy_keep,
+                        "LEGACY_SUDOERS": sudoers,
+                        "LEGACY_UPDATER": app_dir / "controller-utils-updater",
+                        "LEGACY": (
+                            app_dir,
+                            cache_dir,
+                            tracking_dir,
+                            service,
+                            wants_link,
+                            legacy_keep,
+                        ),
+                        "validate_calibration": lambda *args: None,
+                        "ready": lambda required_gates: calls.append(("ready", required_gates)),
+                        "command": command,
+                        "systemctl": command,
+                    }
+                    with patch.dict(code, patches):
+                        with self.assertRaisesRegex(ValueError, "legacy migration authorization"):
+                            install(package, "calibration", migrate=True)
+                        with self.assertRaisesRegex(ValueError, "administrator authorization"):
+                            install(package, "calibration", unattended=True)
+                        self.assertFalse(calls)
+                        install(package, "calibration", required_gates=("input",))
+
+                    self.assertIn(("sudo", "-v"), calls)
+                    self.assertEqual(calls.count(("ready", ("input",))), 1)
+                    self.assertFalse(cache_dir.exists())
+                    self.assertTrue(rule.is_file() and keep.is_file())
+                    receipt = json.loads((base / "app-data/frame-policies.json").read_text())
+                    self.assertEqual(receipt, sorted([rule.name, keep.name]))
+                    if full_remnants:
+                        for path in (app_dir, tracking_dir, service, wants_link, legacy_keep):
+                            self.assertFalse(path.exists() or path.is_symlink())
+                        self.assertFalse(sudoers.exists())
+                        self.assertFalse((units / code["LEGACY_UNIT"]).exists())
+                        self.assertIn(("sudo", "systemctl", "daemon-reload"), calls)
+                    else:
+                        self.assertNotIn(("sudo", "systemctl", "daemon-reload"), calls)
+
+    def test_legacy_remnants_validation_rejects_tampered_paths_and_active_controllertracking(self):
+        detect = runpy.run_path(str(ROOT / "packaging/frame_install.py"))["legacy_installation"]
+        code = detect.__globals__
+        inspect_sudoers = code["inspect_legacy_sudoers"]
+
+        def run_sudo(*args, **kwargs):
+            self.assertEqual(args[:2], ("sudo", sys.executable))
+            return subprocess.run(
+                args[1:],
+                check=kwargs.get("check", True),
+                text=True,
+                capture_output=kwargs.get("capture", False),
+            )
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            app_dir = root / "var/lib/controller-utils"
+            cache_dir = root / "var/lib/controller-utils-updates"
+            tracking_dir = root / "var/lib/controllertracking"
+            tracking_home = root / "home-controllertracking"
+            service = root / "etc/systemd/system/controller-utils-maintenance.service"
+            wants_link = (
+                root
+                / "etc/systemd/system/multi-user.target.wants"
+                / "controller-utils-maintenance.service"
+            )
+            legacy_keep = root / "etc/atomic-update.conf.d/controller-utils.conf"
+            sudoers = root / "etc/sudoers.d/zz-controller-utils-updater"
+            updater = app_dir / "controller-utils-updater"
+            base_patches = {
+                "LEGACY_OWNER": os.getuid(),
+                "LEGACY_APP_DIR": app_dir,
+                "LEGACY_CACHE_DIR": cache_dir,
+                "LEGACY_TRACKING_DIR": tracking_dir,
+                "LEGACY_TRACKING_HOME": tracking_home,
+                "LEGACY_MAINTENANCE_SERVICE": service,
+                "LEGACY_MAINTENANCE_LINK": wants_link,
+                "LEGACY_KEEP": legacy_keep,
+                "LEGACY_SUDOERS": sudoers,
+                "LEGACY_UPDATER": updater,
+                "LEGACY": (app_dir, cache_dir, tracking_dir, service, wants_link, legacy_keep),
+                "command": run_sudo,
+            }
+
+            with patch.dict(code, base_patches):
+                self.assertFalse(detect())
+
+            tracking_dir.mkdir(parents=True, mode=0o755)
+            (tracking_home / "app").mkdir(parents=True)
+            with patch.dict(code, base_patches):
+                with self.assertRaisesRegex(ValueError, "Uninstall the previous version first"):
+                    detect()
+            shutil.rmtree(tracking_home)
+            shutil.rmtree(tracking_dir)
+
+            cache_dir.mkdir(parents=True, mode=0o700)
+            if os.getuid() != 0:
+                with patch.dict(code, {**base_patches, "LEGACY_OWNER": 0}):
+                    with self.assertRaisesRegex(ValueError, str(cache_dir)):
+                        detect()
+            cache_dir.chmod(0o775)
+            with patch.dict(code, base_patches):
+                with self.assertRaisesRegex(ValueError, str(cache_dir)):
+                    detect()
+            shutil.rmtree(cache_dir)
+
+            app_dir.parent.mkdir(parents=True, exist_ok=True)
+            app_dir.symlink_to(root)
+            with patch.dict(code, base_patches):
+                with self.assertRaisesRegex(ValueError, str(app_dir)):
+                    detect()
+            app_dir.unlink()
+
+            app_dir.mkdir(parents=True, mode=0o755)
+            updater.symlink_to("/bin/true")
+            with patch.dict(code, base_patches):
+                with self.assertRaisesRegex(ValueError, "uninstaller is missing"):
+                    detect()
+            updater.unlink()
+            updater.write_text("fake")
+            updater.chmod(0o755)
+            if os.getuid() != 0:
+                with patch.dict(code, {**base_patches, "LEGACY_OWNER": 0}):
+                    with self.assertRaisesRegex(ValueError, "not root-owned"):
+                        detect()
+            shutil.rmtree(app_dir)
+
+            service.parent.mkdir(parents=True, exist_ok=True)
+            service.write_text("[Unit]\nDescription=Other\n")
+            service.chmod(0o644)
+            with patch.dict(code, base_patches):
+                with self.assertRaisesRegex(ValueError, str(service)):
+                    detect()
+            service.unlink()
+
+            wants_link.parent.mkdir(parents=True, exist_ok=True)
+            wants_link.symlink_to("../other.service")
+            with patch.dict(code, base_patches):
+                with self.assertRaisesRegex(ValueError, str(wants_link)):
+                    detect()
+            wants_link.unlink()
+
+            legacy_keep.parent.mkdir(parents=True, exist_ok=True)
+            legacy_keep.write_text("/etc/other\n")
+            legacy_keep.chmod(0o644)
+            with patch.dict(code, base_patches):
+                with self.assertRaisesRegex(ValueError, str(legacy_keep)):
+                    detect()
+            legacy_keep.unlink()
+
+            with patch.dict(code, base_patches):
+                self.assertFalse(inspect_sudoers())
+            sudoers.parent.mkdir(parents=True, exist_ok=True)
+            for valid in code["LEGACY_SUDOERS_TEXTS"]:
+                sudoers.write_text(valid)
+                sudoers.chmod(0o440)
+                with patch.dict(code, base_patches):
+                    self.assertTrue(inspect_sudoers())
+                sudoers.chmod(0o644)
+            for bad_bytes, mode in (
+                (b"", 0o440),
+                (b"steamos ALL=(root) NOPASSWD: ALL\n", 0o440),
+                (b"\xff\xfe", 0o440),
+                (code["LEGACY_SUDOERS_TEXTS"][0].encode(), 0o664),
+            ):
+                sudoers.write_bytes(bad_bytes)
+                sudoers.chmod(mode)
+                with patch.dict(code, base_patches):
+                    with self.assertRaisesRegex(ValueError, str(sudoers)):
+                        inspect_sudoers()
+                sudoers.chmod(0o644)
+            if os.getuid() != 0:
+                sudoers.write_text(code["LEGACY_SUDOERS_TEXTS"][0])
+                sudoers.chmod(0o440)
+                with patch.dict(code, {**base_patches, "LEGACY_OWNER": 0}):
+                    with self.assertRaisesRegex(ValueError, str(sudoers)):
+                        inspect_sudoers()
+                sudoers.chmod(0o644)
+            sudoers.unlink()
+            sudoers.symlink_to("/etc/passwd")
+            with patch.dict(code, base_patches):
+                with self.assertRaisesRegex(ValueError, str(sudoers)):
+                    inspect_sudoers()
+
+    def test_tampered_legacy_sudoers_aborts_before_stopping_services(self):
+        install = runpy.run_path(str(ROOT / "packaging/frame_install.py"))["install"]
+        code = install.__globals__
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            base, package = root / "installed", root / "package"
+            rule = root / "70-controller-utils.rules"
+            keep = root / "controller-utils-frame.conf"
+            (package / "app/optical").mkdir(parents=True)
+            (package / "app/controller-utils").write_text("new app")
+            (package / "controller-utils").write_text("launcher")
+            for path in (rule, keep):
+                (package / path.name).write_text(path.name)
+            cache_dir = root / "var/lib/controller-utils-updates"
+            cache_dir.mkdir(parents=True, mode=0o700)
+            sudoers = root / "etc/sudoers.d/zz-controller-utils-updater"
+            sudoers.parent.mkdir(parents=True)
+            sudoers.write_text("steamos ALL=(root) NOPASSWD: ALL\n")
+            sudoers.chmod(0o440)
+            systemctl_calls = []
+
+            def command(*args, **kwargs):
+                if args[:2] == ("sudo", sys.executable):
+                    return subprocess.run(
+                        args[1:],
+                        check=kwargs.get("check", True),
+                        text=True,
+                        capture_output=kwargs.get("capture", False),
+                    )
+                return SimpleNamespace(returncode=0)
+
+            with patch.dict(
+                code,
+                BASE=base,
+                UNITS=root / "systemd",
+                DESKTOP=root / "app.desktop",
+                RULE=rule,
+                KEEP=keep,
+                LEGACY_OWNER=os.getuid(),
+                LEGACY_CACHE_DIR=cache_dir,
+                LEGACY_SUDOERS=sudoers,
+                LEGACY_UPDATER=root / "var/lib/controller-utils/controller-utils-updater",
+                LEGACY=(cache_dir,),
+                validate_calibration=lambda *args: None,
+                command=command,
+                systemctl=lambda *args, **kwargs: systemctl_calls.append(args),
+            ):
+                with self.assertRaisesRegex(ValueError, str(sudoers)):
+                    install(package, "calibration")
+            self.assertFalse(systemctl_calls)
+            self.assertTrue(cache_dir.exists())
+            self.assertFalse((base / "app").exists())
