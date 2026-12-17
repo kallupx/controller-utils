@@ -79,22 +79,26 @@ You can turn **Debug logging** off after saving the log.
 | Left trigger, left pad press, or right stick click | Right-click |
 | B | Back |
 | Right stick or left pad | Scroll |
-| View + Menu, hold 1 second then release | Realign heading |
-| View + Menu, hold 5 seconds | Restart tracking |
+| View + Menu, hold then release | Realign heading |
+| View + Menu, keep holding | Restart tracking |
 | Steam + X | Open the keyboard |
 | Steam, tap | Open or close the dashboard |
 | Steam + R1 | Take a screenshot |
 | Steam + L1 | Switch between the Frame and Arcturus passthrough cameras |
-| Steam, hold 1 second then release | Recenter the view |
+| Steam, hold then release | Recenter the view |
 | Steam, double press | Toggle passthrough |
+
+Hold durations default to one second for realign and hold shortcuts and five
+seconds for restart tracking. Adjust them with the **Short hold** and **Long
+hold** sliders in **Controls** settings.
 
 Open **Bindings** to change a shortcut, add an alternate, clear a slot or restore
 defaults. Hold the buttons together to capture a chord. Each shortcut slot can
-use Press, Double tap, or Hold. A new Hold fires when you release after one
-second. Reset restores the original timing, including the five-second tracking
-restart. Click, right-click, and Back keep their normal press and release
-behavior. Custom button shortcuts are active in the dashboard so controller
-buttons stay available to games.
+use Press, Double tap, or Hold. A new Hold fires when you release after the
+short hold duration. Restore default restores the original action timing,
+including the long hold for tracking restart. Click, right-click, and Back keep
+their normal press and release behavior. Custom button shortcuts are active in
+the dashboard so controller buttons stay available to games.
 The Steam Shortcuts switch in **Controls** gates screenshot, camera switching,
 recenter and passthrough. Steam tap and the keyboard shortcut still work with
 the switch off. Camera switching requires an attached Arcturus Vision Camera

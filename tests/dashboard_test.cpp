@@ -226,6 +226,135 @@ void trackpad_sensitivity_slider() {
     assert(!dashboard.trackpad_sensitivity.pending && dashboard.trackpad_sensitivity.value == 100);
     assert(dashboard.pointer_angle.value == ct::DefaultPointerAngle);
 }
+void hold_duration_sliders() {
+    std::vector<std::pair<int, int>> changes;
+    Dashboard dashboard(nullptr, [&](ct::ui::Event event) {
+        const auto hold = std::get<ct::ui::HoldDurations>(event);
+        const auto json = ct::ui::event_json(event);
+        assert(ct::json::string(ct::json::field(json.get(), "op")) == "hold_durations");
+        assert(ct::json::integer(ct::json::field(json.get(), "short_hold_ms")) ==
+               hold.short_hold_ms);
+        assert(ct::json::integer(ct::json::field(json.get(), "long_hold_ms")) == hold.long_hold_ms);
+        changes.emplace_back(hold.short_hold_ms, hold.long_hold_ms);
+    });
+    const auto sync = [&](const std::string &holds) {
+        assert(accept_text(
+            dashboard,
+            std::string(
+                R"({"op":"status","message":"","pointer_label":"R4","enabled":true,"binding_capture":false,"steam_shortcuts":true,"autostart":true,"pinned":true,"brightness":100,"smoothing_ms":20,"pointer_buttons":128)") +
+                holds + "}"));
+    };
+    const auto mouse = [&](vr::EVREventType type, float x, float y) {
+        vr::VREvent_t event{};
+        event.eventType = type;
+        event.trackedDeviceIndex = 3;
+        event.data.mouse = {x, y, vr::VRMouseButton_Left, 0};
+        assert(!dashboard.pointer(event));
+    };
+    const auto drag = [&](const Dashboard::Slider &slider, int value) {
+        const float y = float(slider.row + 62 - dashboard.scroll_offset());
+        const int minimum = dashboard.slider_min(slider);
+        const int maximum = dashboard.slider_max(slider);
+        const float x = float(Dashboard::slider_start) +
+                        float(Dashboard::slider_end - Dashboard::slider_start) *
+                            float(value - minimum) / float(maximum - minimum);
+        mouse(vr::VREvent_MouseMove, x, y);
+        mouse(vr::VREvent_MouseButtonDown, x, y);
+        assert(dashboard.slider_drag && dashboard.slider_drag->slider == &slider);
+        mouse(vr::VREvent_MouseButtonUp, x, y);
+        assert(!dashboard.slider_drag);
+    };
+    dashboard.page = 1;
+    sync("");
+    assert(dashboard.short_hold.value == 1000 && dashboard.long_hold.value == 5000);
+    assert(dashboard.hold_timings().short_seconds() == 1 &&
+           dashboard.hold_timings().long_seconds() == 5);
+    const auto hold_control = dashboard.hit(1000, Dashboard::short_hold_row + 48);
+    assert(hold_control && std::string_view(hold_control) == "short_hold");
+    dashboard.page = 0;
+    assert(dashboard.hit(1000, Dashboard::short_hold_row + 48) != Dashboard::short_hold_slider);
+    dashboard.page = 1;
+    drag(dashboard.short_hold, 500);
+    assert(changes.size() == 1 && changes[0] == std::make_pair(500, 5000));
+    assert(dashboard.short_hold.value == 500 &&
+           dashboard.pending_holds == std::make_pair(500, 5000));
+    sync("");
+    assert(dashboard.short_hold.value == 500 && dashboard.long_hold.value == 5000 &&
+           dashboard.pending_holds == std::make_pair(500, 5000));
+    sync(R"(,"short_hold_ms":500)");
+    assert(dashboard.short_hold.value == 500 && !dashboard.pending_holds);
+    drag(dashboard.long_hold, 1500);
+    assert(changes.size() == 2 && changes[1] == std::make_pair(500, 1500));
+    sync(R"(,"short_hold_ms":500,"long_hold_ms":1500)");
+    assert(dashboard.short_hold.value == 500 && dashboard.long_hold.value == 1500 &&
+           !dashboard.pending_holds);
+    dashboard.hovered = nullptr;
+    auto image = dashboard.paint();
+    assert(cairo_surface_write_to_png(image, "build/hold-durations-check.png") ==
+           CAIRO_STATUS_SUCCESS);
+    cairo_surface_destroy(image);
+    dashboard.page = 0;
+    dashboard.hovered = nullptr;
+    image = dashboard.paint();
+    assert(cairo_surface_write_to_png(image, "build/hold-durations-hints-check.png") ==
+           CAIRO_STATUS_SUCCESS);
+    cairo_surface_destroy(image);
+    dashboard.page = 1;
+    drag(dashboard.long_hold, dashboard.slider_min(dashboard.long_hold));
+    assert(changes.size() == 3 && changes[2] == std::make_pair(500, 600));
+    sync(R"(,"short_hold_ms":500,"long_hold_ms":600)");
+    assert(!dashboard.pending_holds && dashboard.long_hold.value == 600);
+    sync(R"(,"short_hold_ms":500,"long_hold_ms":1500)");
+    assert(dashboard.long_hold.value == 1500);
+    drag(dashboard.short_hold, dashboard.slider_max(dashboard.short_hold));
+    assert(changes.size() == 4 && changes[3] == std::make_pair(1400, 1500));
+    sync(R"(,"short_hold_ms":1400,"long_hold_ms":1500)");
+    sync("");
+    assert(dashboard.short_hold.value == 1000 && dashboard.long_hold.value == 5000);
+    dashboard.hovered = nullptr;
+    image = dashboard.paint();
+    assert(cairo_surface_write_to_png(image, "build/hold-durations-default-check.png") ==
+           CAIRO_STATUS_SUCCESS);
+    cairo_surface_destroy(image);
+
+    sync(R"(,"short_hold_ms":500,"long_hold_ms":1500)");
+    assert(dashboard.short_hold.value == 500 && dashboard.long_hold.value == 1500);
+    drag(dashboard.short_hold, 1000);
+    assert(changes.size() == 5 && changes[4] == std::make_pair(1000, 1500));
+    assert(dashboard.pending_holds == std::make_pair(1000, 1500));
+    drag(dashboard.short_hold, 500);
+    assert(changes.size() == 6 && changes[5] == std::make_pair(500, 1500));
+    assert(dashboard.pending_holds == std::make_pair(500, 1500));
+    sync(R"(,"short_hold_ms":500,"long_hold_ms":1500)");
+    assert(!dashboard.pending_holds);
+    drag(dashboard.long_hold, 600);
+    assert(changes.size() == 7 && changes[6] == std::make_pair(500, 600));
+    assert(dashboard.pending_holds == std::make_pair(500, 600));
+    sync(R"(,"short_hold_ms":1000,"long_hold_ms":1500)");
+    assert(dashboard.short_hold.value == 500 && dashboard.long_hold.value == 600 &&
+           dashboard.pending_holds == std::make_pair(500, 600));
+    sync(R"(,"short_hold_ms":500,"long_hold_ms":600)");
+    assert(!dashboard.pending_holds);
+
+    const float short_y = float(Dashboard::short_hold_row + 62 - dashboard.scroll_offset());
+    const int short_minimum = dashboard.slider_min(dashboard.short_hold);
+    const int short_maximum = dashboard.slider_max(dashboard.short_hold);
+    const float short_x = float(Dashboard::slider_start) +
+                          float(Dashboard::slider_end - Dashboard::slider_start) *
+                              float(400 - short_minimum) / float(short_maximum - short_minimum);
+    mouse(vr::VREvent_MouseMove, short_x, short_y);
+    mouse(vr::VREvent_MouseButtonDown, short_x, short_y);
+    assert(dashboard.slider_drag && dashboard.slider_drag->slider == &dashboard.short_hold);
+    assert(dashboard.short_hold.value == 400);
+    sync(R"(,"short_hold_ms":300,"long_hold_ms":2000)");
+    assert(dashboard.short_hold.value == 400 && dashboard.long_hold.value == 600);
+    mouse(vr::VREvent_MouseButtonUp, short_x, short_y);
+    assert(!dashboard.slider_drag);
+    assert(changes.size() == 8 && changes[7] == std::make_pair(400, 600));
+    assert(dashboard.pending_holds == std::make_pair(400, 600));
+    sync(R"(,"short_hold_ms":400,"long_hold_ms":600)");
+    assert(!dashboard.pending_holds);
+}
 void popup_dropdowns() {
     using namespace ct::ui;
     std::vector<PopupSettings> changes;
@@ -558,9 +687,9 @@ void dashboard_overlay_events() {
     };
     click(100, 245);
     assert(dashboard.page == 1);
-    const int first_navigation_control = Dashboard::navigation_heading +
-                                         Dashboard::section_heading_height +
-                                         Dashboard::card_height / 2;
+    dashboard.scroll_by(dashboard.scroll_limit(1));
+    const int first_navigation_control =
+        Dashboard::shortcuts_row + Dashboard::card_height / 2 - dashboard.scroll_offset();
     click(1100, first_navigation_control);
     assert((actions == std::vector<std::string>{"steam_shortcuts"}));
     actions.clear();
@@ -878,6 +1007,7 @@ int main() {
         pointer_handoff();
         pointer_angle_slider();
         trackpad_sensitivity_slider();
+        hold_duration_sliders();
         popup_dropdowns();
         popup_motion();
         popup_side_bounds();

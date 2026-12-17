@@ -23,6 +23,7 @@ struct Status {
     bool enabled, binding_capture, steam_shortcuts, autostart, pinned;
     double brightness, smoothing;
     int pointer_buttons, pointer_angle_deg, trackpad_sensitivity_percent;
+    int short_hold_ms, long_hold_ms;
     std::optional<bool> gamepad_connected, status_attention;
     std::optional<SoftwareUpdate> update;
     PopupSettings popup;
@@ -61,6 +62,10 @@ struct PointerAngle {
 struct TrackpadSensitivity {
     int percent;
 };
+struct HoldDurations {
+    int short_hold_ms;
+    int long_hold_ms;
+};
 struct PopupChanged {
     PopupSettings settings;
 };
@@ -78,8 +83,8 @@ struct OriginChanged {
     std::array<float, 12> transform;
 };
 struct Quit {};
-using Event = std::variant<Action, PointerEnabled, PointerAngle, TrackpadSensitivity, PopupChanged,
-                           KeyboardState, OriginChanged, BindingEdit, Quit>;
+using Event = std::variant<Action, PointerEnabled, PointerAngle, TrackpadSensitivity, HoldDurations,
+                           PopupChanged, KeyboardState, OriginChanged, BindingEdit, Quit>;
 using EventSink = std::function<void(Event)>;
 json::Value event_json(const Event &event);
 } // namespace ct::ui

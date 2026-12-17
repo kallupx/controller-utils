@@ -30,6 +30,17 @@ int main() {
     auto pose = parse_command(std::string(
         R"({"op":"native_pose","time":42,"position_time":42,"orientation_time":42,"position":[0,0,-0.4],"orientation":[1,0,0,0]})"));
     assert(std::get<ct::BodyPose>(*pose).optical_time == 42);
+    const auto status_fields =
+        std::string(R"("op":"status","message":"","pointer_label":"R4","enabled":true,)"
+                    R"("binding_capture":false,"steam_shortcuts":true,"autostart":true,)"
+                    R"("pinned":true,"brightness":100,"smoothing_ms":20,"pointer_buttons":128)");
+    auto default_status = parse_command("{" + status_fields + "}");
+    assert(std::get<Status>(*default_status).short_hold_ms == 1000 &&
+           std::get<Status>(*default_status).long_hold_ms == 5000);
+    auto custom_status =
+        parse_command("{" + status_fields + R"(,"short_hold_ms":500,"long_hold_ms":1500})");
+    assert(std::get<Status>(*custom_status).short_hold_ms == 500 &&
+           std::get<Status>(*custom_status).long_hold_ms == 1500);
     for (
         const auto text :
         {R"({"op":"controls","time":1,"buttons":4294967296})",
@@ -38,10 +49,19 @@ int main() {
          R"({"op":"tracking_feedback","active":false,"extra":1})",
          R"({"op":"native_pose","time":42,"position_time":42,"orientation_time":42,"position":[0,0,-0.4],"orientation":[0,0,0,0]})"})
         rejects([&] { parse_command(std::string(text)); });
+    for (const auto extra :
+         {R"(,"short_hold_ms":150)", R"(,"short_hold_ms":500,"long_hold_ms":550)",
+          R"(,"short_hold_ms":500,"long_hold_ms":500)"}) {
+        rejects([&] { parse_command("{" + status_fields + extra + "}"); });
+    }
     auto gaze = event_json(KeyboardState{42, true, true, false});
     assert(ct::json::string(ct::json::field(gaze.get(), "op")) == "keyboard_state");
     assert(ct::json::boolean(ct::json::field(gaze.get(), "visible")));
     assert(!ct::json::boolean(ct::json::field(gaze.get(), "gaze_on_keyboard")));
+    auto hold = event_json(HoldDurations{500, 1500});
+    assert(ct::json::string(ct::json::field(hold.get(), "op")) == "hold_durations");
+    assert(ct::json::integer(ct::json::field(hold.get(), "short_hold_ms")) == 500);
+    assert(ct::json::integer(ct::json::field(hold.get(), "long_hold_ms")) == 1500);
     for (bool events : {false, true}) {
         Presentation channel;
         for (unsigned i = 0; i < 128; ++i) {

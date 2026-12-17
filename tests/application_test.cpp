@@ -197,6 +197,45 @@ int main() {
         ct::Application app(
             host, {}, true, [&] { return host.now; }, [&] { return host.now + 1000; });
         app.step(true, true, {});
+        current = j::parse("{}");
+        auto events = json_object_new_array();
+        json_object_array_add(events,
+                              ct::ui::event_json(ct::ui::HoldDurations{500, 1500}).release());
+        json_object_object_add(current.get(), "events", events);
+        host.current = current.get();
+        app.step(true, true, {});
+        app.step(true, true, {});
+        assert(app.options().short_hold_ms == 500 && app.options().long_hold_ms == 1500);
+        assert(count(host, "track") == 1 && count(host, "save") == 2 &&
+               count(host, "options") == 1);
+        for (const auto name : {"save", "options", "send"}) {
+            bool forwarded = false;
+            for (size_t i = 0; i < j::array_size(host.trace.get()); ++i) {
+                const auto row = j::item(host.trace.get(), i);
+                if (j::string(j::item(row, 1)) != name)
+                    continue;
+                const auto value = j::item(row, 2);
+                auto short_hold = j::find(value, "short_hold_ms");
+                auto long_hold = j::find(value, "long_hold_ms");
+                forwarded |= short_hold && long_hold && j::integer(short_hold) == 500 &&
+                             j::integer(long_hold) == 1500;
+            }
+            assert(forwarded);
+        }
+        json_object_array_add(events,
+                              ct::ui::event_json(ct::ui::HoldDurations{500, 1500}).release());
+        host.current = current.get();
+        app.step(true, true, {});
+        assert(app.options().short_hold_ms == 500 && app.options().long_hold_ms == 1500 &&
+               count(host, "save") == 2 && count(host, "options") == 1);
+    }
+    {
+        app_replay::Host host;
+        auto current = j::parse("{}");
+        host.current = current.get();
+        ct::Application app(
+            host, {}, true, [&] { return host.now; }, [&] { return host.now + 1000; });
+        app.step(true, true, {});
         current =
             j::parse(R"({"events":[{"op":"popup_settings","popup_size":0,"popup_position":1}]})");
         host.current = current.get();
@@ -445,6 +484,12 @@ int main() {
          R"({"op":"trackpad_sensitivity","percent":49})",
          R"({"op":"trackpad_sensitivity","percent":155})",
          R"({"op":"trackpad_sensitivity","percent":150.5})",
+         R"({"op":"hold_durations","short_hold_ms":500})",
+         R"({"op":"hold_durations","short_hold_ms":500,"long_hold_ms":1500,"extra":true})",
+         R"({"op":"hold_durations","short_hold_ms":150,"long_hold_ms":1500})",
+         R"({"op":"hold_durations","short_hold_ms":500,"long_hold_ms":1550})",
+         R"({"op":"hold_durations","short_hold_ms":500.5,"long_hold_ms":1500})",
+         R"({"op":"hold_durations","short_hold_ms":1500,"long_hold_ms":1500})",
          R"({"op":"popup_settings","popup_size":4,"popup_position":0})",
          R"({"op":"popup_settings","popup_size":2,"popup_position":-1})",
          R"({"op":"popup_settings","popup_size":null,"popup_position":0})",

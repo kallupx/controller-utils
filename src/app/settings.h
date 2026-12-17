@@ -1,5 +1,6 @@
 #pragma once
 #include "interaction/bindings.h"
+#include "interaction/hold_durations.h"
 #include "interaction/pointer_angle.h"
 #include "interaction/trackpad_sensitivity.h"
 #include "platform/json.h"
@@ -12,6 +13,10 @@ struct Settings {
     int brightness = 100, smoothing_ms = 20;
     int pointer_angle_deg = DefaultPointerAngle;
     int trackpad_sensitivity_percent = DefaultTrackpadSensitivity;
+    int short_hold_ms = DefaultShortHoldMs, long_hold_ms = DefaultLongHoldMs;
+    HoldTimings hold_timings() const {
+        return {short_hold_ms, long_hold_ms};
+    }
     bool tracking_enabled = true, autostart = true, pinned = true;
     uint32_t pointer_buttons = 0x80;
     Bindings bindings;

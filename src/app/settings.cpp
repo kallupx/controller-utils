@@ -22,7 +22,7 @@ void save_settings(const std::filesystem::path &path, const Settings &options) {
 Settings Settings::from_json(json_object *value) {
     if (!value || json_object_get_type(value) != json_type_object)
         throw std::invalid_argument("invalid saved settings");
-    constexpr std::array<const char *, 13> names{"brightness",
+    constexpr std::array<const char *, 15> names{"brightness",
                                                  "smoothing_ms",
                                                  "tracking_enabled",
                                                  "autostart",
@@ -32,6 +32,8 @@ Settings Settings::from_json(json_object *value) {
                                                  "automatic_updates",
                                                  "pointer_angle_deg",
                                                  "trackpad_sensitivity_percent",
+                                                 "short_hold_ms",
+                                                 "long_hold_ms",
                                                  "popup_size",
                                                  "popup_position",
                                                  "bindings"};
@@ -70,6 +72,22 @@ Settings Settings::from_json(json_object *value) {
             throw std::invalid_argument("invalid trackpad sensitivity");
         result.trackpad_sensitivity_percent = int(percent);
     }
+    json_object *short_hold = nullptr;
+    if (json_object_object_get_ex(value, "short_hold_ms", &short_hold)) {
+        const auto milliseconds = json::integer(short_hold);
+        if (!valid_short_hold(milliseconds))
+            throw std::invalid_argument("invalid short hold");
+        result.short_hold_ms = int(milliseconds);
+    }
+    json_object *long_hold = nullptr;
+    if (json_object_object_get_ex(value, "long_hold_ms", &long_hold)) {
+        const auto milliseconds = json::integer(long_hold);
+        if (!valid_long_hold(milliseconds))
+            throw std::invalid_argument("invalid long hold");
+        result.long_hold_ms = int(milliseconds);
+    }
+    if (!valid_hold_durations(result.short_hold_ms, result.long_hold_ms))
+        throw std::invalid_argument("invalid hold durations");
     auto flag = [&](const char *name, bool current) {
         json_object *field = nullptr;
         if (!json_object_object_get_ex(value, name, &field))
@@ -119,6 +137,10 @@ json::Value Settings::to_json() const {
     if (trackpad_sensitivity_percent != DefaultTrackpadSensitivity)
         json_object_object_add(result.get(), "trackpad_sensitivity_percent",
                                json_object_new_int(trackpad_sensitivity_percent));
+    if (short_hold_ms != DefaultShortHoldMs)
+        json_object_object_add(result.get(), "short_hold_ms", json_object_new_int(short_hold_ms));
+    if (long_hold_ms != DefaultLongHoldMs)
+        json_object_object_add(result.get(), "long_hold_ms", json_object_new_int(long_hold_ms));
     if (popup != ui::PopupSettings{})
         popup.write(result.get());
     json_object_object_add(result.get(), "tracking_enabled",

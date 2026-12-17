@@ -363,12 +363,13 @@ void Application::step(bool awake, bool connected, const std::vector<ControllerI
                 capture_.reset();
                 bindings_.reset();
                 bindings_.update(options_.effective_bindings(), eligible, latest_buttons_, time,
-                                 local_input && fresh);
+                                 local_input && fresh, options_.hold_timings());
                 last_status_ = 0;
             }
             return;
         }
-        routed_ = bindings_.update(values, eligible, latest_buttons_, time, local_input && fresh);
+        routed_ = bindings_.update(values, eligible, latest_buttons_, time, local_input && fresh,
+                                   options_.hold_timings());
         fired |= routed_.fired;
     };
     const bool began_in_capture = bool(capture_);
@@ -473,6 +474,24 @@ void Application::step(bool awake, bool connected, const std::vector<ControllerI
                 next.trackpad_sensitivity_percent = int(percent);
                 host_.save(next);
                 options_ = next;
+                if (session_)
+                    session_->update_options(options_);
+                last_status_ = 0;
+            }
+        } else if (name == "hold_durations") {
+            exact_fields(event.get(), {"op", "short_hold_ms", "long_hold_ms"},
+                         "invalid hold durations event");
+            const auto short_hold_ms = json::integer(json::field(event.get(), "short_hold_ms"));
+            const auto long_hold_ms = json::integer(json::field(event.get(), "long_hold_ms"));
+            if (!valid_hold_durations(short_hold_ms, long_hold_ms))
+                throw std::invalid_argument("invalid hold durations");
+            if (short_hold_ms != options_.short_hold_ms || long_hold_ms != options_.long_hold_ms) {
+                auto next = options_;
+                next.short_hold_ms = int(short_hold_ms);
+                next.long_hold_ms = int(long_hold_ms);
+                host_.save(next);
+                options_ = next;
+                bindings_.reset();
                 if (session_)
                     session_->update_options(options_);
                 last_status_ = 0;
