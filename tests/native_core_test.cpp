@@ -185,6 +185,37 @@ int main() {
                         value + "}");
         rejects([&] { Settings::from_json(invalid.get()); });
     }
+    assert(settings.short_hold_ms == 1000 && settings.long_hold_ms == 5000);
+    assert(!json::find(settings.to_json().get(), "short_hold_ms") &&
+           !json::find(settings.to_json().get(), "long_hold_ms"));
+    auto custom_holds = json::parse(
+        R"({"brightness":90,"smoothing_ms":25,"short_hold_ms":500,"long_hold_ms":1500})");
+    auto custom_settings = Settings::from_json(custom_holds.get());
+    assert(custom_settings.short_hold_ms == 500 && custom_settings.long_hold_ms == 1500);
+    assert(custom_settings.hold_timings().short_seconds() == .5 &&
+           custom_settings.hold_timings().long_seconds() == 1.5);
+    auto round_trip = Settings::from_json(custom_settings.to_json().get());
+    assert(round_trip.short_hold_ms == 500 && round_trip.long_hold_ms == 1500);
+    for (const auto value : {"null", "1.5", "\"500\"", "150", "250", "2100", "-500"}) {
+        auto invalid =
+            json::parse(std::string(R"({"brightness":90,"smoothing_ms":25,"short_hold_ms":)") +
+                        value + R"(,"long_hold_ms":1500})");
+        rejects([&] { Settings::from_json(invalid.get()); });
+    }
+    for (const auto value : {"null", "1.5", "\"1500\"", "400", "550", "10500"}) {
+        auto invalid = json::parse(
+            std::string(
+                R"({"brightness":90,"smoothing_ms":25,"short_hold_ms":500,"long_hold_ms":)") +
+            value + "}");
+        rejects([&] { Settings::from_json(invalid.get()); });
+    }
+    for (const auto holds : {R"("short_hold_ms":1500,"long_hold_ms":1500)",
+                             R"("short_hold_ms":2000,"long_hold_ms":1500)",
+                             R"("short_hold_ms":1000,"long_hold_ms":500)"}) {
+        auto invalid =
+            json::parse(std::string(R"({"brightness":90,"smoothing_ms":25,)") + holds + "}");
+        rejects([&] { Settings::from_json(invalid.get()); });
+    }
     rejects([&] { bridge_input(0, 1, std::nullopt, {}, false); });
     auto input = bridge_input(10, 10.1, std::nullopt, {}, false);
     assert(wire::app_input(input, 10.1, 0, 10));

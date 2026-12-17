@@ -27,9 +27,12 @@ struct Dashboard {
     static constexpr int smoothing_row = settings_heading + section_heading_height,
                          popup_size_y = smoothing_row + row_pitch,
                          popup_position_y = popup_size_y + row_pitch;
-    static constexpr int angle_row = second_row, sensitivity_row = third_row;
+    static constexpr int angle_row = second_row, sensitivity_row = third_row,
+                         hold_heading = sensitivity_row + card_height + padding,
+                         short_hold_row = hold_heading + section_heading_height,
+                         long_hold_row = short_hold_row + row_pitch;
     static constexpr int slider_start = 856, slider_end = inner_right - 14;
-    static constexpr int navigation_heading = sensitivity_row + card_height + padding,
+    static constexpr int navigation_heading = long_hold_row + card_height + padding,
                          shortcuts_row = navigation_heading + section_heading_height,
                          navigation_row = shortcuts_row + row_pitch,
                          keyboard_row = navigation_row + row_pitch;
@@ -40,7 +43,8 @@ struct Dashboard {
                          debug_logging_row = troubleshooting_heading + section_heading_height,
                          debug_log_row = debug_logging_row + row_pitch;
     static constexpr char angle_slider[] = "pointer_angle",
-                          sensitivity_slider[] = "trackpad_sensitivity";
+                          sensitivity_slider[] = "trackpad_sensitivity",
+                          short_hold_slider[] = "short_hold", long_hold_slider[] = "long_hold";
     static constexpr int picker_width = 244, popup_x = inner_right - picker_width,
                          popup_w = picker_width, popup_item_h = control_height;
     static constexpr int alignment_gap = 16,
@@ -79,6 +83,11 @@ struct Dashboard {
     Slider trackpad_sensitivity{sensitivity_slider,          sensitivity_row,
                                 ct::MinTrackpadSensitivity,  ct::MaxTrackpadSensitivity,
                                 ct::TrackpadSensitivityStep, ct::DefaultTrackpadSensitivity};
+    Slider short_hold{short_hold_slider,  short_hold_row,      ct::MinShortHoldMs,
+                      ct::MaxShortHoldMs, ct::ShortHoldStepMs, ct::DefaultShortHoldMs};
+    Slider long_hold{long_hold_slider,  long_hold_row,      ct::MinLongHoldMs,
+                     ct::MaxLongHoldMs, ct::LongHoldStepMs, ct::DefaultLongHoldMs};
+    std::optional<std::pair<int, int>> pending_holds = {};
     ct::ui::PopupSettings popup;
     const char *open_dropdown = nullptr;
     float mouse_x = 0, mouse_y = 0;
@@ -241,6 +250,7 @@ struct Dashboard {
         smoothing = int(next->smoothing);
         sync_slider(pointer_angle, next->pointer_angle_deg);
         sync_slider(trackpad_sensitivity, next->trackpad_sensitivity_percent);
+        sync_hold_durations(next->short_hold_ms, next->long_hold_ms);
         dirty |= popup != next->popup;
         popup = next->popup;
         autostart = next->autostart;
@@ -515,7 +525,8 @@ struct Dashboard {
                 return scroll_down;
         }
         if (in_view && page == 1 && x >= slider_start - 14 && x <= slider_end + 14)
-            for (const auto *slider : {&pointer_angle, &trackpad_sensitivity})
+            for (const auto *slider :
+                 {&pointer_angle, &trackpad_sensitivity, &short_hold, &long_hold})
                 if (content_y >= slider->row && content_y < slider->row + card_height)
                     return slider->action;
         if (page == bindings_tab) {
@@ -566,6 +577,19 @@ struct Dashboard {
             return !update->busy;
         return true;
     }
+    ct::HoldTimings hold_timings() const {
+        return {short_hold.value, long_hold.value};
+    }
+    int slider_min(const Slider &slider) const {
+        if (&slider == &long_hold)
+            return std::max(slider.min, short_hold.value + slider.step);
+        return slider.min;
+    }
+    int slider_max(const Slider &slider) const {
+        if (&slider == &short_hold)
+            return std::min(slider.max, long_hold.value - slider.step);
+        return slider.max;
+    }
     void sync_slider(Slider &slider, int value) {
         if (slider.pending == value)
             slider.pending.reset();
@@ -574,14 +598,29 @@ struct Dashboard {
             slider.value = value;
         }
     }
+    bool hold_drag_active() const {
+        return slider_drag &&
+               (slider_drag->slider == &short_hold || slider_drag->slider == &long_hold);
+    }
+    void sync_hold_durations(int short_hold_ms, int long_hold_ms) {
+        if (pending_holds && pending_holds->first == short_hold_ms &&
+            pending_holds->second == long_hold_ms)
+            pending_holds.reset();
+        if (hold_drag_active() || pending_holds)
+            return;
+        dirty |= short_hold.value != short_hold_ms || long_hold.value != long_hold_ms;
+        short_hold.value = short_hold_ms;
+        long_hold.value = long_hold_ms;
+    }
     void adjust_slider(float x) {
         if (!std::isfinite(x))
             return;
         auto &slider = *slider_drag->slider;
         const float ratio = (std::clamp(x, float(slider_start), float(slider_end)) - slider_start) /
                             (slider_end - slider_start);
-        const int steps = (slider.max - slider.min) / slider.step;
-        const int value = slider.min + std::lround(ratio * steps) * slider.step;
+        const int minimum = slider_min(slider);
+        const int steps = (slider_max(slider) - minimum) / slider.step;
+        const int value = minimum + std::lround(ratio * steps) * slider.step;
         dirty |= slider.value != value;
         slider.value = value;
     }
@@ -591,13 +630,18 @@ struct Dashboard {
         auto &slider = *slider_drag->slider;
         const int initial = slider_drag->initial;
         slider_drag.reset();
-        // Keep the native pointer steady while it previews either slider.
+        // Keep the native pointer steady while it previews a slider.
         if (slider.value != initial) {
-            slider.pending = slider.value;
-            if (&slider == &pointer_angle)
+            if (&slider == &pointer_angle) {
+                slider.pending = slider.value;
                 emit(ct::ui::PointerAngle{slider.value});
-            else
+            } else if (&slider == &trackpad_sensitivity) {
+                slider.pending = slider.value;
                 emit(ct::ui::TrackpadSensitivity{slider.value});
+            } else {
+                pending_holds = std::pair{short_hold.value, long_hold.value};
+                emit(ct::ui::HoldDurations{short_hold.value, long_hold.value});
+            }
         }
     }
     void cancel_pointer() {
@@ -690,7 +734,7 @@ struct Dashboard {
             }
             pressed = hovered;
             dirty |= pressed != nullptr;
-            for (auto *slider : {&pointer_angle, &trackpad_sensitivity})
+            for (auto *slider : {&pointer_angle, &trackpad_sensitivity, &short_hold, &long_hold})
                 if (pressed == slider->action) {
                     slider_drag = SliderDrag{source, slider, slider->value};
                     adjust_slider(mouse_x);
@@ -936,7 +980,7 @@ struct Dashboard {
                     continue;
                 auto keys = ButtonGlyphs::binding(ct::binding_label(mask));
                 const auto method =
-                    " (" + std::string(ct::activation_hint(bindings.activation(action, slot))) +
+                    " (" + ct::activation_hint(bindings.activation(action, slot), hold_timings()) +
                     ")";
                 std::string ellipsis;
                 while (
@@ -972,10 +1016,12 @@ struct Dashboard {
     }
     void paint_slider(cairo_t *c, const Slider &slider, const std::string &label) const {
         const int span = slider_end - slider_start;
+        const int y = slider.row;
+        const int minimum = slider_min(slider), maximum = slider_max(slider);
         const double knob =
-            slider_start + span * double(slider.value - slider.min) / (slider.max - slider.min);
-        centered(c, slider_start, slider.row + 8, span, 38, label, 22);
-        const int track_y = slider.row + 62;
+            slider_start + span * double(slider.value - minimum) / (maximum - minimum);
+        centered(c, slider_start, y + 8, span, 38, label, 22);
+        const int track_y = y + 62;
         rectangle(c, slider_start, track_y - 3, span, 6, 0x67707b);
         rectangle(c, slider_start, track_y - 3, knob - slider_start, 6, 0x1a9fff);
         color(c, hovered == slider.action || pressed == slider.action ? 0xffffff : 0xdcdedf);
@@ -1002,6 +1048,11 @@ struct Dashboard {
         if (percent % 100)
             sensitivity_label += "." + std::to_string(percent % 100 / 10);
         paint_slider(c, trackpad_sensitivity, sensitivity_label + "×");
+        section_title(c, hold_heading, "Hold durations");
+        row(c, short_hold_row, "Short hold", "Hold time for Realign and Hold shortcuts.", 528);
+        paint_slider(c, short_hold, ct::hold_duration_seconds(short_hold.value) + " s");
+        row(c, long_hold_row, "Long hold", "Hold time to restart tracking.", 528);
+        paint_slider(c, long_hold, ct::hold_duration_seconds(long_hold.value) + " s");
         section_title(c, navigation_heading, "Navigation and typing");
         row(c, shortcuts_row, "[Steam] shortcuts",
             "Recenter, take screenshots, and control passthrough.");
@@ -1029,7 +1080,8 @@ struct Dashboard {
                 text += " / ";
             text += ButtonGlyphs::binding(ct::binding_label(mask));
             if (include_activation && bindings.configurable(action))
-                text += " (" + std::string(ct::activation_hint(bindings.activation(action, slot))) +
+                text += " (" +
+                        ct::activation_hint(bindings.activation(action, slot), hold_timings()) +
                         ")";
         }
         return text.empty() ? "Unbound" : text;
@@ -1051,10 +1103,11 @@ struct Dashboard {
                     popup_x - card_gap - 120 - inner_x - padding);
                 if (editable_activation()) {
                     const auto mode = bindings.activation(*editing_binding, slot);
-                    std::string help = ct::activation_hint(mode);
+                    std::string help = ct::activation_hint(mode, hold_timings());
                     if (mode == ct::Activation::Hold ||
                         (mode == ct::Activation::CustomHold && (mask & ct::SteamButton)))
-                        help = "release after 1 second and before 4";
+                        help = "release after " + ct::hold_duration_hint(short_hold.value) +
+                               " and before 4";
                     help[0] = char(std::toupper(static_cast<unsigned char>(help[0])));
                     paint_dropdown(c, activation_dropdowns[slot], "Activation",
                                    ct::binding_mode_labels[size_t(ct::displayed_mode(mode)) - 1],

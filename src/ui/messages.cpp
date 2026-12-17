@@ -77,9 +77,18 @@ std::optional<Command> command(json_object *object) {
             json_object_object_get_ex(object, "trackpad_sensitivity_percent", &sensitivity)
                 ? json::integer(sensitivity)
                 : DefaultTrackpadSensitivity;
+        json_object *short_hold = nullptr;
+        const auto short_hold_ms = json_object_object_get_ex(object, "short_hold_ms", &short_hold)
+                                       ? json::integer(short_hold)
+                                       : DefaultShortHoldMs;
+        json_object *long_hold = nullptr;
+        const auto long_hold_ms = json_object_object_get_ex(object, "long_hold_ms", &long_hold)
+                                      ? json::integer(long_hold)
+                                      : DefaultLongHoldMs;
         if (binding < 0 || binding > 0x0ccfffff || binding != int(binding) ||
             (uint32_t(binding) & ~0x0ccfffffu) || light < 0 || light > 100 || blend < 0 ||
-            blend > 150 || !valid_pointer_angle(degrees) || !valid_trackpad_sensitivity(percent))
+            blend > 150 || !valid_pointer_angle(degrees) || !valid_trackpad_sensitivity(percent) ||
+            !valid_hold_durations(short_hold_ms, long_hold_ms))
             throw std::runtime_error("invalid control settings");
         Status result{text(object, "message", 240),
                       text(object, "pointer_label", 120),
@@ -93,6 +102,8 @@ std::optional<Command> command(json_object *object) {
                       int(binding),
                       int(degrees),
                       int(percent),
+                      int(short_hold_ms),
+                      int(long_hold_ms),
                       {},
                       {},
                       {},
@@ -178,6 +189,10 @@ json::Value event_json(const Event &event) {
             } else if constexpr (std::is_same_v<T, TrackpadSensitivity>) {
                 add("op", json_object_new_string("trackpad_sensitivity"));
                 add("percent", json_object_new_int(value.percent));
+            } else if constexpr (std::is_same_v<T, HoldDurations>) {
+                add("op", json_object_new_string("hold_durations"));
+                add("short_hold_ms", json_object_new_int(value.short_hold_ms));
+                add("long_hold_ms", json_object_new_int(value.long_hold_ms));
             } else if constexpr (std::is_same_v<T, PopupChanged>) {
                 add("op", json_object_new_string("popup_settings"));
                 value.settings.write(result.get());

@@ -1,5 +1,6 @@
 #pragma once
 #include "gestures.h"
+#include "hold_durations.h"
 #include "platform/json.h"
 #include <array>
 #include <bitset>
@@ -27,7 +28,7 @@ enum class BindingMode { Default, Press, DoubleTap, Hold };
 inline constexpr std::array binding_mode_labels{"Press", "Double tap", "Hold"};
 std::optional<BindingMode> binding_mode(std::string_view key);
 const char *binding_mode_key(BindingMode mode);
-const char *activation_hint(Activation activation);
+std::string activation_hint(Activation activation, const HoldTimings &timings = {});
 BindingMode displayed_mode(Activation activation);
 
 struct BindingDefinition {
@@ -38,10 +39,9 @@ struct BindingDefinition {
 
 inline constexpr uint32_t SteamButton = 0x10000, QuickAccessButton = 0x10;
 inline constexpr std::array BindingDefinitions{
+    BindingDefinition{"realign", "Realign", "Hold, then release.", Activation::Realign, {0x4040}},
     BindingDefinition{
-        "realign", "Realign", "Hold 1 second, then release.", Activation::Realign, {0x4040}},
-    BindingDefinition{
-        "restart", "Restart tracking", "Hold for 5 seconds.", Activation::Restart, {0x4040}},
+        "restart", "Restart tracking", "Hold to restart tracking.", Activation::Restart, {0x4040}},
     BindingDefinition{"ui_control",
                       "Toggle UI control",
                       "Press to turn aiming and the pad cursor on or off.",
@@ -65,11 +65,8 @@ inline constexpr std::array BindingDefinitions{
                       {SteamButton | 4}},
     BindingDefinition{
         "dashboard", "Steam dashboard", "Tap to open or close.", Activation::Tap, {SteamButton}},
-    BindingDefinition{"recenter",
-                      "Recenter SteamVR",
-                      "Hold 1 second, then release.",
-                      Activation::Hold,
-                      {SteamButton}},
+    BindingDefinition{
+        "recenter", "Recenter SteamVR", "Hold, then release.", Activation::Hold, {SteamButton}},
     BindingDefinition{"passthrough",
                       "Passthrough",
                       "Tap twice to toggle passthrough.",
@@ -153,7 +150,7 @@ class BindingRouter {
 
   public:
     BindingResult update(const Bindings &bindings, BindingActions eligible, uint32_t buttons,
-                         double now, bool fresh);
+                         double now, bool fresh, const HoldTimings &timings = {});
     void reset() {
         initialized_ = false;
     }

@@ -10,13 +10,14 @@ struct Route {
     Bindings values;
     BindingActions eligible;
     BindingRouter router;
+    HoldTimings timings;
     double time = 10;
     Route() {
         eligible.set();
     }
     BindingResult frame(uint32_t buttons, double after = .01, bool fresh = true) {
         time += after;
-        return router.update(values, eligible, buttons, time, fresh);
+        return router.update(values, eligible, buttons, time, fresh, timings);
     }
     void only(std::initializer_list<Action> actions) {
         eligible.reset();
@@ -235,6 +236,51 @@ int main() {
         assert(restarts == int(long_hold));
         assert(fired(scoped.frame(0), Action::Realign) == !long_hold);
     }
+    for (bool long_hold : {false, true}) {
+        Route scoped;
+        scoped.timings = {500, 1500};
+        scoped.frame(0);
+        scoped.frame(0x4040);
+        int restarts = 0;
+        for (int i = 0; i < (long_hold ? 15 : 13); ++i) {
+            const auto update = scoped.frame(0x4040, .1);
+            restarts += int(fired(update, Action::Restart));
+            assert(!fired(update, Action::Realign));
+        }
+        assert(restarts == int(long_hold));
+        assert(fired(scoped.frame(0, .1), Action::Realign) == !long_hold);
+    }
+    {
+        Route scoped;
+        scoped.timings = {500, 1500};
+        scoped.only({Action::Recenter});
+        scoped.frame(0);
+        scoped.frame(SteamButton);
+        scoped.keep(SteamButton, .39);
+        auto progress = scoped.frame(SteamButton, .01);
+        assert(!progress.recenter || *progress.recenter < 1);
+        auto released = scoped.frame(0, .11);
+        assert(fired(released, Action::Recenter));
+    }
+    assert(valid_short_hold(MinShortHoldMs) && valid_short_hold(MaxShortHoldMs));
+    assert(!valid_short_hold(MinShortHoldMs - ShortHoldStepMs));
+    assert(!valid_short_hold(MinShortHoldMs + 1));
+    assert(!valid_short_hold(MaxShortHoldMs + ShortHoldStepMs));
+    assert(valid_long_hold(MinLongHoldMs) && valid_long_hold(MaxLongHoldMs));
+    assert(!valid_long_hold(MinLongHoldMs - LongHoldStepMs));
+    assert(!valid_long_hold(MinLongHoldMs + 1));
+    assert(!valid_long_hold(MaxLongHoldMs + LongHoldStepMs));
+    assert(valid_hold_durations(500, 1500));
+    assert(!valid_hold_durations(1500, 1500));
+    assert(!valid_hold_durations(1500, 500));
+    assert(hold_duration_seconds(200) == "0.2" && hold_duration_seconds(1000) == "1" &&
+           hold_duration_seconds(1250) == "1.25");
+    assert(hold_duration_hint(1000) == "1 second" && hold_duration_hint(1500) == "1.5 seconds");
+    assert(activation_hint(Activation::Realign) == "hold 1 second, then release");
+    assert(activation_hint(Activation::Restart) == "hold 5 seconds");
+    assert(activation_hint(Activation::Realign, {500, 1500}) == "hold 0.5 seconds, then release");
+    assert(activation_hint(Activation::Hold, {500, 1500}) == "hold 0.5 seconds, then release");
+    assert(activation_hint(Activation::Restart, {500, 1500}) == "hold 1.5 seconds");
     {
         constexpr uint32_t camera = SteamButton | CameraSwitchButton;
         Route scoped;
