@@ -3,6 +3,19 @@
 #include "steamvr/protocol.h"
 
 namespace ct {
+inline int analog_band(float value) {
+    return value >= .5f ? 4 : value >= .45f ? 3 : value >= .1f ? 2 : value > .05f ? 1 : 0;
+}
+inline bool input_transition(const wire::AppInput &a, const wire::AppInput &b, double now) {
+    return a.flags != b.flags || a.buttons != b.buttons ||
+           analog_band(a.trigger) != analog_band(b.trigger) ||
+           analog_band(a.grip) != analog_band(b.grip) ||
+           ((a.buttons & 16u) && (a.pad_x != b.pad_x || a.pad_y != b.pad_y)) ||
+           ((a.buttons & 64u) && (a.scroll_x != b.scroll_x || a.scroll_y != b.scroll_y)) ||
+           (a.stick_x * a.stick_x + a.stick_y * a.stick_y < .06f * .06f) !=
+               (b.stick_x * b.stick_x + b.stick_y * b.stick_y < .06f * .06f) ||
+           wire::fresh_input_time(a.pose_time, now) != wire::fresh_input_time(b.pose_time, now);
+}
 inline void publish_input(TrackedInput &tracked, const wire::AppInput &app_input, double time,
                           int trackpad_sensitivity_percent) {
     vr::DriverPose_t body{};
@@ -37,6 +50,6 @@ inline void publish_input(TrackedInput &tracked, const wire::AppInput &app_input
     controls.scroll_y = app_input.scroll_y;
     controls.scroll_touch = app_input.buttons & 64u;
     controls.scroll_click = app_input.buttons & 128u;
-    tracked.update(body, app_input.pose_time, controls, time);
+    tracked.update_validated(body, app_input.pose_time, controls, time);
 }
 } // namespace ct

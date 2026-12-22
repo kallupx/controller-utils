@@ -94,7 +94,7 @@ void request_camera_switch(sd_bus *bus, const std::string &owner, int sensor,
     throw std::runtime_error("The passthrough camera did not switch. Try again.");
 }
 
-std::optional<bool> color_camera_selected(Runtime &runtime) {
+auto resolve_color_camera_selection(Runtime &runtime) {
     auto camera = runtime.interface("IVRCameraPassthroughInternal_001");
     const uintptr_t *table = nullptr;
     iovec local{&table, sizeof(table)}, remote{camera, sizeof(table)};
@@ -106,14 +106,16 @@ std::optional<bool> color_camera_selected(Runtime &runtime) {
         !module.method(table[9], 160,
                        "00f425021a99219d99db7cb31322c33cfe0710ad5426cf8205be10f432721a92"))
         throw std::runtime_error(CameraLayoutChanged);
-    std::array<uint8_t, 5> config{255, 255, 255, 255, 255};
     const auto get = reinterpret_cast<bool (*)(void *, uint8_t *)>(table[9]);
-    get(camera, config.data());
-    if (std::any_of(config.begin(), config.end(), [](uint8_t byte) { return byte > 1; }))
-        throw std::runtime_error(CameraLayoutChanged);
-    if (!config[0])
-        return {};
-    return config[2] != 0;
+    return [camera, get]() -> std::optional<bool> {
+        std::array<uint8_t, 5> config{255, 255, 255, 255, 255};
+        get(camera, config.data());
+        if (std::any_of(config.begin(), config.end(), [](uint8_t byte) { return byte > 1; }))
+            throw std::runtime_error(CameraLayoutChanged);
+        if (!config[0])
+            return {};
+        return config[2] != 0;
+    };
 }
 
 std::string camera_service(sd_bus *bus) {
@@ -149,8 +151,8 @@ void switch_camera(double deadline) {
         throw std::runtime_error(ServiceMissing);
     const auto owner = camera_service(bus.get());
     Runtime runtime;
-    request_camera_switch(
-        bus.get(), owner, camera.get(), [&] { return color_camera_selected(runtime); }, deadline);
+    request_camera_switch(bus.get(), owner, camera.get(), resolve_color_camera_selection(runtime),
+                          deadline);
 }
 } // namespace
 

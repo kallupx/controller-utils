@@ -1,16 +1,17 @@
 #include "child.h"
 #include "error.h"
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cmath>
-#include <cstring>
 #include <iostream>
+#include <mutex>
 #include <poll.h>
 #include <spawn.h>
 #include <stdexcept>
 #include <system_error>
-#include <thread>
 #include <fcntl.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
 
 extern char **environ;
@@ -21,12 +22,23 @@ void check(int error, const char *operation) {
         throw std::system_error(error, std::generic_category(), operation);
 }
 
-void reap_later(pid_t pid) noexcept {
+void reap_pending(pid_t pending = -1) noexcept {
+    static std::mutex mutex;
+    static std::vector<pid_t> pids;
     try {
-        std::thread([pid] {
-            while (waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {
-            }
-        }).detach();
+        const std::lock_guard<std::mutex> lock(mutex);
+        // Wait only on abandoned children so other owners can still collect their statuses.
+        pids.erase(std::remove_if(pids.begin(), pids.end(),
+                                  [](pid_t pid) {
+                                      pid_t result;
+                                      do {
+                                          result = waitpid(pid, nullptr, WNOHANG);
+                                      } while (result < 0 && errno == EINTR);
+                                      return result == pid || (result < 0 && errno == ECHILD);
+                                  }),
+                   pids.end());
+        if (pending > 0)
+            pids.push_back(pending);
     } catch (const std::exception &error) {
         std::cerr << "child reaper: " << error.what() << '\n';
     }
@@ -35,6 +47,7 @@ void reap_later(pid_t pid) noexcept {
 } // namespace
 ChildProcess::ChildProcess(const std::vector<std::string> &command,
                            const std::filesystem::path &directory) {
+    reap_pending();
     if (command.empty() || command.size() > 128 || command.front().empty() ||
         command.front().front() != '/')
         throw std::invalid_argument("invalid child command");
@@ -51,11 +64,9 @@ ChildProcess::ChildProcess(const std::vector<std::string> &command,
     if (cwd.empty() || cwd.find('\0') != std::string::npos)
         throw std::invalid_argument("invalid child working directory");
     int pair[2];
-    if (pipe2(pair, O_CLOEXEC))
-        check(errno, "child input pipe");
+    check_errno(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair), "child input socket");
     FileDescriptor child_input(pair[0]), parent_input(pair[1]);
-    if (pipe2(pair, O_CLOEXEC))
-        check(errno, "child output pipe");
+    check_errno(pipe2(pair, O_CLOEXEC), "child output pipe");
     FileDescriptor parent_output(pair[0]), child_output(pair[1]);
     child_input = above_stdio(child_input.release());
     parent_input = above_stdio(parent_input.release());
@@ -85,7 +96,7 @@ ChildProcess::ChildProcess(const std::vector<std::string> &command,
             const int error = errno;
             close_input();
             output_.reset();
-            reap_later(std::exchange(pid_, -1));
+            reap_pending(std::exchange(pid_, -1));
             check(error, "nonblocking child channel");
         }
     }
@@ -93,6 +104,7 @@ ChildProcess::ChildProcess(const std::vector<std::string> &command,
 ChildProcess::~ChildProcess() {
     close_input();
     output_.reset();
+    reap_pending();
     if (pid_ <= 0 || status_)
         return;
     try {
@@ -102,7 +114,7 @@ ChildProcess::~ChildProcess() {
         std::cerr << error.what() << '\n';
     }
     // A helper may still be restoring native resources. Reap it without sending a signal.
-    reap_later(std::exchange(pid_, -1));
+    reap_pending(std::exchange(pid_, -1));
 }
 std::optional<int> ChildProcess::exit_status() {
     if (status_)
@@ -112,8 +124,7 @@ std::optional<int> ChildProcess::exit_status() {
     do {
         result = waitpid(pid_, &status, WNOHANG);
     } while (result < 0 && errno == EINTR);
-    if (result < 0)
-        check(errno, "reap child");
+    check_errno(result, "reap child");
     if (result)
         status_ = status;
     return status_;
@@ -128,7 +139,8 @@ void ChildProcess::send(const std::string &bytes) {
     while (sent < bytes.size()) {
         if (monotonic_time() >= deadline)
             throw TimeoutError("child input stalled");
-        const auto count = write_pipe(input_.get(), bytes.data() + sent, bytes.size() - sent);
+        const auto count =
+            ::send(input_.get(), bytes.data() + sent, bytes.size() - sent, MSG_NOSIGNAL);
         if (count > 0) {
             sent += size_t(count);
             continue;
@@ -169,7 +181,7 @@ void ChildProcess::read() {
                     continue;
                 if (errno == EAGAIN || errno == EWOULDBLOCK)
                     break;
-                check(errno, "read child output");
+                check_errno(count, "read child output");
             }
             if (!count) {
                 output_closed_ = true;
@@ -178,10 +190,10 @@ void ChildProcess::read() {
                 break;
             }
             budget -= size_t(count);
+            size_t search = buffer_.size(), begin = 0;
             buffer_.append(bytes.data(), size_t(count));
-            size_t begin = 0;
             while (true) {
-                const auto end = buffer_.find('\n', begin);
+                const auto end = buffer_.find('\n', search);
                 if (end == std::string::npos)
                     break;
                 const size_t length = end - begin + 1;
@@ -189,12 +201,13 @@ void ChildProcess::read() {
                     throw std::runtime_error("child message exceeded limit");
                 if (messages_.size() >= 128 || queued_bytes_ + length > 2 * MessageLimit)
                     throw std::runtime_error("child message queue exceeded limit");
-                auto value = json::parse(buffer_.substr(begin, length), MessageLimit);
+                auto value = json::parse(
+                    parser_.get(), std::string_view(buffer_).substr(begin, length), MessageLimit);
                 if (!json_object_is_type(value.get(), json_type_object))
                     throw std::runtime_error("invalid child message");
                 messages_.emplace_back(std::move(value), length);
                 queued_bytes_ += length;
-                begin = end + 1;
+                search = begin = end + 1;
             }
             buffer_.erase(0, begin);
             if (buffer_.size() >= MessageLimit)
@@ -208,6 +221,7 @@ void ChildProcess::read() {
 std::vector<json::Value> ChildProcess::poll() {
     read();
     std::vector<json::Value> result;
+    result.reserve(messages_.size());
     while (!messages_.empty()) {
         queued_bytes_ -= messages_.front().second;
         result.push_back(std::move(messages_.front().first));
@@ -222,6 +236,7 @@ void ChildProcess::close_input() noexcept {
 std::vector<json::Value> ChildProcess::close(const std::string &command, double timeout) {
     if (!std::isfinite(timeout) || timeout < 0 || timeout > 12)
         throw std::invalid_argument("invalid child cleanup deadline");
+    reap_pending();
     std::exception_ptr failure;
     if (failure_)
         failure = std::make_exception_ptr(std::runtime_error(*failure_));
@@ -249,10 +264,18 @@ std::vector<json::Value> ChildProcess::close(const std::string &command, double 
             }
         } else {
             try {
-                for (auto &message : poll()) {
-                    result_bytes += json::encode(message.get(), MessageLimit).size();
-                    if (result.size() >= 1024 || result_bytes > 2 * MessageLimit)
-                        throw std::runtime_error("child cleanup output exceeded limit");
+                read();
+                while (!messages_.empty()) {
+                    auto [message, length] = std::move(messages_.front());
+                    messages_.pop_front();
+                    queued_bytes_ -= length;
+                    if (result.size() >= 1024 || length > 2 * MessageLimit - result_bytes) {
+                        messages_.clear();
+                        queued_bytes_ = 0;
+                        failure_ = "child cleanup output exceeded limit";
+                        throw std::runtime_error(*failure_);
+                    }
+                    result_bytes += length;
                     result.push_back(std::move(message));
                 }
             } catch (...) {

@@ -4,35 +4,49 @@
 #include <system_error>
 
 namespace ct {
+namespace {
+std::shared_ptr<ControllerDevice> open_bluetooth() {
+    constexpr auto Bluetooth = ControllerConnection::Bluetooth;
+    if (auto path = LinuxHidTransport::discover(Bluetooth))
+        return std::make_shared<ControllerDevice>(
+            std::make_unique<LinuxHidTransport>(Bluetooth, *path));
+    return {};
+}
+} // namespace
 ControllerReader::ControllerReader(std::function<std::shared_ptr<ControllerDevice>()> open,
                                    std::function<double()> monotonic)
-    : open_(
-          open
-              ? std::move(open)
-              : [] { return std::make_shared<ControllerDevice>(ControllerConnection::Bluetooth); }),
+    : open_(open ? std::move(open) : open_bluetooth),
       monotonic_(monotonic ? std::move(monotonic) : monotonic_time) {}
 
 std::vector<ControllerInput> ControllerReader::poll(bool awake) {
+    std::vector<ControllerInput> reports;
+    poll(awake, reports);
+    return reports;
+}
+std::array<pollfd, 2> ControllerReader::pollfds() const {
+    return device_ ? device_->pollfds() : std::array<pollfd, 2>{{{-1, POLLIN, 0}, {-1, POLLIN, 0}}};
+}
+void ControllerReader::poll(bool awake, std::vector<ControllerInput> &reports) {
+    reports.clear();
     if (!awake) {
         close();
-        return {};
+        return;
     }
-    const auto now = monotonic_();
     if (!device_) {
+        const auto now = monotonic_();
         if (now < retry_)
-            return {};
+            return;
         retry_ = now + 1;
         try {
             auto device = open_();
             if (!device)
-                throw std::runtime_error("controller device was not opened");
+                return;
             device->serial();
             device_ = std::move(device);
         } catch (const std::runtime_error &) {
-            return {};
+            return;
         }
     }
-    std::vector<ControllerInput> reports;
     try {
         for (unsigned i = 0; i < 128; ++i) {
             auto sample = device_->read(0);
@@ -47,6 +61,5 @@ std::vector<ControllerInput> ControllerReader::poll(bool awake) {
         close();
         reports.clear();
     }
-    return reports;
 }
 } // namespace ct

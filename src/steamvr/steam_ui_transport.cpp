@@ -1,68 +1,24 @@
-#include <curl/curl.h>
+#include "steam_ui_transport.h"
+#include "input_filter_js.h"
+#include "platform/linux/resource.h"
 #include <boost/asio.hpp>
 #include <boost/beast/core.hpp>
+#include <boost/beast/http.hpp>
 #include <boost/beast/websocket.hpp>
-#include <json-c/json.h>
 #include <algorithm>
-#include <cerrno>
 #include <chrono>
-#include <cctype>
-#include <csignal>
 #include <cstdint>
-#include <fcntl.h>
-#include <iostream>
 #include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
-#include <unistd.h>
 #include <utility>
-#include "steam_ui_transport.h"
-#include "input_filter_js.h"
 
 namespace ct::steamui {
-using Json = json::Value;
-using Curl = std::unique_ptr<CURL, decltype(&curl_easy_cleanup)>;
+namespace http = boost::beast::http;
+using boost::asio::ip::tcp;
 constexpr size_t max_message = 1024 * 1024;
-double monotonic() {
-    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch())
-        .count();
-}
-Json own(json_object *value) {
-    return Json(value);
-}
-Json parse(const std::string &text) {
-    json_tokener *tok = json_tokener_new();
-    if (!tok)
-        throw std::runtime_error("Cannot allocate JSON parser");
-    auto result = own(json_tokener_parse_ex(tok, text.c_str(), static_cast<int>(text.size())));
-    const auto error = json_tokener_get_error(tok);
-    size_t end = json_tokener_get_parse_end(tok);
-    json_tokener_free(tok);
-    while (end < text.size() && std::isspace(static_cast<unsigned char>(text[end])))
-        ++end;
-    if (error != json_tokener_success || !result || end != text.size())
-        throw std::runtime_error("Invalid input filter JSON");
-    return result;
-}
-json_object *member(json_object *obj, const char *name) {
-    json_object *value = nullptr;
-    if (obj)
-        json_object_object_get_ex(obj, name, &value);
-    return value;
-}
-std::string string(json_object *obj) {
-    if (!obj || !json_object_is_type(obj, json_type_string))
-        return {};
-    return {json_object_get_string(obj), static_cast<size_t>(json_object_get_string_len(obj))};
-}
-std::string encode(json_object *obj) {
-    return json_object_to_json_string_ext(obj, JSON_C_TO_STRING_PLAIN);
-}
-void add(json_object *obj, const char *name, const std::string &value) {
-    json_object_object_add(
-        obj, name, json_object_new_string_len(value.data(), static_cast<int>(value.size())));
-}
+
 bool serial_valid(const std::string &serial) {
     return !serial.empty() && serial.size() <= 64 &&
            std::all_of(serial.begin(), serial.end(), [](unsigned char c) {
@@ -70,99 +26,67 @@ bool serial_valid(const std::string &serial) {
                       c == '_' || c == '-';
            });
 }
-std::string websocket_target(json_object *targets) {
-    if (!json_object_is_type(targets, json_type_array))
-        throw std::runtime_error("Invalid Steam debugger target list");
-    std::string result;
-    for (size_t i = 0; i < json_object_array_length(targets); ++i) {
-        auto item = json_object_array_get_idx(targets, i);
-        const std::string url = string(member(item, "url"));
-        if (string(member(item, "title")) != "SharedJSContext" ||
-            url.rfind("https://steamloopback.host/", 0) != 0)
+std::string websocket_target(json_object *targets, uint16_t port) {
+    constexpr char path[] = "/devtools/page/";
+    const auto suffix = ":" + std::to_string(port) + path;
+    const auto numeric = "ws://127.0.0.1" + suffix;
+    const auto named = "ws://localhost" + suffix;
+    std::string target;
+    for (size_t i = 0, size = json::array_size(targets); i < size; ++i) {
+        auto item = json::item(targets, i);
+        if (!json_object_is_type(item, json_type_object))
             continue;
-        if (!result.empty())
+        const auto title = json::find(item, "title");
+        const auto url = json::find(item, "url");
+        if (!json_object_is_type(title, json_type_string) ||
+            json::string(title) != "SharedJSContext" ||
+            !json_object_is_type(url, json_type_string) ||
+            json::string(url).rfind("https://steamloopback.host/", 0) != 0)
+            continue;
+        if (!target.empty())
             throw std::runtime_error("Steam shared debugger target is ambiguous");
-        std::string ws = string(member(item, "webSocketDebuggerUrl"));
-        const std::string local = "ws://localhost:8080/";
-        if (ws.rfind(local, 0) == 0)
-            ws.replace(0, local.size(), "ws://127.0.0.1:8080/");
-        const std::string prefix = "ws://127.0.0.1:8080/devtools/page/";
+        const auto endpoint = json::find(item, "webSocketDebuggerUrl");
+        const auto ws = json_object_is_type(endpoint, json_type_string) ? json::string(endpoint)
+                                                                        : std::string();
+        const auto &prefix = ws.rfind(numeric, 0) == 0 ? numeric : named;
         if (ws.rfind(prefix, 0) != 0 || !serial_valid(ws.substr(prefix.size())))
             throw std::runtime_error("Steam debugger websocket is not the expected loopback page");
-        result = ws;
+        target = path + ws.substr(prefix.size());
     }
-    if (result.empty())
+    if (target.empty())
         throw std::runtime_error("Steam SharedJSContext debugger is unavailable");
-    return result;
+    return target;
 }
-void configure(CURL *curl, const std::string &url) {
-    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
-    curl_easy_setopt(curl, CURLOPT_PROXY, "");
-    curl_easy_setopt(curl, CURLOPT_NOPROXY, "*");
-    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L);
-    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
-    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, 250L);
-    curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, 500L);
-}
-void check(CURLcode code) {
-    if (code != CURLE_OK)
-        throw std::runtime_error(std::string("Steam debugger transport: ") +
-                                 curl_easy_strerror(code));
-}
-size_t http_body(char *data, size_t size, size_t count, void *pointer) {
-    auto &output = *static_cast<std::string *>(pointer);
-    const size_t bytes = size * count;
-    if (bytes > max_message - output.size())
-        return 0;
-    output.append(data, bytes);
-    return bytes;
-}
-std::string discover() {
-    Curl curl(curl_easy_init(), curl_easy_cleanup);
-    if (!curl)
-        throw std::runtime_error("Cannot initialize debugger HTTP connection");
-    configure(curl.get(), "http://127.0.0.1:8080/json/list");
-    curl_easy_setopt(curl.get(), CURLOPT_PROTOCOLS_STR, "http");
-    std::string body;
-    curl_easy_setopt(curl.get(), CURLOPT_WRITEFUNCTION, http_body);
-    curl_easy_setopt(curl.get(), CURLOPT_WRITEDATA, &body);
-    check(curl_easy_perform(curl.get()));
-    long status = 0;
-    check(curl_easy_getinfo(curl.get(), CURLINFO_RESPONSE_CODE, &status));
-    if (status != 200)
-        throw std::runtime_error("Steam debugger HTTP request failed");
-    auto targets = parse(body);
-    return websocket_target(targets.get());
-}
-Json evaluation_result(json_object *message, int expected) {
-    auto id = member(message, "id");
-    if (!id || !json_object_is_type(id, json_type_int) || json_object_get_int(id) != expected)
-        return own(nullptr); // CDP notifications and unrelated responses are not confirmations.
-    auto result = member(message, "result");
-    if (member(message, "error") || member(result, "exceptionDetails")) {
-        const auto detail = member(result, "exceptionDetails");
-        const auto description = string(member(member(detail, "exception"), "description"));
+json::Value evaluation_result(json_object *message, uint64_t expected) {
+    const auto id = json::find(message, "id");
+    if (!json_object_is_type(id, json_type_int) || json_object_get_int64(id) < 0 ||
+        uint64_t(json_object_get_int64(id)) != expected)
+        return {};
+    if (json::find(message, "error"))
+        throw std::runtime_error("Steam rejected the input filter");
+    const auto result = json::field(message, "result");
+    if (const auto detail = json::find(result, "exceptionDetails")) {
+        const auto exception = json::find(detail, "exception");
+        const auto text = exception ? json::find(exception, "description") : nullptr;
+        const auto description =
+            json_object_is_type(text, json_type_string) ? json::string(text) : std::string();
         throw std::runtime_error("Steam rejected the input filter: " +
                                  description.substr(0, description.find('\n')).substr(0, 200));
     }
-    auto value = member(member(result, "result"), "value");
-    if (!value || !json_object_is_type(value, json_type_object))
+    const auto value = json::field(json::field(result, "result"), "value");
+    if (!json_object_is_type(value, json_type_object))
         throw std::runtime_error("Steam input filter returned no state");
-    return own(json_object_get(value));
-}
-Json inactive_state(const std::string &serial) {
-    auto state = own(json_object_new_object());
-    json_object_object_add(state.get(), "active", json_object_new_boolean(false));
-    json_object_object_add(state.get(), "index", json_object_new_int(-1));
-    add(state.get(), "serial", serial);
-    return state;
+    return json::Value(json_object_get(value));
 }
 class Debugger final : public SteamUiConnection {
     boost::asio::io_context io;
-    boost::beast::websocket::stream<boost::asio::ip::tcp::socket, false> socket{io};
-    int sequence = 0;
+    boost::beast::websocket::stream<tcp::socket, false> socket{io};
+    boost::beast::flat_buffer message_{max_message};
+    uint64_t sequence = 0;
+    bool installed_ = false;
+
     template <class Start> void perform(double deadline, Start start) {
-        const auto remaining = deadline - monotonic();
+        const auto remaining = deadline - monotonic_time();
         if (remaining <= 0)
             throw std::runtime_error("Steam debugger response timed out");
         std::optional<boost::system::error_code> result;
@@ -182,85 +106,132 @@ class Debugger final : public SteamUiConnection {
             throw std::runtime_error("Steam debugger transport: " + result->message());
     }
 
+    std::string discover(const tcp::endpoint &endpoint, const std::string &host) {
+        const double start = monotonic_time();
+        auto &stream = socket.next_layer();
+        perform(start + .25,
+                [&](auto completion) { stream.async_connect(endpoint, std::move(completion)); });
+        http::request<http::empty_body> request(http::verb::get, "/json/list", 11);
+        request.set(http::field::host, host);
+        request.keep_alive(false);
+        perform(start + .5, [&](auto completion) {
+            http::async_write(stream, request, std::move(completion));
+        });
+        http::response_parser<http::string_body> parser;
+        parser.body_limit(max_message);
+        perform(start + .5, [&](auto completion) {
+            http::async_read(stream, message_, parser, std::move(completion));
+        });
+        stream.close();
+        message_.consume(message_.size());
+        if (parser.get().result() != http::status::ok)
+            throw std::runtime_error("Steam debugger HTTP request failed");
+        const auto targets = json::parse(parser.get().body(), max_message);
+        return websocket_target(targets.get(), endpoint.port());
+    }
+
+    json::Value evaluate(const std::string &expression) {
+        json::Value params(json_object_new_object());
+        json_object_object_add(params.get(), "expression",
+                               json_object_new_string(expression.c_str()));
+        json_object_object_add(params.get(), "returnByValue", json_object_new_boolean(true));
+        json_object_object_add(params.get(), "timeout", json_object_new_int(200));
+        json::Value command(json_object_new_object());
+        const auto id = ++sequence;
+        json_object_object_add(command.get(), "id", json_object_new_uint64(id));
+        json_object_object_add(command.get(), "method", json_object_new_string("Runtime.evaluate"));
+        json_object_object_add(command.get(), "params", params.release());
+        const auto payload = json::encode(command.get());
+        const double deadline = monotonic_time() + .25;
+        perform(deadline, [&](auto completion) {
+            socket.async_write(boost::asio::buffer(payload), std::move(completion));
+        });
+        std::unique_ptr<json_tokener, decltype(&json_tokener_free)> parser(json_tokener_new(),
+                                                                           json_tokener_free);
+        if (!parser)
+            throw std::bad_alloc();
+        json_tokener_set_flags(parser.get(), JSON_TOKENER_STRICT | JSON_TOKENER_VALIDATE_UTF8);
+        while (monotonic_time() < deadline) {
+            perform(deadline,
+                    [&](auto completion) { socket.async_read(message_, std::move(completion)); });
+            if (!socket.got_text())
+                throw std::runtime_error("Invalid Steam debugger websocket message");
+            const auto bytes = message_.data();
+            json::Value reply(json_tokener_parse_ex(parser.get(),
+                                                    static_cast<const char *>(bytes.data()),
+                                                    static_cast<int>(bytes.size())));
+            message_.consume(message_.size());
+            if (!reply || json_tokener_get_error(parser.get()) != json_tokener_success ||
+                json_tokener_get_parse_end(parser.get()) != bytes.size())
+                throw std::runtime_error("Invalid Steam debugger JSON message");
+            auto value = evaluation_result(reply.get(), id);
+            if (value)
+                return value;
+            json_tokener_reset(parser.get());
+        }
+        throw std::runtime_error("Steam debugger response timed out");
+    }
+
   public:
-    Debugger() {
-        const auto url = discover();
-        const double deadline = monotonic() + .5;
-        const boost::asio::ip::tcp::endpoint endpoint(boost::asio::ip::address_v4::loopback(),
-                                                      8080);
+    explicit Debugger(uint16_t port) {
+        const tcp::endpoint endpoint(boost::asio::ip::address_v4::loopback(), port);
+        const auto host = "127.0.0.1:" + std::to_string(port);
+        const auto target = discover(endpoint, host);
+        const double deadline = monotonic_time() + .5;
         perform(deadline, [&](auto completion) {
             socket.next_layer().async_connect(endpoint, std::move(completion));
         });
-        socket.next_layer().set_option(boost::asio::ip::tcp::no_delay(true));
+        socket.next_layer().set_option(tcp::no_delay(true));
         perform(deadline, [&](auto completion) {
-            socket.async_handshake("127.0.0.1:8080",
-                                   url.substr(std::string("ws://127.0.0.1:8080").size()),
-                                   std::move(completion));
+            socket.async_handshake(host, target, std::move(completion));
         });
         socket.read_message_max(max_message);
         socket.text(true);
     }
-    Json renew(const SteamUiRequest &request) override {
+
+    json::Value renew(const SteamUiRequest &request) override {
         if (!serial_valid(request.serial) || !serial_valid(request.owner) ||
             (request.enabled && request.typing) || request.touches < 0 || request.touches > 3 ||
             (request.action_only && (!request.keyboard || request.enabled)) ||
             (request.system_only && (request.keyboard || request.action_only || request.typing)))
             throw std::invalid_argument("Invalid controller input lease request");
-        return renew(request.serial, request.owner, request.enabled, request.keyboard,
-                     request.action_only, request.typing, request.touches, request.held,
-                     request.system_only, request.tap);
-    }
-    Json renew(const std::string &serial, const std::string &owner, bool enabled,
-               bool keyboard = false, bool action_only = false, bool typing = false,
-               int touches = 0, bool held = false, bool system_only = false, uint32_t tap = 0) {
-        auto request = own(json_object_new_object());
-        add(request.get(), "serial", serial);
-        add(request.get(), "owner", owner);
-        json_object_object_add(request.get(), "enabled", json_object_new_boolean(enabled));
-        json_object_object_add(request.get(), "keyboard", json_object_new_boolean(keyboard));
-        json_object_object_add(request.get(), "actionOnly", json_object_new_boolean(action_only));
-        json_object_object_add(request.get(), "typing", json_object_new_boolean(typing));
-        json_object_object_add(request.get(), "touches", json_object_new_int(touches));
-        json_object_object_add(request.get(), "held", json_object_new_boolean(held));
-        if (system_only) {
-            json_object_object_add(request.get(), "systemOnly", json_object_new_boolean(true));
-            json_object_object_add(request.get(), "tap", json_object_new_uint64(tap));
+        json::Value config(json_object_new_object());
+        json_object_object_add(config.get(), "serial",
+                               json_object_new_string(request.serial.c_str()));
+        json_object_object_add(config.get(), "owner",
+                               json_object_new_string(request.owner.c_str()));
+        json_object_object_add(config.get(), "enabled", json_object_new_boolean(request.enabled));
+        if (request.keyboard)
+            json_object_object_add(config.get(), "keyboard", json_object_new_boolean(true));
+        if (request.action_only)
+            json_object_object_add(config.get(), "actionOnly", json_object_new_boolean(true));
+        if (request.typing)
+            json_object_object_add(config.get(), "typing", json_object_new_boolean(true));
+        json_object_object_add(config.get(), "touches", json_object_new_int(request.touches));
+        json_object_object_add(config.get(), "held", json_object_new_boolean(request.held));
+        if (request.system_only) {
+            json_object_object_add(config.get(), "systemOnly", json_object_new_boolean(true));
+            json_object_object_add(config.get(), "tap", json_object_new_uint64(request.tap));
         }
-        const std::string expression =
-            std::string(input_filter_source) + "(" + encode(request.get()) + ")";
-        auto params = own(json_object_new_object());
-        add(params.get(), "expression", expression);
-        json_object_object_add(params.get(), "returnByValue", json_object_new_boolean(true));
-        json_object_object_add(params.get(), "timeout", json_object_new_int(200));
-        auto command = own(json_object_new_object());
-        const int id = ++sequence;
-        json_object_object_add(command.get(), "id", json_object_new_int(id));
-        add(command.get(), "method", "Runtime.evaluate");
-        json_object_object_add(command.get(), "params", params.release());
-        const std::string payload = encode(command.get());
-        const double deadline = monotonic() + .25;
-        perform(deadline, [&](auto completion) {
-            socket.async_write(boost::asio::buffer(payload), std::move(completion));
-        });
-        boost::beast::flat_buffer message(max_message);
-        while (monotonic() < deadline) {
-            perform(deadline,
-                    [&](auto completion) { socket.async_read(message, std::move(completion)); });
-            if (!socket.got_text())
-                throw std::runtime_error("Invalid Steam debugger websocket message");
-            auto reply = parse(boost::beast::buffers_to_string(message.data()));
-            message.consume(message.size());
-            auto value = evaluation_result(reply.get(), id);
-            if (value)
-                return value;
+        const auto args = "(" + json::encode(config.get()) + ")";
+        if (installed_) {
+            auto result =
+                evaluate("typeof globalThis.__ctFilter===\"function\"?globalThis.__ctFilter" +
+                         args + ":{\"__ct_missing\":true}");
+            const auto missing = json::find(result.get(), "__ct_missing");
+            if (!missing || !json::boolean(missing))
+                return result;
+            installed_ = false;
         }
-        throw std::runtime_error("Steam debugger response timed out");
+        auto result = evaluate("(" + std::string(input_filter_source) + ")" + args);
+        installed_ = true;
+        return result;
     }
 };
 } // namespace ct::steamui
 
 namespace ct {
-std::unique_ptr<SteamUiConnection> connect_steam_ui() {
-    return std::make_unique<steamui::Debugger>();
+std::unique_ptr<SteamUiConnection> connect_steam_ui(uint16_t port) {
+    return std::make_unique<steamui::Debugger>(port);
 }
 } // namespace ct

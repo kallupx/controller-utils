@@ -2,7 +2,7 @@
 #include <openvr.h>
 #include "interaction/pose_math.h"
 
-namespace ct {
+namespace ct::ui {
 struct GazeRay {
     Point origin, direction;
 };
@@ -42,4 +42,8 @@ inline std::optional<GazeRay> gaze_ray(const vr::HmdVector2_t &ndc,
         value /= std::sqrt(norm);
     return GazeRay{origin, direction};
 }
+} // namespace ct::ui
+
+namespace ct {
+using ui::gaze_ray;
 } // namespace ct

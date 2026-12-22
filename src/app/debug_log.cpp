@@ -34,25 +34,31 @@ DebugLog::DebugLog(const std::filesystem::path &data) : data_(data) {
         notice_ = "Previous capture unavailable. Turn on logging to start a new capture.";
     }
 }
-void DebugLog::event(const std::string &message) const {
+void DebugLog::event(const std::string &message) {
     if (!recording_)
         return;
-    FileDescriptor peer(socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0));
-    if (!peer)
+    if (!peer_)
+        peer_.reset(socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0));
+    if (!peer_)
         return;
     auto line = message.substr(0, 600);
     std::replace_if(line.begin(), line.end(), [](unsigned char c) { return c < ' '; }, ' ');
     const std::string packet = "SYSLOG_IDENTIFIER=controller-utils-debug\nCU_CAPTURE_ID=" + id_ +
                                "\nPRIORITY=6\nMESSAGE=" + line + "\n";
     const sockaddr_un journal{AF_UNIX, "/run/systemd/journal/socket"};
-    sendto(peer.get(), packet.data(), packet.size(), MSG_NOSIGNAL,
+    sendto(peer_.get(), packet.data(), packet.size(), MSG_NOSIGNAL,
            reinterpret_cast<const sockaddr *>(&journal), sizeof(journal));
 }
-void DebugLog::state(const std::string &message) {
-    if (recording_ && last_state_ != message) {
-        event(message);
-        last_state_ = message;
-    }
+void DebugLog::state(bool awake, bool connected, bool session, bool acquired,
+                     const std::string &status) {
+    const std::array flags{awake, connected, session, acquired};
+    if (!recording_ || (last_state_ == flags && last_status_ == status))
+        return;
+    event("Tracking head_pose=" + std::to_string(awake) +
+          " controller=" + std::to_string(connected) + " session=" + std::to_string(session) +
+          " aligned=" + std::to_string(acquired) + " " + status);
+    last_state_ = flags;
+    last_status_ = status;
 }
 void DebugLog::action(bool save_only, const ChildFactory &children) {
     if (job_ || (save_only && id_.empty()))
@@ -71,10 +77,12 @@ void DebugLog::action(bool save_only, const ChildFactory &children) {
                 event("Capture stopped");
             recording_ = !recording_;
             id_ = id;
-            last_state_.clear();
+            last_state_.reset();
             if (recording_)
                 event("Capture started");
         }
+        if (!recording_)
+            peer_.reset();
         const bool save = save_only || !recording_;
         notice_ = save ? "Saving to Downloads..." : "Starting debug capture...";
         job_ = children({"/usr/bin/python3", "-IB",
@@ -84,7 +92,7 @@ void DebugLog::action(bool save_only, const ChildFactory &children) {
         notice_ = "Debug logging: " + std::string(e.what()).substr(0, 120);
     }
 }
-json::Value DebugLog::info() {
+ui::AppInfo DebugLog::info(const std::string &version) {
     try {
         if (job_ && job_->exit_status()) {
             auto finished = std::move(job_);
@@ -98,11 +106,6 @@ json::Value DebugLog::info() {
         job_.reset();
         notice_ = "Debug helper failed. Save the log to retry.";
     }
-    json::Value value(json_object_new_object());
-    json_object_object_add(value.get(), "recording", json_object_new_boolean(recording_));
-    json_object_object_add(value.get(), "available", json_object_new_boolean(!id_.empty()));
-    json_object_object_add(value.get(), "busy", json_object_new_boolean(bool(job_)));
-    json_object_object_add(value.get(), "message", json_object_new_string(notice_.c_str()));
-    return value;
+    return {version, recording_, !id_.empty(), bool(job_), notice_};
 }
 } // namespace ct

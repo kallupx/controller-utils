@@ -1,13 +1,13 @@
+#include "test_harness.h"
 #include "ui/mesh.h"
 #include <cassert>
 #include <fstream>
-#include <iostream>
 #include <limits>
 #include <sstream>
 
-int main() {
+TEST(mesh, behavior) {
     std::ifstream file("assets/controller.stl", std::ios::binary);
-    const auto vertices = ct::read_mesh(file);
+    const auto vertices = ct::ui::read_mesh(file);
     assert(vertices.size() == 150000);
     float min_x = 1, max_x = -1;
     for (const auto &v : vertices) {
@@ -33,7 +33,7 @@ int main() {
         std::istringstream input(data);
         bool rejected = false;
         try {
-            (void)ct::read_mesh(input);
+            (void)ct::ui::read_mesh(input);
         } catch (const std::runtime_error &) {
             rejected = true;
         }
@@ -42,8 +42,10 @@ int main() {
     {
         auto styled = vertices;
         std::ifstream appearance("assets/controller.surface", std::ios::binary);
-        const auto surface = ct::read_surface(appearance, styled);
+        const auto surface = ct::ui::read_surface(appearance, styled, ct::ui::mesh_hash(vertices));
         assert(surface.width == 2048 && surface.height == 2048);
+        assert(surface.color.size() == size_t(surface.width) * surface.height * 3);
+        assert(surface.normal.size() == surface.color.size());
         for (size_t i = 0; i < vertices.size(); ++i)
             for (size_t axis = 0; axis < 3; ++axis)
                 assert(styled[i].position[axis] == vertices[i].position[axis]);
@@ -53,13 +55,13 @@ int main() {
         appearance.seekg(0);
         bool rejected = false;
         try {
-            (void)ct::read_surface(appearance, mismatched);
+            (void)ct::ui::read_surface(appearance, mismatched, ct::ui::mesh_hash(mismatched));
         } catch (const std::runtime_error &) {
             rejected = true;
         }
         assert(rejected);
     }
-    std::vector<ct::Vertex> triangle(3);
+    std::vector<ct::ui::Vertex> triangle(3);
     for (auto &vertex : triangle)
         vertex.normal[2] = 1;
     std::string valid(28 + 3 * 20 + 64 * 64 * 8, '\0');
@@ -71,7 +73,7 @@ int main() {
     integer(8, 3, 4);
     integer(12, 64, 4);
     integer(16, 64, 4);
-    integer(20, ct::mesh_hash(triangle), 8);
+    integer(20, ct::ui::mesh_hash(triangle), 8);
     for (int i = 0; i < 3; ++i) {
         const float values[5] = {0, 0, 1, .5f, .5f};
         std::memcpy(valid.data() + 28 + 20 * i, values, sizeof(values));
@@ -102,12 +104,10 @@ int main() {
         std::istringstream input(data);
         bool rejected = false;
         try {
-            (void)ct::read_surface(input, input_vertices);
+            (void)ct::ui::read_surface(input, input_vertices, ct::ui::mesh_hash(triangle));
         } catch (const std::runtime_error &) {
             rejected = true;
         }
         assert(rejected);
     }
-    std::cout << "controller mesh: CAD dimensions, unchanged styled geometry, appearance matching "
-                 "and malformed input checks passed\n";
 }

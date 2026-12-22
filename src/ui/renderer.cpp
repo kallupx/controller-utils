@@ -1,55 +1,32 @@
-#define GL_GLEXT_PROTOTYPES 1
-#include <EGL/egl.h>
-#include <EGL/eglext.h>
-#include <GL/gl.h>
-#include <GL/glext.h>
-#include <algorithm>
-#include "button_glyphs.h"
-#include <chrono>
-#include <cstddef>
-#include <cstdint>
-#include <filesystem>
-#include <fstream>
-#include <optional>
-#include <stdexcept>
-#include <string>
-#include <thread>
-#include <time.h>
-#include <unistd.h>
-#include <openvr.h>
-#include "body_pose.h"
-#include "interaction/pointer_math.h"
-#include "mesh.h"
-#include "model_renderer.h"
-#include "interaction/pose_math.h"
-#include "gaze.h"
-#include "vr.h"
-#include "ui/renderer.h"
-
-namespace {
-using ct::ui::ModelRenderer;
-
-#include "dashboard.h"
+#include "renderer.h"
 #include "alignment.h"
+#include "dashboard.h"
+#include "model_renderer.h"
 #include "pointer.h"
+#include <chrono>
+#include <fstream>
+
+namespace ct::ui {
+namespace {
+template <class Difference> float squared_distance(Difference delta) {
+    float squared = 0;
+    for (int i = 0; i < 3; ++i) {
+        const float gap = delta(i);
+        squared += gap * gap;
+    }
+    return squared;
+}
 
 struct Overlays {
     Vr &vr;
-    vr::VROverlayHandle_t handle = 0;
-    ct::Matrix head_from_eye[2];
-    bool visible = false, geometry_checked = false, content_checked = false;
+    OverlayHandle handle;
+    bool visible = false, geometry_checked = false;
     float height_ratio = 1;
-    explicit Overlays(Vr &runtime) : vr(runtime) {}
-    ~Overlays() {
-        if (handle) {
-            vr.overlay->HideOverlay(handle);
-            vr.overlay->ClearOverlayTexture(handle);
-            vr.overlay->DestroyOverlay(handle);
-        }
-    }
-    void initialize() {
-        check(vr.overlay->CreateOverlay("controllerutils.body.0", "Steam gamepad body", &handle),
-              "create");
+    explicit Overlays(Vr &runtime) : vr(runtime), handle(vr.overlay) {}
+    void initialize(const std::array<Matrix, 2> &head_from_eye) {
+        check(
+            vr.overlay->CreateOverlay("controllerutils.body.0", "Steam gamepad body", handle.out()),
+            "create");
         check(vr.overlay->SetOverlayFlag(handle, vr::VROverlayFlags_VisibleInDashboard, true),
               "dashboard visibility");
         check(vr.overlay->SetOverlaySortOrder(handle, 100), "display order");
@@ -57,40 +34,33 @@ struct Overlays {
         check(vr.overlay->SetOverlayWidthInMeters(handle, 1.6f), "quad width");
         check(vr.overlay->SetOverlayFlag(handle, vr::VROverlayFlags_SideBySide_Parallel, true),
               "stereo");
-        for (int index = 0; index < 2; ++index) {
-            head_from_eye[index] =
-                matrix(vr.system->GetEyeToHeadTransform(static_cast<vr::EVREye>(index)));
-            const auto identity = ct::identity();
+        const auto parallel = identity();
+        for (const auto &eye : head_from_eye)
             for (int r = 0; r < 3; ++r)
                 for (int c = 0; c < 3; ++c)
-                    if (std::abs(head_from_eye[index][c * 4 + r] - identity[c * 4 + r]) > .001f)
+                    if (std::abs(eye[c * 4 + r] - parallel[c * 4 + r]) > .001f)
                         throw std::runtime_error(
                             "this stereo quad requires parallel head-space eye axes");
-        }
     }
     void hide() {
-        if (visible) {
+        if (visible)
             check(vr.overlay->HideOverlay(handle), "hide");
-        }
         visible = false;
     }
     float quad_height() {
-        vr::HmdMatrix34_t bottom{}, top{};
-        check(vr.overlay->GetTransformForOverlayCoordinates(handle, vr::TrackingUniverseStanding,
-                                                            {.5f, 0}, &bottom),
-              "quad bottom");
-        check(vr.overlay->GetTransformForOverlayCoordinates(handle, vr::TrackingUniverseStanding,
-                                                            {.5f, 1}, &top),
-              "quad top");
-        float squared = 0;
-        for (int i = 0; i < 3; ++i)
-            squared += std::pow(top.m[i][3] - bottom.m[i][3], 2);
-        const float result = std::sqrt(squared);
+        vr::HmdMatrix34_t edges[2]{};
+        for (int i = 0; i < 2; ++i)
+            check(vr.overlay->GetTransformForOverlayCoordinates(
+                      handle, vr::TrackingUniverseStanding, {.5f, float(i)}, &edges[i]),
+                  i ? "quad top" : "quad bottom");
+        const auto result =
+            std::sqrt(squared_distance([&](int i) { return edges[1].m[i][3] - edges[0].m[i][3]; }));
         if (!std::isfinite(result) || result < .02f || result > 3.3f)
             throw std::runtime_error("unsupported stereo quad height");
         return result;
     }
-    void render(ModelRenderer &gpu, const ct::Matrix &head, const ct::BodyPose &pose) {
+    void render(ModelRenderer &gpu, const Matrix &head, const BodyPose &pose,
+                const std::array<Matrix, 2> &head_from_eye) {
         auto quad = head;
         const auto center =
             ct::transform(ct::multiply(ct::inverse_rigid(head), pose.model), gpu.mesh_center);
@@ -107,34 +77,23 @@ struct Overlays {
         for (int i = 0; i < 3; ++i)
             quad[12 + i] = position[i];
         check(vr.overlay->SetOverlayWidthInMeters(handle, quad_width), "model crop width");
+        gpu.begin_frame(pose.model);
         for (int index = 0; index < 2; ++index) {
             const auto &eye = head_from_eye[index];
             const auto projection = ct::quad_projection(
                 quad_width, quad_width * height_ratio, .6f,
                 {eye[12] - layout->center[0], eye[13] - layout->center[1], eye[14]});
-            gpu.render(projection, ct::inverse_rigid(ct::multiply(head, eye)), pose.model, index);
+            gpu.render_eye(projection, ct::inverse_rigid(ct::multiply(head, eye)), index);
         }
+        gpu.end_frame();
         const auto transform = matrix34(quad);
         check(vr.overlay->SetOverlayTransformAbsolute(handle, vr::TrackingUniverseStanding,
                                                       &transform),
               "quad transform");
-        constexpr int width = 2 * ModelRenderer::Size;
-        if (!content_checked) {
-            std::vector<unsigned char> pixels(width * ModelRenderer::Size * 4);
-            glReadPixels(0, 0, width, ModelRenderer::Size, GL_RGBA, GL_UNSIGNED_BYTE,
-                         pixels.data());
-            size_t covered = 0;
-            for (size_t i = 3; i < pixels.size(); i += 4)
-                if (pixels[i])
-                    ++covered;
-            if (covered < 1000)
-                throw std::runtime_error("submitted GPU texture contains no visible model");
-            content_checked = true;
-        }
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
         const vr::Texture_t texture = {
-            reinterpret_cast<void *>(static_cast<uintptr_t>(gpu.textures[0])),
-            vr::TextureType_OpenGL, vr::ColorSpace_Auto};
+            reinterpret_cast<void *>(static_cast<uintptr_t>(gpu.texture)), vr::TextureType_OpenGL,
+            vr::ColorSpace_Auto};
         check(vr.overlay->SetOverlayTexture(handle, &texture), "GPU texture");
         if (!geometry_checked) {
             const float initial = quad_height();
@@ -146,14 +105,8 @@ struct Overlays {
                 throw std::runtime_error("stereo quad dimensions did not match the render frustum");
             geometry_checked = true;
         }
-        if (!visible) {
+        if (!visible)
             check(vr.overlay->ShowOverlay(handle), "show");
-        }
-        vr::VREvent_t event{};
-        for (int count = 0;
-             count < 64 && vr.overlay->PollNextOverlayEvent(handle, &event, sizeof(event));
-             ++count) {
-        }
         visible = true;
     }
 };
@@ -165,29 +118,44 @@ struct Scene {
     ControllerPointer pointer;
     AlignmentOverlay alignment;
     std::optional<ct::Matrix> origin;
-    ct::BodyPose pose;
+    ct::ui::BodyPose pose;
     bool active = false, running = true;
     double last_origin_attempt = 0;
     Scene(Vr &runtime, ct::ui::EventSink events, const std::filesystem::path &root)
         : vr(runtime), overlays(vr), dashboard(vr.overlay, std::move(events), root),
-          pointer(vr, dashboard), alignment(dashboard, vr.system) {
-        overlays.initialize();
+          pointer(vr,
+                  [this](Event event) {
+                      if (std::holds_alternative<PointerEnabled>(event) && dashboard.slider_drag)
+                          dashboard.cancel_pointer();
+                      dashboard.emit(std::move(event));
+                  }),
+          alignment(vr.overlay, dashboard.popup, dashboard.artwork.get(), vr.system) {
+        overlays.initialize(pointer.head_from_eye);
         dashboard.initialize();
+        origin = read_origin();
+    }
+    std::optional<Matrix> read_origin() {
         try {
-            origin = matrix(vr.system->GetRawZeroPoseToStandingAbsoluteTrackingPose());
+            return matrix(vr.system->GetRawZeroPoseToStandingAbsoluteTrackingPose());
         } catch (const std::exception &) {
+            return {};
         }
     }
     void accept(const ct::ui::Command &command) {
-        if (dashboard.accept(command) || pointer.accept(command))
+        if (dashboard.accept(command))
             return;
-        if (alignment.accept(command)) {
-            if (alignment.active && (alignment.state == "connecting" || alignment.state == "palm" ||
-                                     alignment.state == "stabilizing"))
+        if (pointer.accept(command)) {
+            if (const auto op = std::get_if<Operation>(&command); op && *op == Operation::InputOff)
+                dashboard.cancel_pointer();
+            return;
+        }
+        if (const auto feedback = std::get_if<Feedback>(&command)) {
+            alignment.accept(*feedback);
+            if (feedback->active && (feedback->state == "connecting" || feedback->state == "palm"))
                 active = false;
             return;
         }
-        if (const auto next = std::get_if<ct::BodyPose>(&command)) {
+        if (const auto next = std::get_if<ct::ui::BodyPose>(&command)) {
             if (next->optical_time < pose.optical_time ||
                 next->position_time <= pose.position_time ||
                 next->orientation_time <= pose.orientation_time)
@@ -209,7 +177,7 @@ struct Scene {
         }
         throw std::runtime_error("unsupported renderer command");
     }
-    void frame(ModelRenderer &gpu) {
+    bool frame(ModelRenderer &gpu, double now) {
         vr::VREvent_t event{};
         for (int count = 0; count < 64 && vr.system->PollNextEvent(&event, sizeof(event));
              ++count) {
@@ -217,6 +185,8 @@ struct Scene {
                 running = false;
                 dashboard.emit(ct::ui::Quit{});
             }
+            if (event.eventType == vr::VREvent_IpdChanged)
+                pointer.refresh_eyes();
             if (event.eventType == vr::VREvent_StandingZeroPoseReset ||
                 event.eventType == vr::VREvent_SeatedZeroPoseReset ||
                 event.eventType == vr::VREvent_ChaperoneUniverseHasChanged) {
@@ -232,8 +202,10 @@ struct Scene {
                             active = false;
                             pointer.set_enabled(false);
                             ct::ui::OriginChanged changed;
-                            for (int i = 0; i < 12; ++i)
-                                changed.transform[i] = delta[(i % 4) * 4 + i / 4];
+                            const auto transform = matrix34(delta);
+                            for (int row = 0; row < 3; ++row)
+                                std::copy_n(transform.m[row], 4,
+                                            changed.transform.begin() + row * 4);
                             dashboard.emit(changed);
                         }
                     }
@@ -245,34 +217,35 @@ struct Scene {
             }
         }
         const auto head = vr.head();
-        if (!origin && native_time() - last_origin_attempt >= 1) {
-            last_origin_attempt = native_time();
-            try {
-                origin = matrix(vr.system->GetRawZeroPoseToStandingAbsoluteTrackingPose());
-            } catch (const std::exception &) {
-            }
+        if (!origin && now - last_origin_attempt >= 1) {
+            last_origin_attempt = now;
+            origin = read_origin();
         }
+        const bool dashboard_visible = vr.overlay->IsDashboardVisible();
         dashboard.events();
-        dashboard.render(head.has_value());
+        pointer.update(head, now);
+        dashboard.show_input_state(pointer.enabled, pointer.show_input_state());
+        dashboard.set_instruction(alignment.instruction());
+        dashboard.render(head.has_value(), dashboard_visible);
         const auto display_pose = pose.in_standing(origin.value_or(ct::identity()));
-        bool valid =
-            active && origin.has_value() && pose.fresh(native_time(), 1.) && head.has_value();
+        bool valid = active && origin.has_value() && pose.fresh(now, 1.) && head.has_value();
         if (valid) {
-            float distance = 0;
-            for (int i = 0; i < 3; ++i)
-                distance += std::pow(display_pose.model[12 + i] - (*head)[12 + i], 2);
+            const auto distance = squared_distance(
+                [&](int i) { return display_pose.model[12 + i] - (*head)[12 + i]; });
             valid = distance >= .05f * .05f && distance <= 1.5f * 1.5f;
         }
-        gpu.buttons.update(pointer.buttons, pointer.triggers, pointer.left_stick, pointer.stick,
-                           pointer.input_time, native_time(), running && valid);
-        gpu.touchpads.update(pointer.buttons, pointer.left, pointer.right, pointer.input_time,
-                             native_time(), running && valid);
+        const auto &input = pointer.controls;
+        gpu.buttons.update(input.buttons, input.triggers, input.left_stick, input.right_stick,
+                           input.time, now, running && valid);
+        gpu.touchpads.update(input.buttons, input.left_pad, input.right_pad, input.time, now,
+                             running && valid);
         if (running && valid)
-            overlays.render(gpu, *head, display_pose);
+            overlays.render(gpu, *head, display_pose, pointer.head_from_eye);
         else
             overlays.hide();
-        alignment.render(head.has_value(), native_time());
-        pointer.update(head);
+        alignment.render(head.has_value(), now);
+        return head && (valid || dashboard_visible || alignment.presenting || pointer.enabled ||
+                        pointer.keyboard_visible);
     }
 };
 
@@ -280,26 +253,25 @@ void initialize_gpu(ModelRenderer &gpu, const std::filesystem::path &path, bool 
     std::ifstream source(path, std::ios::binary);
     if (!source)
         throw std::runtime_error("cannot open the controller mesh");
-    auto vertices = ct::read_mesh(source);
-    auto buttons_path = path;
-    buttons_path.replace_extension(".buttons");
-    if (std::filesystem::exists(buttons_path)) {
-        std::ifstream buttons_file(buttons_path, std::ios::binary);
-        gpu.buttons.load(buttons_file, vertices);
-    }
-    std::optional<ct::Surface> appearance;
-    auto appearance_path = path;
-    appearance_path.replace_extension(".surface");
-    if (std::filesystem::exists(appearance_path)) {
-        std::ifstream appearance_file(appearance_path, std::ios::binary);
-        appearance = ct::read_surface(appearance_file, vertices);
-    }
-    gpu.initialize(vertices, stereo, appearance ? &*appearance : nullptr);
+    auto vertices = read_mesh(source);
+    const auto source_hash = mesh_hash(vertices);
+    const auto with_asset = [&](const char *extension, const auto &read) {
+        auto asset = path;
+        asset.replace_extension(extension);
+        if (std::filesystem::exists(asset)) {
+            std::ifstream input(asset, std::ios::binary);
+            read(input);
+        }
+    };
+    with_asset(".buttons", [&](auto &input) { gpu.buttons.load(input, vertices, source_hash); });
+    std::optional<Surface> appearance;
+    with_asset(".surface",
+               [&](auto &input) { appearance = read_surface(input, vertices, source_hash); });
+    gpu.initialize(index_mesh(vertices), stereo, appearance ? &*appearance : nullptr);
 }
 
 } // namespace
 
-namespace ct::ui {
 class Renderer::Impl {
   public:
     ModelRenderer gpu;
@@ -313,18 +285,20 @@ class Renderer::Impl {
             vr, [&channel](Event event) { channel.emit(std::move(event)); }, root);
     }
     void run() {
+        std::vector<Command> commands;
         while (presentation.running() && scene->running) {
-            const auto next_frame =
-                std::chrono::steady_clock::now() + std::chrono::microseconds(11111);
-            for (const auto &command : presentation.commands()) {
+            const auto start = std::chrono::steady_clock::now();
+            presentation.commands(commands);
+            for (const auto &command : commands) {
                 scene->accept(command);
                 if (!scene->running)
                     break;
             }
             if (!scene->running || !presentation.running())
                 break;
-            scene->frame(gpu);
-            std::this_thread::sleep_until(next_frame);
+            const bool active = scene->frame(gpu, native_time());
+            const auto period = std::chrono::microseconds(active ? 11111 : 50000);
+            presentation.wait_until(start + period, !active, !scene->active);
         }
         scene->overlays.hide();
     }

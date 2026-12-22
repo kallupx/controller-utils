@@ -1,5 +1,6 @@
 #include "registration.h"
 #include "platform/json.h"
+#include "platform/linux/error.h"
 #include "platform/linux/files.h"
 #include "platform/linux/records.h"
 #include <array>
@@ -20,16 +21,11 @@ struct Saved {
     mode_t mode = 0644;
 };
 Saved save(const ProtectedDirectory &directory, const char *name) {
-    Saved result{read_record(directory, name)};
-    if (result.bytes) {
-        const auto file = directory.file(name, 65536);
-        struct stat info{};
-        if (fstat(file.get(), &info))
-            throw std::system_error(errno, std::generic_category(), "inspect registration file");
-        if (info.st_mode & 07000)
-            throw std::runtime_error("Unsafe registration file permissions");
-        result.mode = info.st_mode & 0777;
-    }
+    mode_t mode = 0644;
+    Saved result{read_record(directory, name, 65536, &mode)};
+    if (mode & 07000)
+        throw std::runtime_error("Unsafe registration file permissions");
+    result.mode = mode & 0777;
     return result;
 }
 void restore(const ProtectedDirectory &directory, const char *name, const Saved &saved) {
@@ -51,8 +47,7 @@ std::filesystem::path desktop_directory(const std::filesystem::path &home) {
     for (const auto component : {".local", "share", "applications"}) {
         ProtectedDirectory directory(path, getuid());
         if (mkdirat(directory.descriptor(), component, 0700) && errno != EEXIST)
-            throw std::system_error(errno, std::generic_category(),
-                                    "create application registration directory");
+            check_errno(-1, "create application registration directory");
         directory.verify();
         path /= component;
     }
@@ -80,29 +75,26 @@ std::string desktop_argument(const std::filesystem::path &path) {
     }
     return desktop_value(result + '"');
 }
-void text(json_object *object, const char *name, const std::string &value) {
-    json_object_object_add(object, name, json_object_new_string(value.c_str()));
-}
 std::string manifest(const std::filesystem::path &root) {
     json::Value value(json_object_new_object());
-    text(value.get(), "source", "controllerutils");
+    json::set(value.get(), "source", "controllerutils");
     auto entries = json_object_new_array();
     auto app = json_object_new_object();
     json_object_array_add(entries, app);
-    json_object_object_add(value.get(), "applications", entries);
-    text(app, "app_key", ApplicationKey);
-    text(app, "launch_type", "binary");
-    json_object_object_add(app, "is_dashboard_overlay", json_object_new_boolean(true));
+    json::set(value.get(), "applications", json::Value(entries));
+    json::set(app, "app_key", ApplicationKey);
+    json::set(app, "launch_type", "binary");
+    json::set(app, "is_dashboard_overlay", true);
     for (const auto key : {"binary_path_linux", "binary_path_linux_arm"})
-        text(app, key, (root.parent_path() / "controller-utils").string());
-    text(app, "arguments", "--background");
-    text(app, "working_directory", root.parent_path().string());
-    text(app, "image_path", (root / "assets/controller-icon.png").string());
+        json::set(app, key, (root.parent_path() / "controller-utils").string());
+    json::set(app, "arguments", "--background");
+    json::set(app, "working_directory", root.parent_path().string());
+    json::set(app, "image_path", (root / "assets/controller-icon.png").string());
     auto strings = json_object_new_object(), english = json_object_new_object();
-    json_object_object_add(app, "strings", strings);
-    json_object_object_add(strings, "en_us", english);
-    text(english, "name", "Controller Utils");
-    text(english, "description", "Steam Controller tracking and controls");
+    json::set(app, "strings", json::Value(strings));
+    json::set(strings, "en_us", json::Value(english));
+    json::set(english, "name", "Controller Utils");
+    json::set(english, "description", "Steam Controller tracking and controls");
     return json::encode(value.get()) + '\n';
 }
 void owned_manifest(const Saved &saved, const std::filesystem::path &root) {

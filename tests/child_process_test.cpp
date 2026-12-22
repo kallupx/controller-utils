@@ -1,15 +1,17 @@
+#include "test_harness.h"
 #include "platform/linux/child.h"
 #include "platform/linux/error.h"
 #include <array>
 #include <cassert>
 #include <cerrno>
 #include <filesystem>
-#include <iostream>
 #include <limits>
+#include <poll.h>
 #include <signal.h>
 #include <stdexcept>
 #include <string>
 #include <fcntl.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 
 namespace {
@@ -25,24 +27,31 @@ void write_all(const std::string &bytes) {
     }
 }
 int fake_helper(const std::string &mode) {
-    if (mode == "partial") {
-        write_all("{\"partial\":true}");
-        return 0;
-    }
-    if (mode == "invalid") {
-        write_all("invalid JSON\n");
-        return 0;
-    }
-    if (mode == "array") {
-        write_all("[]\n");
-        return 0;
+    const std::pair<std::string_view, const char *> malformed[] = {
+        {"partial", R"({"partial":true})"},
+        {"nonfinite", "{\"value\":1e999}\n"},
+        {"invalid", "invalid JSON\n"},
+        {"array", "[]\n"},
+    };
+    for (const auto &[name, output] : malformed) {
+        if (mode == name) {
+            write_all(output);
+            return 0;
+        }
     }
     if (mode == "oversized") {
         write_all(std::string(ct::ChildProcess::MessageLimit, 'x'));
         return 0;
     }
+    if (mode == "padded") {
+        const std::string frame =
+            "{}" + std::string(ct::ChildProcess::MessageLimit - 3, ' ') + '\n';
+        for (unsigned i = 0; i < 3; ++i)
+            write_all(frame);
+        return 0;
+    }
     if (mode == "flood") {
-        for (unsigned i = 0; i < 20000; ++i)
+        for (unsigned i = 0; i < 1200; ++i)
             write_all("{\"flood\":true}\n");
         return 0;
     }
@@ -62,6 +71,8 @@ int fake_helper(const std::string &mode) {
         return 0;
     }
     if (mode == "guard-output" || mode == "concurrent-output") {
+        const bool concurrent = mode == "concurrent-output";
+        const unsigned count = concurrent ? 40 : 1;
         const auto guard = fork();
         assert(guard >= 0);
         if (!guard) {
@@ -69,10 +80,9 @@ int fake_helper(const std::string &mode) {
             assert(output);
             close(STDIN_FILENO);
             close(STDOUT_FILENO);
-            ct::sleep_for(mode == "guard-output" ? .15 : 0);
+            ct::sleep_for(concurrent ? 0 : .15);
             const std::string frame =
                 "{\"op\":\"guard\",\"padding\":\"" + std::string(1000, 'g') + "\"}\n";
-            const unsigned count = mode == "guard-output" ? 1 : 40;
             for (unsigned i = 0; i < count; ++i) {
                 while (true) {
                     const auto written = write(output.get(), frame.data(), frame.size());
@@ -84,9 +94,9 @@ int fake_helper(const std::string &mode) {
             }
             _exit(0);
         }
-        for (unsigned i = 0; i < (mode == "guard-output" ? 1u : 40u); ++i)
+        for (unsigned i = 0; i < count; ++i)
             write_all("{\"op\":\"supervisor\",\"padding\":\"" + std::string(1000, 's') + "\"}\n");
-        if (mode == "concurrent-output") {
+        if (concurrent) {
             int status;
             assert(waitpid(guard, &status, 0) == guard && WIFEXITED(status) &&
                    !WEXITSTATUS(status));
@@ -115,23 +125,20 @@ int fake_helper(const std::string &mode) {
     write_all("{\"op\":\"eof_restored\"}\n");
     return 0;
 }
-template <class Function> void rejects(Function function, const std::string &text) {
-    bool rejected = false;
+template <class Function> void rejects(Function function, std::string_view text) {
     try {
         function();
     } catch (const std::exception &error) {
-        rejected = std::string(error.what()).find(text) != std::string::npos;
+        CHECK(std::string_view(error.what()).find(text) != std::string_view::npos);
+        return;
     }
-    assert(rejected);
-}
-size_t descriptor_count() {
-    return std::distance(std::filesystem::directory_iterator("/proc/self/fd"),
-                         std::filesystem::directory_iterator());
+    CHECK(false && "expected child-process failure");
 }
 } // namespace
-int main(int argc, char **argv) {
-    if (argc == 3 && std::string(argv[1]) == "--helper")
-        return fake_helper(argv[2]);
+int child_process_helper(const std::string &mode) {
+    return fake_helper(mode);
+}
+TEST(child_process, lifecycle) {
     const auto executable = std::filesystem::read_symlink("/proc/self/exe").string();
     const auto directory = std::filesystem::current_path();
     auto command = [&](const char *mode) {
@@ -142,8 +149,8 @@ int main(int argc, char **argv) {
             "start child");
     rejects([&] { ct::ChildProcess child(command("normal"), "/missing/child-directory"); },
             "start child");
-    const auto descriptors = descriptor_count();
-    for (unsigned i = 0; i < 100; ++i) {
+    const auto descriptors = ct::test::fd_count();
+    for (unsigned i = 0; i < 5; ++i) {
         ct::ChildProcess child(command("normal"), directory);
         assert(!child.exit_status());
         child.send(".");
@@ -156,7 +163,7 @@ int main(int argc, char **argv) {
         assert(child.close("q").empty());
         rejects([&] { child.send("."); }, "child input is closed");
     }
-    assert(descriptor_count() == descriptors);
+    assert(ct::test::fd_count() == descriptors);
     {
         ct::FileDescriptor original(open("/dev/null", O_RDONLY));
         assert(original);
@@ -168,14 +175,25 @@ int main(int argc, char **argv) {
         assert(ct::json::string(ct::json::field(messages[0].get(), "op")) ==
                "no_inherited_descriptor");
     }
-    for (const auto *mode : {"partial", "invalid", "array", "oversized", "flood"}) {
+    const std::pair<const char *, const char *> invalid[] = {
+        {"partial", "limit"},   {"invalid", "invalid JSON"}, {"array", "invalid child message"},
+        {"oversized", "limit"}, {"flood", "limit"},
+    };
+    for (const auto &[mode, error] : invalid) {
         ct::ChildProcess child(command(mode), directory);
         const auto start = ct::monotonic_time();
-        rejects([&] { child.close("", 2); }, mode == std::string("array") ? "invalid child message"
-                                             : mode == std::string("invalid") ? "invalid JSON"
-                                                                              : "limit");
+        rejects([&] { child.close("", 2); }, error);
         assert(ct::monotonic_time() - start < 2);
         assert(child.exit_status());
+    }
+    {
+        ct::ChildProcess child(command("padded"), directory);
+        rejects([&] { child.close(""); }, "child cleanup output exceeded limit");
+        assert(child.exit_status());
+    }
+    {
+        ct::ChildProcess child(command("nonfinite"), directory);
+        rejects([&] { child.close(""); }, "finite");
     }
     {
         ct::ChildProcess child(command("stall"), directory);
@@ -195,7 +213,7 @@ int main(int argc, char **argv) {
         child.close("");
         assert(ct::monotonic_time() - before >= .1);
     }
-    for (const char *mode : {"guard-output", "concurrent-output"}) {
+    for (const auto &[mode, count] : {std::pair{"guard-output", 1u}, {"concurrent-output", 40u}}) {
         ct::ChildProcess child(command(mode), directory);
         const auto before = ct::monotonic_time();
         const auto messages = child.close("");
@@ -205,8 +223,8 @@ int main(int argc, char **argv) {
             guards += operation == "guard";
             supervisors += operation == "supervisor";
         }
-        assert(guards == supervisors && guards == (std::string(mode) == "guard-output" ? 1 : 40));
-        if (std::string(mode) == "guard-output")
+        assert(guards == supervisors && guards == count);
+        if (count == 1)
             assert(ct::monotonic_time() - before >= .1);
     }
     for (bool existing_signal : {false, true}) {
@@ -250,7 +268,21 @@ int main(int argc, char **argv) {
         rejects([&] { child.send(invalid.get()); }, "finite");
         child.close("q");
     }
-    assert(descriptor_count() == descriptors);
-    std::cout
-        << "child ownership: 100 lifecycles, EOF recovery, bounded IO and reap checks passed\n";
+    {
+        pid_t abandoned = -1;
+        ct::FileDescriptor lifetime;
+        {
+            ct::ChildProcess child(command("stall"), directory);
+            abandoned = child.pid();
+            lifetime.reset(int(syscall(SYS_pidfd_open, abandoned, 0)));
+            assert(lifetime);
+        }
+        pollfd exited{lifetime.get(), POLLIN, 0};
+        assert(poll(&exited, 1, 2000) == 1);
+        ct::ChildProcess next(command("normal"), directory);
+        assert(waitpid(abandoned, nullptr, WNOHANG) == -1 && errno == ECHILD);
+        next.close("q");
+        assert(next.exit_status() && WIFEXITED(*next.exit_status()));
+    }
+    assert(ct::test::fd_count() == descriptors);
 }

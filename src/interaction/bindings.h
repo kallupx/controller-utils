@@ -37,54 +37,52 @@ struct BindingDefinition {
 };
 
 inline constexpr uint32_t SteamButton = 0x10000, QuickAccessButton = 0x10;
-inline constexpr std::array BindingDefinitions{
-    BindingDefinition{
-        "realign", "Realign", "Hold 1 second, then release.", Activation::Realign, {0x4040}},
-    BindingDefinition{
-        "restart", "Restart tracking", "Hold for 5 seconds.", Activation::Restart, {0x4040}},
-    BindingDefinition{"ui_control",
-                      "Toggle UI control",
-                      "Press to turn aiming and the pad cursor on or off.",
-                      Activation::Press,
-                      {0x80}},
-    BindingDefinition{"select",
-                      "Click",
-                      "Press to click. Hold to drag.",
-                      Activation::Level,
-                      {0x800000, 0x400000, 0x200}},
-    BindingDefinition{"secondary",
-                      "Right-click",
-                      "Press for a secondary click.",
-                      Activation::Level,
-                      {0x8000000, 0x4000000, 0x20}},
-    BindingDefinition{"back", "Back", "Press to go back in Steam.", Activation::Level, {2}},
-    BindingDefinition{"keyboard",
-                      "Open keyboard",
-                      "Press to open the focused window's keyboard.",
-                      Activation::Press,
-                      {SteamButton | 4}},
-    BindingDefinition{
-        "dashboard", "Steam dashboard", "Tap to open or close.", Activation::Tap, {SteamButton}},
-    BindingDefinition{"recenter",
-                      "Recenter SteamVR",
-                      "Hold 1 second, then release.",
-                      Activation::Hold,
-                      {SteamButton}},
-    BindingDefinition{"passthrough",
-                      "Passthrough",
-                      "Tap twice to toggle passthrough.",
-                      Activation::DoubleTap,
-                      {SteamButton}},
-    BindingDefinition{"screenshot",
-                      "Screenshot",
-                      "Press to take a screenshot.",
-                      Activation::Press,
-                      {SteamButton | 0x200}},
-    BindingDefinition{"camera_switch",
-                      "Passthrough camera",
-                      "Press to switch color and infrared views.",
-                      Activation::Press,
-                      {SteamButton | CameraSwitchButton}}};
+inline constexpr std::array<BindingDefinition, 12> BindingDefinitions{{
+    {"realign", "Realign", "Hold 1 second, then release.", Activation::Realign, {0x4040}},
+    {"restart", "Restart tracking", "Hold for 5 seconds.", Activation::Restart, {0x4040}},
+    {"ui_control",
+     "Toggle UI control",
+     "Press to turn aiming and the pad cursor on or off.",
+     Activation::Press,
+     {0x80}},
+    {"select",
+     "Click",
+     "Press to click. Hold to drag.",
+     Activation::Level,
+     {0x800000, 0x400000, 0x200}},
+    {"secondary",
+     "Right-click",
+     "Press for a secondary click.",
+     Activation::Level,
+     {0x8000000, 0x4000000, 0x20}},
+    {"back", "Back", "Press to go back in Steam.", Activation::Level, {2}},
+    {"keyboard",
+     "Open keyboard",
+     "Press to open the focused window's keyboard.",
+     Activation::Press,
+     {SteamButton | 4}},
+    {"dashboard", "Steam dashboard", "Tap to open or close.", Activation::Tap, {SteamButton}},
+    {"recenter",
+     "Recenter SteamVR",
+     "Hold 1 second, then release.",
+     Activation::Hold,
+     {SteamButton}},
+    {"passthrough",
+     "Passthrough",
+     "Tap twice to toggle passthrough.",
+     Activation::DoubleTap,
+     {SteamButton}},
+    {"screenshot",
+     "Screenshot",
+     "Press to take a screenshot.",
+     Activation::Press,
+     {SteamButton | 0x200}},
+    {"camera_switch",
+     "Passthrough camera",
+     "Press to switch color and infrared views.",
+     Activation::Press,
+     {SteamButton | CameraSwitchButton}},
+}};
 
 constexpr size_t binding_index(BindingAction action) {
     return static_cast<size_t>(action);
@@ -129,7 +127,6 @@ struct Bindings {
 bool valid_binding(BindingAction action, uint32_t buttons);
 std::optional<BindingAction> binding_action(std::string_view key);
 uint32_t binding_mask(json_object *value);
-std::string binding_summary(const BindingSlotsForAction &slots);
 
 struct BindingResult {
     BindingActions fired, held;
@@ -144,7 +141,21 @@ class BindingRouter {
         std::optional<double> since, tap, pulse;
         bool blocked = false, committed = false, second = false;
     };
-    std::array<std::array<Press, BindingSlots>, BindingCount> presses_{};
+    static constexpr size_t SlotCount = BindingCount * BindingSlots;
+    static_assert(SlotCount <= 64);
+    struct Candidate {
+        size_t action, slot;
+        uint32_t mask;
+        Activation mode;
+        uint64_t subsets = 0, suppressed = 0, long_holds = 0;
+        bool exact = false, limited_hold = false, wait_for_release = false;
+        bool supersets = false, double_tap = false, has_short_hold = false;
+        double release_limit = 0;
+    };
+    std::array<Press, SlotCount> presses_{};
+    std::array<Candidate, SlotCount> candidates_{};
+    size_t count_ = 0, active_count_ = 0;
+    void configure();
     Bindings bindings_;
     BindingActions eligible_;
     double last_sample_ = 0;

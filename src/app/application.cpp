@@ -1,6 +1,7 @@
 #include "application.h"
 #include "platform/linux/error.h"
 #include "platform/linux/resource.h"
+#include "tracking/math.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -10,27 +11,11 @@
 
 namespace ct {
 namespace {
-void put(json_object *value, const char *name, bool flag) {
-    json_object_object_add(value, name, json_object_new_boolean(flag));
-}
-void put(json_object *value, const char *name, const std::string &text) {
-    json_object_object_add(value, name, json_object_new_string(text.c_str()));
-}
-json::Value message(const char *op) {
-    json::Value value(json_object_new_object());
-    put(value.get(), "op", std::string(op));
-    return value;
-}
-void exact_fields(json_object *event, std::initializer_list<const char *> names,
-                  const char *error) {
-    if (json_object_object_length(event) != int(names.size()))
-        throw std::invalid_argument(error);
-    for (const auto name : names) {
-        json_object *field = nullptr;
-        if (!json_object_object_get_ex(event, name, &field))
-            throw std::invalid_argument(error);
-    }
-}
+template <class... Handler> struct Visit : Handler... {
+    using Handler::operator()...;
+};
+template <class... Handler> Visit(Handler...) -> Visit<Handler...>;
+
 std::string ui_text(std::string text, size_t limit) {
     std::replace(text.begin(), text.end(), ';', '.');
     for (size_t at = 0; (at = text.find("\xe2\x80\x94", at)) != std::string::npos;)
@@ -44,31 +29,10 @@ std::string ui_text(std::string text, size_t limit) {
     text.resize(end);
     return text;
 }
-json::Value controls_message(const ControllerInput &input, double offset) {
-    auto value = message("controls");
-    const auto &r = input.report;
-    json_object_object_add(value.get(), "time", json_object_new_double(input.received + offset));
-    json_object_object_add(value.get(), "buttons", json_object_new_int64(r.buttons));
-    json_object_object_add(value.get(), "triggers", json::value(r.triggers));
-    json_object_object_add(value.get(), "left_pad", json::value(r.left_pad));
-    json_object_object_add(value.get(), "right_pad", json::value(r.right_pad));
-    json_object_object_add(value.get(), "left_stick", json::value(r.left_stick));
-    json_object_object_add(value.get(), "right_stick", json::value(r.right_stick));
-    return value;
-}
-json::Value pose_message(const BodyPoseMessage &pose) {
-    auto value = message("native_pose");
-    json_object_object_add(value.get(), "time", json_object_new_double(pose.time));
-    json_object_object_add(value.get(), "position_time",
-                           json_object_new_double(pose.position_time));
-    json_object_object_add(value.get(), "position", json::value(pose.position));
-    json_object_object_add(value.get(), "orientation_time",
-                           json_object_new_double(pose.orientation_time));
-    json_object_object_add(value.get(), "orientation", json::value(pose.orientation));
-    return value;
-}
-bool shortcut_failure(const std::exception &error) {
-    return dynamic_cast<const std::runtime_error *>(&error) != nullptr;
+template <size_t N> std::array<float, N> floats(const std::array<double, N> &input) {
+    std::array<float, N> result;
+    std::copy(input.begin(), input.end(), result.begin());
+    return result;
 }
 } // namespace
 
@@ -93,7 +57,6 @@ Application::Application(ApplicationHost &host, const Settings &options, bool ba
       status_(options.tracking_enabled ? "Waiting for controller" : "Tracking off"),
       show_settings_(!background) {
     host_.autostart(options_.autostart);
-    host_.save(options_);
 }
 Application::~Application() {
     try {
@@ -102,8 +65,23 @@ Application::~Application() {
         std::cerr << "Controller Utils shutdown: " << error.what() << '\n';
     }
 }
-void Application::send_op(const char *op) {
-    host_.send(message(op));
+void Application::update_options(Settings next, bool slider, bool tracking) {
+    if (slider)
+        settings_save_at_ = monotonic_() + .4;
+    else {
+        host_.save(next);
+        settings_save_at_.reset();
+    }
+    options_ = std::move(next);
+    if (tracking && session_)
+        session_->update_options(options_);
+    last_status_ = 0;
+}
+void Application::flush_settings() {
+    if (settings_save_at_) {
+        host_.save(options_);
+        settings_save_at_.reset();
+    }
 }
 void Application::close_session() {
     auto closing = std::move(session_);
@@ -112,73 +90,81 @@ void Application::close_session() {
 }
 void Application::close() {
     running_ = false;
-    close_session();
+    try {
+        close_session();
+    } catch (...) {
+        flush_settings();
+        throw;
+    }
+    flush_settings();
 }
 
-bool Application::action(json_object *event) {
-    const auto name = json::string(json::field(event, "action"));
+bool Application::action(const std::string &name) {
+    using Flag = bool Settings::*;
+    constexpr std::pair<std::string_view, Flag> switches[]{
+        {"toggle", &Settings::tracking_enabled},
+        {"autostart", &Settings::autostart},
+        {"automatic_updates", &Settings::automatic_updates},
+        {"pinned", &Settings::pinned},
+        {"steam_shortcuts", &Settings::steam_shortcuts}};
+    for (const auto &[key, flag] : switches) {
+        if (key != name)
+            continue;
+        auto next = options_;
+        next.*flag = !(options_.*flag);
+        if (flag == &Settings::steam_shortcuts) {
+            const auto &toggle = options_.bindings[BindingAction::Toggle];
+            if (std::any_of(toggle.begin(), toggle.end(),
+                            [](auto mask) { return mask & SteamButton; })) {
+                problems_[Input] =
+                    "Choose a different pointer button before enabling Steam shortcuts.";
+                return false;
+            }
+            problems_[Input].reset();
+        }
+        if (flag == &Settings::autostart)
+            host_.autostart(next.autostart);
+        update_options(std::move(next), false, false);
+        if (flag == &Settings::tracking_enabled)
+            retry_ = 0;
+        return false;
+    }
     if (name == "quit")
         running_ = false;
-    else if (name == "toggle") {
-        options_.tracking_enabled = !options_.tracking_enabled;
-        host_.save(options_);
-        retry_ = 0;
-    } else if (name == "autostart") {
-        host_.autostart(!options_.autostart);
-        options_.autostart = !options_.autostart;
-        host_.save(options_);
-    } else if (name == "automatic_updates") {
-        options_.automatic_updates = !options_.automatic_updates;
-        host_.save(options_);
-    } else if (name == "check_updates" || name == "apply_update") {
+    else if (name == "check_updates" || name == "apply_update")
         host_.update(name == "apply_update");
-    } else if (name == "debug_logging" || name == "save_debug_log") {
+    else if (name == "debug_logging" || name == "save_debug_log")
         host_.debug_action(name == "save_debug_log");
-    } else if (name == "input_toggle")
-        send_op("input_toggle");
-    else if (name == "pinned") {
-        options_.pinned = !options_.pinned;
-        host_.save(options_);
-    } else if (name == "steam_shortcuts") {
-        const auto values = options_.effective_bindings();
-        const auto &toggle = values[BindingAction::Toggle];
-        if (std::any_of(toggle.begin(), toggle.end(),
-                        [](uint32_t buttons) { return buttons & SteamButton; }))
-            input_status_ =
-                std::string("Choose a different pointer button before enabling Steam shortcuts.");
-        else {
-            input_status_.reset();
-            options_.steam_shortcuts = !options_.steam_shortcuts;
-        }
-        host_.save(options_);
-    } else if (name == "recenter" && session_) {
+    else if (name == "input_toggle")
+        host_.send(ui::Operation::InputToggle);
+    else if (name == "recenter" && session_) {
         session_->recenter();
-        send_op("hide");
+        host_.send(ui::Operation::Hide);
     } else if (name == "acquire" && options_.tracking_enabled) {
-        send_op("hide");
+        host_.send(ui::Operation::Hide);
         return true;
     } else if (name == "brightness_down" || name == "brightness_up" || name == "smoothing_down" ||
                name == "smoothing_up") {
         const bool brightness = name.rfind("brightness", 0) == 0;
-        auto &value = brightness ? options_.brightness : options_.smoothing_ms;
-        value = std::clamp(value + (name.find("_up") != std::string::npos ? 10 : -10), 0,
-                           brightness ? 100 : 150);
-        host_.save(options_);
-        if (session_)
-            session_->update_options(options_);
+        auto next = options_;
+        auto &value = brightness ? next.brightness : next.smoothing_ms;
+        const int adjusted = std::clamp(value + (name.find("_up") != name.npos ? 10 : -10), 0,
+                                        brightness ? 100 : 150);
+        if (value != adjusted) {
+            value = adjusted;
+            update_options(std::move(next));
+        }
     }
     return false;
 }
 
 void Application::save_bindings(const Bindings &values) {
-    auto next = options_;
-    next.set_bindings(values);
-    host_.save(next);
-    options_ = next;
-    if (session_)
-        session_->update_options(options_);
+    if (values != options_.bindings) {
+        auto next = options_;
+        next.bindings = values;
+        update_options(std::move(next));
+    }
     bindings_.reset();
-    last_status_ = 0;
 }
 
 void Application::apply_binding(uint32_t buttons) {
@@ -186,7 +172,7 @@ void Application::apply_binding(uint32_t buttons) {
         binding_message_ = "Reserved button. Choose a different binding.";
         return;
     }
-    auto values = options_.effective_bindings();
+    auto values = options_.bindings;
     if (const auto conflict = values.conflict(capture_action_, capture_slot_, buttons)) {
         binding_message_ = std::string("Already bound to ") +
                            BindingDefinitions[binding_index(*conflict)].label + ".";
@@ -197,15 +183,10 @@ void Application::apply_binding(uint32_t buttons) {
     binding_message_.clear();
 }
 
-void Application::edit_binding(json_object *event) {
-    const auto kind = json::string(json::field(event, "kind"));
-    if (kind == "activation")
-        exact_fields(event, {"op", "kind", "action", "slot", "mode"},
-                     "Invalid binding activation.");
-    else
-        exact_fields(event, {"op", "kind", "action", "slot"}, "Invalid binding edit.");
-    const auto action = binding_action(json::string(json::field(event, "action")));
-    const auto slot = json::integer(json::field(event, "slot"));
+void Application::edit_binding(const ui::BindingEdit &edit) {
+    const auto &[kind, action, slot, mode] = edit;
+    if ((kind == "activation") != mode.has_value())
+        throw std::invalid_argument("Invalid binding activation.");
     capture_.reset();
     binding_message_.clear();
     last_status_ = 0;
@@ -215,19 +196,18 @@ void Application::edit_binding(json_object *event) {
         save_bindings({});
         return;
     }
-    if (!action || slot < 0 || slot >= int64_t(BindingSlots))
+    if (!action || binding_index(*action) >= BindingCount || slot >= BindingSlots)
         throw std::invalid_argument("Invalid binding edit.");
     capture_action_ = *action;
-    capture_slot_ = size_t(slot);
+    capture_slot_ = slot;
     if (kind == "capture") {
         capture_.emplace(monotonic_());
         bindings_.reset();
     } else if (kind == "clear") {
         apply_binding(0);
     } else if (kind == "activation") {
-        const auto mode = binding_mode(json::string(json::field(event, "mode")));
-        auto values = options_.effective_bindings();
-        if (!mode || !values.set_mode(*action, capture_slot_, *mode))
+        auto values = options_.bindings;
+        if (!mode || *mode > BindingMode::Hold || !values.set_mode(*action, capture_slot_, *mode))
             throw std::invalid_argument("Invalid binding activation.");
         if (const auto conflict =
                 values.conflict(*action, capture_slot_, values[*action][capture_slot_])) {
@@ -236,10 +216,10 @@ void Application::edit_binding(json_object *event) {
                                " with this activation.";
             return;
         }
-        if (values != options_.effective_bindings())
+        if (values != options_.bindings)
             save_bindings(values);
     } else if (kind == "reset") {
-        auto values = options_.effective_bindings();
+        auto values = options_.bindings;
         values.reset_action(*action);
         for (size_t i = 0; i < BindingSlots; ++i)
             if (const auto conflict = values.conflict(*action, i, values[*action][i])) {
@@ -266,6 +246,46 @@ uint32_t Application::input_buttons(const ControllerReport &report) {
     return report.buttons | pressed;
 }
 
+void Application::dispatch(const ui::Event &event, bool in_dashboard, bool &restart) {
+    const auto set = [&](auto field, auto value, bool slider) {
+        if (options_.*field != value) {
+            auto next = options_;
+            next.*field = value;
+            update_options(std::move(next), slider, slider);
+        }
+    };
+    std::visit(
+        Visit{[&](ui::KeyboardState state) {
+                  keyboard_.observe(
+                      {state.time, state.visible, state.gaze_valid, state.gaze_on_keyboard},
+                      raw_());
+              },
+              [&](ui::PointerEnabled pointer) { ui_enabled_ = pointer.enabled && in_dashboard; },
+              [&](ui::PointerAngle angle) {
+                  if (!valid_pointer_angle(angle.degrees))
+                      throw std::invalid_argument("invalid pointer angle");
+                  set(&Settings::pointer_angle_deg, angle.degrees, true);
+              },
+              [&](ui::TrackpadSensitivity sensitivity) {
+                  if (!valid_trackpad_sensitivity(sensitivity.percent))
+                      throw std::invalid_argument("invalid trackpad sensitivity");
+                  set(&Settings::trackpad_sensitivity_percent, sensitivity.percent, true);
+              },
+              [&](ui::PopupChanged popup) {
+                  if (size_t(popup.settings.size) >= ui::popup_size_labels.size() ||
+                      size_t(popup.settings.position) >= ui::popup_position_labels.size())
+                      throw std::invalid_argument("invalid tracking popup settings");
+                  set(&Settings::popup, popup.settings, false);
+              },
+              [&](const ui::OriginChanged &origin) {
+                  if (session_)
+                      validate_pose(origin.transform);
+              },
+              [&](const ui::Action &request) { restart |= action(request.name); },
+              [&](ui::Quit) { running_ = false; }, [](const ui::BindingEdit &) {}},
+        event);
+}
+
 void Application::step(bool awake, bool connected, const std::vector<ControllerInput> &reports) {
     if (!running_)
         return;
@@ -273,30 +293,26 @@ void Application::step(bool awake, bool connected, const std::vector<ControllerI
         throw std::invalid_argument("controller report batch exceeded limit");
     if (connected != was_connected_) {
         latest_input_.reset();
-        tracking_problem_.reset();
+        problems_[Tracking].reset();
         retry_ = last_status_ = 0;
         was_connected_ = connected;
     }
     const auto sample = reports.empty() ? std::optional<ControllerInput>() : reports.back();
     const bool in_dashboard = awake && host_.dashboard_input();
     const bool local_input = awake && connected && (in_dashboard || host_.local_input());
-    auto events = host_.events();
+    host_.events(events_);
     // A close/focus loss or a click starting capture takes precedence over this report batch.
-    for (auto &event : events) {
-        const auto op = json::find(event.get(), "op");
-        if (op && json::string(op) == "binding_edit") {
-            if (in_dashboard)
-                edit_binding(event.get());
-            event.reset();
-        }
-    }
+    for (const auto &event : events_)
+        if (in_dashboard)
+            if (const auto edit = std::get_if<ui::BindingEdit>(&event))
+                edit_binding(*edit);
     if ((!in_dashboard || !connected) && capture_) {
         capture_.reset();
         bindings_.reset();
         last_status_ = 0;
     }
     if (!in_dashboard && ui_enabled_) {
-        send_op("input_off");
+        host_.send(ui::Operation::InputOff);
         ui_enabled_ = false;
     }
     if (!local_input)
@@ -305,7 +321,7 @@ void Application::step(bool awake, bool connected, const std::vector<ControllerI
         bindings_.reset();
         previous_local_input_ = local_input;
     }
-    auto values = options_.effective_bindings();
+    auto values = options_.bindings;
     if (!in_dashboard) {
         // Only the reserved Steam chords run outside the local dashboard. A flat
         // Remote Play session can own input even when SteamVR has no scene PID.
@@ -318,6 +334,10 @@ void Application::step(bool awake, bool connected, const std::vector<ControllerI
     const bool reserved_toggle =
         std::any_of(values[BindingAction::Toggle].begin(), values[BindingAction::Toggle].end(),
                     [](uint32_t mask) { return mask & SteamButton; });
+    const auto report_problem = [&](Problem slot, std::string error) {
+        problems_[slot] = std::move(error);
+        host_.log(*problems_[slot]);
+    };
     const bool system_requested =
         local_input && !reserved_toggle &&
         (values.uses(SteamButton) || values[BindingAction::Dashboard] != BindingSlotsForAction{});
@@ -325,14 +345,12 @@ void Application::step(bool awake, bool connected, const std::vector<ControllerI
     try {
         allow = host_.system_input(system_requested);
         if (allow || !system_requested)
-            system_status_.reset();
-    } catch (const std::exception &error) {
-        if (!shortcut_failure(error))
-            throw;
+            problems_[System].reset();
+    } catch (const std::runtime_error &error) {
         const auto message = "Steam shortcuts unavailable: " + std::string(error.what());
-        if (system_status_ != message)
+        if (problems_[System] != message)
             host_.log(message);
-        system_status_ = message;
+        problems_[System] = message;
     }
     const bool camera_available = !options_.tracking_enabled || (session_ && session_->acquired());
     BindingActions eligible;
@@ -351,7 +369,7 @@ void Application::step(bool awake, bool connected, const std::vector<ControllerI
         enable(action, allow && options_.steam_shortcuts &&
                            (action != BindingAction::Camera || camera_available));
 
-    routed_ = {};
+    BindingResult routed;
     BindingActions fired;
     const auto read = [&](std::optional<uint32_t> buttons, double time, bool fresh) {
         if (capture_) {
@@ -362,14 +380,14 @@ void Application::step(bool awake, bool connected, const std::vector<ControllerI
                     binding_message_ = "No buttons captured.";
                 capture_.reset();
                 bindings_.reset();
-                bindings_.update(options_.effective_bindings(), eligible, latest_buttons_, time,
+                bindings_.update(options_.bindings, eligible, latest_buttons_, time,
                                  local_input && fresh);
                 last_status_ = 0;
             }
             return;
         }
-        routed_ = bindings_.update(values, eligible, latest_buttons_, time, local_input && fresh);
-        fired |= routed_.fired;
+        routed = bindings_.update(values, eligible, latest_buttons_, time, local_input && fresh);
+        fired |= routed.fired;
     };
     const bool began_in_capture = bool(capture_);
     for (const auto &report : reports) {
@@ -385,133 +403,63 @@ void Application::step(bool awake, bool connected, const std::vector<ControllerI
     }
     const auto fired_action = [&](BindingAction action) { return fired[binding_index(action)]; };
     if (fired_action(BindingAction::Toggle))
-        send_op("input_toggle");
+        host_.send(ui::Operation::InputToggle);
     if (sample) {
         latest_input_ = sample;
-        host_.send(controls_message(*sample, raw_() - monotonic_()));
+        const auto &r = sample->report;
+        host_.send(ui::Controls{sample->received + (raw_() - monotonic_()), r.buttons,
+                                floats(r.triggers), floats(r.left_stick), floats(r.right_stick),
+                                floats(r.left_pad), floats(r.right_pad)});
     }
     const bool camera_requested = fired_action(BindingAction::Camera);
     for (auto action : {BindingAction::Dashboard, BindingAction::Keyboard, BindingAction::Recenter,
                         BindingAction::Passthrough, BindingAction::Screenshot}) {
         if (!fired_action(action))
             continue;
-        const bool keyboard = action == BindingAction::Keyboard;
-        auto &feature_status = keyboard ? keyboard_status_ : shortcut_status_;
+        const auto feature = action == BindingAction::Keyboard ? Keyboard : Shortcut;
         try {
-            if (keyboard)
+            if (feature == Keyboard)
                 host_.request_keyboard();
             else
                 host_.shortcut(BindingDefinitions[binding_index(action)].key);
-            feature_status.reset();
-        } catch (const std::exception &error) {
-            if (!shortcut_failure(error))
-                throw;
-            feature_status = error.what();
-            host_.log(*feature_status);
+            problems_[feature].reset();
+        } catch (const std::runtime_error &error) {
+            report_problem(feature, error.what());
         }
     }
-    if (!shortcut_animation_error_) {
+    if (!problems_[Animation]) {
         try {
-            host_.shortcut_progress(routed_.recenter);
-        } catch (const std::exception &error) {
-            if (!shortcut_failure(error))
-                throw;
-            shortcut_animation_error_ = true;
-            animation_status_ = "Shortcut animation unavailable: " + std::string(error.what());
-            host_.log(*animation_status_);
+            host_.shortcut_progress(routed.recenter);
+        } catch (const std::runtime_error &error) {
+            report_problem(Animation,
+                           "Shortcut animation unavailable: " + std::string(error.what()));
         }
     }
-    if (auto error = host_.keyboard_error()) {
-        keyboard_status_ = *error;
-        host_.log(*error);
-    }
+    if (auto error = host_.keyboard_error())
+        report_problem(Keyboard, std::move(*error));
     if (show_settings_) {
-        send_op("show_settings");
+        host_.send(ui::Operation::ShowSettings);
         show_settings_ = false;
     }
     const bool restart_shortcut = fired_action(BindingAction::Restart);
     bool restart = false;
-    for (auto &event : events) {
-        if (!event)
-            continue;
-        const auto op = json::find(event.get(), "op");
-        if (!op)
-            continue;
-        const auto name = json::string(op);
-        if (name == "keyboard_state") {
-            exact_fields(event.get(), {"op", "time", "visible", "gaze_valid", "gaze_on_keyboard"},
-                         "Invalid native keyboard observation.");
-            keyboard_.observe({json::number(json::field(event.get(), "time")),
-                               json::boolean(json::field(event.get(), "visible")),
-                               json::boolean(json::field(event.get(), "gaze_valid")),
-                               json::boolean(json::field(event.get(), "gaze_on_keyboard"))},
-                              raw_());
-        } else if (name == "pointer_enabled") {
-            exact_fields(event.get(), {"op", "enabled"}, "invalid pointer activation event");
-            ui_enabled_ = json::boolean(json::field(event.get(), "enabled")) && in_dashboard;
-        } else if (name == "pointer_angle") {
-            exact_fields(event.get(), {"op", "degrees"}, "invalid pointer angle event");
-            const auto degrees = json::integer(json::field(event.get(), "degrees"));
-            if (!valid_pointer_angle(degrees))
-                throw std::invalid_argument("invalid pointer angle");
-            if (degrees != options_.pointer_angle_deg) {
-                auto next = options_;
-                next.pointer_angle_deg = int(degrees);
-                host_.save(next);
-                options_ = next;
-                if (session_)
-                    session_->update_options(options_);
-                last_status_ = 0;
-            }
-        } else if (name == "trackpad_sensitivity") {
-            exact_fields(event.get(), {"op", "percent"}, "invalid trackpad sensitivity event");
-            const auto percent = json::integer(json::field(event.get(), "percent"));
-            if (!valid_trackpad_sensitivity(percent))
-                throw std::invalid_argument("invalid trackpad sensitivity");
-            if (percent != options_.trackpad_sensitivity_percent) {
-                auto next = options_;
-                next.trackpad_sensitivity_percent = int(percent);
-                host_.save(next);
-                options_ = next;
-                if (session_)
-                    session_->update_options(options_);
-                last_status_ = 0;
-            }
-        } else if (name == "popup_settings") {
-            exact_fields(event.get(), {"op", "popup_size", "popup_position"},
-                         "invalid tracking popup settings event");
-            const auto popup = ui::PopupSettings::from_json(event.get());
-            if (popup != options_.popup) {
-                auto next = options_;
-                next.popup = popup;
-                host_.save(next);
-                options_ = next;
-                last_status_ = 0;
-            }
-        } else if (name == "origin_changed") {
-            if (session_)
-                session_->rebase(json::numbers<12>(json::field(event.get(), "transform")));
-        } else if (name == "action")
-            restart = action(event.get()) || restart;
-    }
+    for (const auto &event : events_)
+        dispatch(event, in_dashboard, restart);
     if (!running_)
         return;
     const bool camera_ready = allow && options_.steam_shortcuts &&
                               (!options_.tracking_enabled ||
                                (!restart && !restart_shortcut && session_ && session_->acquired()));
     if (!options_.steam_shortcuts || !connected)
-        camera_status_.reset();
-    if (auto error = host_.camera_switch_error(camera_ready)) {
-        camera_status_ = *error;
-        host_.log(*error);
-    }
+        problems_[Camera].reset();
+    if (auto error = host_.camera_switch_error(camera_ready))
+        report_problem(Camera, std::move(*error));
     if (camera_requested && camera_ready) {
         try {
             host_.shortcut("camera_switch");
-            camera_status_.reset();
+            problems_[Camera].reset();
         } catch (const std::runtime_error &error) {
-            camera_status_ = error.what();
-            host_.log(*camera_status_);
+            report_problem(Camera, error.what());
         }
     }
     try {
@@ -520,11 +468,11 @@ void Application::step(bool awake, bool connected, const std::vector<ControllerI
         if (session_ && (!options_.tracking_enabled || !awake || !connected)) {
             if (options_.tracking_enabled && !restart)
                 tracking_resume_ = session_->checkpoint();
-            send_op("hide");
-            send_op("input_off");
+            host_.send(ui::Operation::Hide);
+            host_.send(ui::Operation::InputOff);
             ui_enabled_ = false;
             close_session();
-            tracking_problem_.reset();
+            problems_[Tracking].reset();
         }
         if (restart) {
             retry_ = 0;
@@ -550,15 +498,15 @@ void Application::step(bool awake, bool connected, const std::vector<ControllerI
                                                  ui_enabled_ && !capture_,
                                              monotonic_(), raw_());
         if (session_) {
-            routed_.fired = restart ? BindingActions{} : fired;
-            session_->binding_input(routed_);
+            routed.fired = restart ? BindingActions{} : fired;
+            session_->binding_input(routed);
             session_->controls(latest_input_, local_input && ui_enabled_ && !typing, typing);
             auto pose = session_->step(reports);
-            tracking_problem_.reset();
+            problems_[Tracking].reset();
             if (pose)
-                host_.send(pose_message(*pose));
-            if (auto presentation = session_->presentation())
-                host_.send(std::move(presentation));
+                host_.send(ui::body_pose(*pose));
+            if (auto feedback = session_->presentation())
+                host_.send(std::move(*feedback));
             status_ = session_->status;
         }
     } catch (const std::exception &error) {
@@ -567,8 +515,8 @@ void Application::step(bool awake, bool connected, const std::vector<ControllerI
         bool reconnect = dynamic_cast<const CameraDisconnected *>(&error) != nullptr;
         if (session_ && options_.tracking_enabled && !restart)
             tracking_resume_ = session_->checkpoint();
-        send_op("hide");
-        send_op("input_off");
+        host_.send(ui::Operation::Hide);
+        host_.send(ui::Operation::InputOff);
         ui_enabled_ = false;
         keyboard_.update(std::nullopt, false, monotonic_(), raw_());
         try {
@@ -577,25 +525,27 @@ void Application::step(bool awake, bool connected, const std::vector<ControllerI
             status_ += " Cleanup: " + std::string(cleanup.what());
             reconnect = false;
         }
-        tracking_problem_ = reconnect ? std::nullopt : std::optional(status_);
+        problems_[Tracking] = reconnect ? std::nullopt : std::optional(status_);
         retry_ = reconnect ? 0 : monotonic_() + (asleep ? .5 : retryable(error) ? 5 : 15);
         host_.log(status_);
     }
     if (keyboard_.typing != last_keyboard_typing_) {
-        auto event = message("keyboard_typing");
-        put(event.get(), "active", keyboard_.typing);
-        host_.send(std::move(event));
+        host_.send(ui::KeyboardTyping{keyboard_.typing});
         last_keyboard_typing_ = keyboard_.typing;
     }
     const auto now = monotonic_();
-    if (keyboard_.observation && keyboard_.observation->visible && now - last_keyboard_log_ >= 1) {
-        auto record = message("keyboard_health");
-        put(record.get(), "typing", keyboard_.typing);
+    if (settings_save_at_ && now >= *settings_save_at_)
+        flush_settings();
+    if (host_.debug_recording() && keyboard_.observation && keyboard_.observation->visible &&
+        now - last_keyboard_log_ >= 1) {
+        json::Value record(json_object_new_object());
         const auto &observation = *keyboard_.observation;
-        json_object_object_add(record.get(), "time", json_object_new_double(observation.time));
-        put(record.get(), "visible", observation.visible);
-        put(record.get(), "gaze_valid", observation.gaze_valid);
-        put(record.get(), "gaze_on_keyboard", observation.gaze_on_keyboard);
+        json::set(record.get(), "op", "keyboard_health");
+        json::set(record.get(), "typing", keyboard_.typing);
+        json::set(record.get(), "time", observation.time);
+        json::set(record.get(), "visible", observation.visible);
+        json::set(record.get(), "gaze_valid", observation.gaze_valid);
+        json::set(record.get(), "gaze_on_keyboard", observation.gaze_on_keyboard);
         host_.log(json::encode(record.get()));
         last_keyboard_log_ = now;
     }
@@ -604,49 +554,50 @@ void Application::step(bool awake, bool connected, const std::vector<ControllerI
                           status_);
         if (!session_) {
             if (options_.tracking_enabled && connected && awake && now < retry_)
-                host_.send(tracking_feedback(raw_(), "error",
-                                             "Tracking paused. Keep the gamepad connected. "
-                                             "Controller Utils shows the error and retry status."));
-            else {
-                auto feedback = message("tracking_feedback");
-                put(feedback.get(), "active", false);
-                host_.send(std::move(feedback));
-            }
+                host_.send(ui::Feedback{true, "error",
+                                        "Tracking paused. Keep the gamepad connected. "
+                                        "Controller Utils shows the error and retry status.",
+                                        raw_()});
+            else
+                host_.send(ui::Feedback{});
         }
-        auto value = options_.to_json();
-        put(value.get(), "op", std::string("status"));
-        const std::array<const std::optional<std::string> *, 7> problems{
-            &tracking_problem_, &input_status_,     &shortcut_status_, &camera_status_,
-            &system_status_,    &animation_status_, &keyboard_status_};
-        const auto count = std::count_if(problems.begin(), problems.end(),
-                                         [](const auto *problem) { return bool(*problem); });
-        std::string display = tracking_problem_.value_or(status_);
-        if (count) {
-            display.clear();
-            for (const auto *problem : problems) {
-                if (!*problem)
-                    continue;
-                if (!display.empty())
-                    display += " | ";
-                display += ui_text(**problem, count > 1 ? 37 : 240);
-            }
+        const auto count = std::count_if(problems_.begin(), problems_.end(),
+                                         [](const auto &problem) { return bool(problem); });
+        std::string display;
+        for (const auto &problem : problems_) {
+            if (!problem)
+                continue;
+            if (!display.empty())
+                display += " | ";
+            display += ui_text(*problem, count > 1 ? 37 : 240);
         }
-        put(value.get(), "message", ui_text(display, 240));
-        put(value.get(), "enabled", options_.tracking_enabled);
-        put(value.get(), "gamepad_connected", connected);
         const auto *input = session_ ? &session_->input_state() : nullptr;
-        put(value.get(), "status_attention",
-            count || (input && (input->error ||
-                                (keyboard_.typing && input->keyboard_health == "recovering"))));
-        put(value.get(), "binding_capture", bool(capture_));
-        put(value.get(), "pointer_label",
-            ui_text(binding_summary(options_.effective_bindings()[BindingAction::Toggle]), 120));
-        if (!binding_message_.empty())
-            put(value.get(), "binding_message", binding_message_);
-        if (auto update = host_.update_info(options_.automatic_updates, !awake))
-            json_object_object_add(value.get(), "update", update.release());
-        host_.send(std::move(value));
-        host_.send(host_.app_info());
+        ui::Status status{
+            ui_text(count ? std::move(display) : status_, 240),
+            options_.tracking_enabled,
+            bool(capture_),
+            options_.steam_shortcuts,
+            options_.autostart,
+            options_.pinned,
+            options_.smoothing_ms,
+            options_.pointer_angle_deg,
+            options_.trackpad_sensitivity_percent,
+            connected,
+            bool(count || (input && (input->error || (keyboard_.typing &&
+                                                      input->keyboard_health == "recovering")))),
+            host_.update_info(options_.automatic_updates, !awake),
+            options_.popup,
+            options_.bindings,
+            binding_message_};
+        if (!last_ui_status_ || !(status == *last_ui_status_)) {
+            last_ui_status_ = status;
+            host_.send(std::make_unique<ui::Status>(std::move(status)));
+        }
+        auto info = host_.app_info();
+        if (!last_app_info_ || !(info == *last_app_info_)) {
+            last_app_info_ = info;
+            host_.send(std::move(info));
+        }
         last_status_ = now;
     }
 }

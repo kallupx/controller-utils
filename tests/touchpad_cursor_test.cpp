@@ -1,8 +1,8 @@
-#include "fake_openvr_overlay.h"
+#include "test_harness.h"
+#include "fake_openvr.h"
 #include "steamvr/touchpad_cursor.h"
 #include <cassert>
 #include <cmath>
-#include <iostream>
 
 using namespace vr;
 namespace {
@@ -41,13 +41,7 @@ struct Overlay final : ct_test::Overlay {
     }
 };
 } // namespace
-int main(int argc, char **argv) {
-    if (argc == 2 && std::string(argv[1]) == "--guard-cursor-width") {
-        std::string line;
-        while (std::getline(std::cin, line)) {
-        }
-        return 0;
-    }
+TEST(touchpad_cursor, tracks_and_restores_width) {
     Overlay overlay;
     ct::TouchpadCursor cursor;
     const auto head = ct::rigid_pose({1, 0, 0, 0}, {});

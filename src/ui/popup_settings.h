@@ -11,8 +11,11 @@ struct PopupSettings {
     PopupSize size = PopupSize::Minimal;
     PopupPosition position = PopupPosition::Right;
 
+    bool operator==(const PopupSettings &other) const {
+        return size == other.size && position == other.position;
+    }
     bool operator!=(const PopupSettings &other) const {
-        return size != other.size || position != other.position;
+        return !(*this == other);
     }
     static PopupSettings from_json(json_object *object) {
         PopupSettings result;
@@ -31,8 +34,8 @@ struct PopupSettings {
         return result;
     }
     void write(json_object *object) const {
-        json_object_object_add(object, "popup_size", json_object_new_int(int(size)));
-        json_object_object_add(object, "popup_position", json_object_new_int(int(position)));
+        json::set(object, "popup_size", int(size));
+        json::set(object, "popup_position", int(position));
     }
 };
 } // namespace ct::ui

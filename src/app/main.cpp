@@ -6,18 +6,26 @@
 #include <thread>
 #include <sys/stat.h>
 
+namespace {
+std::filesystem::path home_directory() {
+    const char *home = std::getenv("HOME");
+    if (!home || home[0] != '/')
+        throw std::runtime_error("Cannot locate the application home directory");
+    return std::filesystem::canonical(home);
+}
+} // namespace
+
 int main(int argc, char **argv) {
-    if (argc == 2 && std::string(argv[1]) == "--camera-switch-worker")
+    const std::string_view arg = argc == 2 ? argv[1] : "";
+    if (arg == "--camera-switch-worker")
         return ct::camera_switch_worker();
     std::filesystem::path data;
     try {
-        if (argc == 2 && std::string(argv[1]) == "--guard-cursor-width")
+        if (arg == "--guard-cursor-width")
             return ct::guard_cursor_width();
-        const bool registration = argc == 2 && (std::string(argv[1]) == "--register" ||
-                                                std::string(argv[1]) == "--unregister" ||
-                                                std::string(argv[1]) == "--prepare-registration");
-        if (argc > 2 || (argc == 2 && std::string(argv[1]) != "--show" &&
-                         std::string(argv[1]) != "--background" && !registration))
+        const bool registration =
+            arg == "--register" || arg == "--unregister" || arg == "--prepare-registration";
+        if (argc > 2 || (argc == 2 && arg != "--show" && arg != "--background" && !registration))
             throw std::invalid_argument(
                 "usage: controller-utils "
                 "[--show|--background|--register|--unregister|--prepare-registration]");
@@ -30,29 +38,26 @@ int main(int argc, char **argv) {
         if (registration) {
             if (!lock.primary())
                 throw std::runtime_error("Close Controller Utils before changing registration");
-            const char *home = std::getenv("HOME");
-            if (!home || home[0] != '/')
-                throw std::runtime_error("Cannot locate the application home directory");
-            if (std::string(argv[1]) == "--prepare-registration") {
-                ct::ApplicationRegistration::prepare(root, std::filesystem::canonical(home));
+            const auto home = home_directory();
+            if (arg == "--prepare-registration") {
+                ct::ApplicationRegistration::prepare(root, home);
                 return 0;
             }
             ct::Runtime runtime;
             ct::ApplicationRegistration app(*static_cast<vr::IVRApplications *>(
                 runtime.interface(vr::IVRApplications_Version)));
-            if (std::string(argv[1]) == "--register")
-                app.install(root, std::filesystem::canonical(home),
-                            ct::load_settings(data / "settings.json").autostart);
+            if (arg == "--register")
+                app.install(root, home, ct::load_settings(data / "settings.json").autostart);
             else
-                app.remove(root, std::filesystem::canonical(home));
+                app.remove(root, home);
             ct::json::Value result(json_object_new_object());
-            json_object_object_add(result.get(), "operation", json_object_new_string(argv[1]));
-            json_object_object_add(result.get(), "success", json_object_new_boolean(true));
+            ct::json::set(result.get(), "operation", arg);
+            ct::json::set(result.get(), "success", true);
             std::cout << ct::json::encode(result.get()) << '\n';
             return 0;
         }
         if (!lock.primary()) {
-            if (argc != 2 || std::string(argv[1]) != "--background")
+            if (arg != "--background")
                 if (!lock.show_running(executable))
                     throw std::runtime_error("Controller Utils is already starting");
             return 0;
@@ -63,12 +68,8 @@ int main(int argc, char **argv) {
             auto &api =
                 *static_cast<vr::IVRApplications *>(runtime.interface(vr::IVRApplications_Version));
             if (!api.IsApplicationInstalled(ct::ApplicationKey)) {
-                const char *home = std::getenv("HOME");
-                if (!home || home[0] != '/')
-                    throw std::runtime_error("Cannot locate the application home directory");
                 ct::ApplicationRegistration(api).install(
-                    root, std::filesystem::canonical(home),
-                    ct::load_settings(data / "settings.json").autostart);
+                    root, home_directory(), ct::load_settings(data / "settings.json").autostart);
             }
         }
         ct::ControllerReader reader;
@@ -78,8 +79,7 @@ int main(int argc, char **argv) {
         std::exception_ptr control_failure, render_failure;
         std::thread control([&] {
             try {
-                ct::run_application(host, runtime, reader, signals, data,
-                                    argc == 2 && std::string(argv[1]) == "--background");
+                ct::run_application(host, runtime, reader, signals, data, arg == "--background");
             } catch (...) {
                 control_failure = std::current_exception();
             }

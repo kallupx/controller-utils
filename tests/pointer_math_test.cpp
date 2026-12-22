@@ -1,9 +1,9 @@
+#include "test_harness.h"
 #include "interaction/pointer_math.h"
 #include <cassert>
-#include <iostream>
 #include <limits>
 
-int main() {
+TEST(pointer_math, behavior) {
     const auto near = [](float a, float b) { return std::abs(a - b) < 1e-5f; };
     bool invalid = false;
 
@@ -67,6 +67,4 @@ int main() {
             assert(delta == still);
     }
     assert(bounded_motion > .09f && bounded_motion < .1f);
-
-    std::cout << "pointer math: quiet touchpad passed\n";
 }

@@ -4,12 +4,8 @@
 #include <array>
 #include <functional>
 #include <optional>
-#include <string>
 
 namespace ct {
-namespace steamvr {
-class Module;
-}
 bool validate_progress_table(const steamvr::Module &module, const uintptr_t *table,
                              size_t target_size, const char *target_signature);
 enum class ShortcutAction { Recenter, Passthrough, Screenshot };

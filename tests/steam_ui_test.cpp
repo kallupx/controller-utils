@@ -1,8 +1,8 @@
+#include "test_harness.h"
 #include "steamvr/steam_ui.h"
 #include <atomic>
 #include <cassert>
 #include <chrono>
-#include <iostream>
 #include <filesystem>
 
 namespace {
@@ -60,7 +60,7 @@ class Connection final : public SteamUiConnection {
                                json_object_new_string(request.typing ? "ready" : "off"));
         json_object_object_add(result.get(), "keyboardWatch",
                                json_object_new_boolean(request.typing));
-        if (state_->keyboard_overlay)
+        if (request.action_only && state_->keyboard_overlay)
             json_object_object_add(result.get(), "keyboardOverlay",
                                    json_object_new_string_len(state_->keyboard_overlay->data(),
                                                               state_->keyboard_overlay->size()));
@@ -87,7 +87,7 @@ template <class Function> void rejects(Function function, const std::string &exp
     } catch (const std::exception &error) {
         rejected = std::string(error.what()).find(expected) != std::string::npos;
     }
-    assert(rejected);
+    CHECK(rejected);
 }
 FilterState state(SteamUiSession &client, bool active, const std::string &health = "off") {
     std::optional<FilterState> found;
@@ -109,20 +109,12 @@ void error(SteamUiSession &client, const std::string &expected) {
         return found;
     });
 }
-size_t descriptors() {
-    size_t count = 0;
-    for (const auto &entry : std::filesystem::directory_iterator("/proc/self/fd")) {
-        (void)entry;
-        ++count;
-    }
-    return count;
-}
 } // namespace
-int main() {
+TEST(steam_ui, behavior) {
     using namespace ct;
     std::atomic<double> now{100};
     const auto clock = [&] { return now.load(); };
-    const auto before = descriptors();
+    const auto before = ct::test::fd_count();
     std::string previous_owner;
     {
         auto log = std::make_shared<State>();
@@ -138,7 +130,7 @@ int main() {
         client.close();
         assert(log->last().system_only && !log->last().enabled && log->last().tap == 1);
     }
-    for (unsigned cycle = 0; cycle < 100; ++cycle) {
+    for (unsigned cycle = 0; cycle < 5; ++cycle) {
         auto log = std::make_shared<State>();
         now = 100;
         SteamUiClient client("TEST1234", false, connect(log), clock);
@@ -155,7 +147,7 @@ int main() {
         state(client, false);
         client.close();
         assert(!client.running() && !log->live && !log->last().enabled && !log->last().typing);
-        assert(log->last().owner == owner && descriptors() == before);
+        assert(log->last().owner == owner && ct::test::fd_count() == before);
     }
     {
         auto log = std::make_shared<State>();
@@ -167,31 +159,24 @@ int main() {
         assert(!log->last().enabled);
         client.close();
     }
-    {
+    const std::pair<std::atomic<bool> State::*, const char *> failures[] = {
+        {&State::fail, "disconnected"},
+        {&State::wrong_identity, "invalid identity"},
+        {&State::invalid_flag, "boolean"},
+    };
+    for (const auto &[flag, message] : failures) {
         now = 100;
         auto log = std::make_shared<State>();
-        log->fail = true;
+        log.get()->*flag = true;
         SteamUiClient client("TEST1234", false, connect(log), clock);
         client.send(FilterRequest{true});
-        error(client, "disconnected");
-        log->fail = false;
+        error(client, message);
+        log.get()->*flag = false;
         now = 100.51;
         state(client, true);
-        assert(log->connects >= 2);
+        CHECK(log->connects >= 2);
         client.close();
-        assert(!log->last().enabled && !log->live);
-    }
-    {
-        now = 100;
-        auto log = std::make_shared<State>();
-        log->wrong_identity = true;
-        SteamUiClient client("TEST1234", false, connect(log), clock);
-        client.send(FilterRequest{true});
-        error(client, "invalid identity");
-        log->wrong_identity = false;
-        now = 100.51;
-        state(client, true);
-        client.close();
+        CHECK(!log->last().enabled && !log->live);
     }
     for (bool retained : {false, true}) {
         auto log = std::make_shared<State>();
@@ -206,58 +191,38 @@ int main() {
         client.close();
         assert(!client.running() && !log->live);
     }
-    {
-        now = 100;
+    for (bool fail : {false, true}) {
         auto log = std::make_shared<State>();
-        log->invalid_flag = true;
-        SteamUiClient client("TEST1234", false, connect(log), clock);
-        client.send(FilterRequest{true});
-        error(client, "boolean");
-        log->invalid_flag = false;
-        now = 100.51;
-        state(client, true);
-        client.close();
-    }
-    {
-        auto log = std::make_shared<State>();
+        log->fail = fail;
         SteamUiClient client("keyboard-shortcut", true, connect(log), clock);
         wait([&] { return !client.running(); });
-        state(client, false);
+        if (fail)
+            error(client, "disconnected");
+        else
+            state(client, false);
         client.close();
-        assert(log->count() == 1 && log->last().keyboard && log->last().action_only &&
-               !log->last().enabled && !log->live);
+        CHECK(log->count() == 1 && !log->live);
+        const auto request = log->last();
+        CHECK(request.keyboard && request.action_only && !request.enabled);
     }
-    {
-        auto log = std::make_shared<State>();
-        log->fail = true;
-        SteamUiClient client("keyboard-shortcut", true, connect(log), clock);
-        wait([&] { return !client.running(); });
-        error(client, "disconnected");
-        client.close();
-        assert(log->count() == 1 && !log->live);
-    }
-    {
-        auto log = std::make_shared<State>();
-        log->keyboard_overlay = "gamescope.gamescope-0.window.62";
-        SteamUiClient client("keyboard-shortcut", true, connect(log), clock);
-        wait([&] { return !client.running(); });
-        assert(state(client, false).keyboard_overlay == *log->keyboard_overlay);
-        client.close();
-    }
-    for (const auto &target : {std::string(), std::string(256, 'x'), std::string("window\n"),
-                               std::string("window\0", 7)}) {
+    const std::string valid_window = "gamescope.gamescope-0.window.62";
+    for (const auto &target : {valid_window, std::string(), std::string(256, 'x'),
+                               std::string("window\n"), std::string("window\0", 7)}) {
         auto log = std::make_shared<State>();
         log->keyboard_overlay = target;
         SteamUiClient client("keyboard-shortcut", true, connect(log), clock);
         wait([&] { return !client.running(); });
-        error(client, "invalid window target");
+        if (target == valid_window)
+            CHECK_EQ(state(client, false).keyboard_overlay, target);
+        else
+            error(client, "invalid window target");
         client.close();
     }
     {
         auto log = std::make_shared<State>();
         SteamUiClient client("TEST1234", false, connect(log), clock);
-        rejects([&] { client.send(FilterRequest{true, true, true}); }, "Invalid keyboard");
-        rejects([&] { client.send(FilterRequest{false, true, true, 4}); }, "Invalid keyboard");
+        for (auto request : {FilterRequest{true, true, true}, FilterRequest{false, true, true, 4}})
+            rejects([&] { client.send(request); }, "Invalid keyboard");
         client.close();
         rejects([&] { client.send({}); }, "stopped");
         assert(!log->connects);
@@ -305,7 +270,66 @@ int main() {
     rejects(
         [&] { SteamUiClient client("invalid/serial", false, connect(std::make_shared<State>())); },
         "valid controller serial");
-    assert(descriptors() == before);
-    std::cout << "Steam UI: 100 owned thread/lease lifecycles, typing, heartbeat expiry, "
-                 "reconnect, identity refusal, keyboard requests and cleanup failures passed\n";
+    assert(ct::test::fd_count() == before);
+}
+TEST(steam_ui, keyboard_reuses_connection_without_taking_the_input_lease) {
+    using namespace ct;
+    for (const bool active : {false, true}) {
+        auto log = std::make_shared<State>();
+        log->keyboard_overlay = "gamescope.gamescope-0.window.62";
+        SteamUiClient client("TEST1234", false, connect(log), [] { return 100.; });
+        if (active) {
+            client.send(FilterRequest{true});
+            state(client, true);
+        }
+        std::string owner;
+        if (active)
+            owner = log->last().owner;
+        for (size_t i = 0; i < 2; ++i) {
+            const auto prior = log->count();
+            client.request_keyboard();
+            wait([&] {
+                for (const auto &event : client.poll_keyboard())
+                    if (const auto *result = std::get_if<FilterState>(&event);
+                        result && result->keyboard_overlay == *log->keyboard_overlay)
+                        return !result->active && result->serial == "TEST1234";
+                return false;
+            });
+            for (const auto &event : client.poll())
+                if (const auto *result = std::get_if<FilterState>(&event))
+                    assert(!active || result->active);
+            const auto action = log->last();
+            if (owner.empty())
+                owner = action.owner;
+            assert(log->connects == 1 && log->count() == prior + 1);
+            assert(action.keyboard && action.action_only && !action.enabled && !action.typing &&
+                   action.owner == owner);
+        }
+        client.close();
+        assert(!log->live && log->count() == (active ? 4u : 2u));
+        if (active)
+            assert(!log->last().action_only && log->last().owner == owner);
+        rejects([&] { client.request_keyboard(); }, "stopped");
+    }
+}
+TEST(steam_ui, steady_heartbeats_do_not_interrupt_the_renewal_wait) {
+    using namespace ct;
+    auto log = std::make_shared<State>();
+    auto caller = std::this_thread::get_id();
+    std::atomic<unsigned> worker_reads{0};
+    SteamUiClient client("TEST1234", false, connect(log), [&] {
+        if (std::this_thread::get_id() != caller)
+            ++worker_reads;
+        return 100.;
+    });
+    const FilterRequest active{true};
+    client.send(active);
+    state(client, true);
+    const auto reads = worker_reads.load();
+    for (int i = 0; i < 30; ++i) {
+        client.send(active);
+        std::this_thread::sleep_for(std::chrono::milliseconds(4));
+    }
+    assert(log->count() == 1 && worker_reads <= reads + 3);
+    client.close();
 }

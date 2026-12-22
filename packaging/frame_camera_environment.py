@@ -2,12 +2,16 @@
 """Preserve SteamVR's registered camera preloads before starting its processes."""
 
 import json
-import os
 import re
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
+
+app = Path(__file__).resolve().parent
+if __name__ == "__main__":
+    sys.path.insert(0, str(app))
+
+from frame_common import HOOK_NAMES, atomic_write  # noqa: E402
 
 PATH_ERRORS = (OSError, RuntimeError)
 
@@ -43,7 +47,7 @@ def registered_preloads():
 
 
 def preload_list(registered, optical):
-    ours = [optical / "frame_camera_hook.so", optical / "frame_input_hook.so"]
+    ours = [optical / name for name in HOOK_NAMES]
     seen = {path.resolve() for path in ours}
     external = []
     for name in re.split(r"[: \t]+", registered):
@@ -65,20 +69,11 @@ def preload_list(registered, optical):
 def refresh(optical, output):
     output.unlink(missing_ok=True)
     paths = preload_list(registered_preloads(), optical)
-    if not paths:
-        return
-    with tempfile.NamedTemporaryFile(dir=output.parent, mode="w", delete=False) as file:
-        temporary = Path(file.name)
-        try:
-            file.write("LD_PRELOAD=" + ":".join(map(str, paths)) + "\n")
-            file.flush()
-            os.replace(temporary, output)
-        finally:
-            temporary.unlink(missing_ok=True)
+    if paths:
+        atomic_write(output, "LD_PRELOAD=" + ":".join(map(str, paths)) + "\n")
 
 
 if __name__ == "__main__":
-    app = Path(__file__).parent
     try:
         refresh(app / "optical", app.parent / "app-data/camera-hook-merged.env")
     except (OSError, ValueError, subprocess.SubprocessError) as error:

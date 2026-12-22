@@ -15,6 +15,8 @@ class ControllerReader {
     explicit ControllerReader(std::function<std::shared_ptr<ControllerDevice>()> open = {},
                               std::function<double()> monotonic = {});
     std::vector<ControllerInput> poll(bool awake);
+    void poll(bool awake, std::vector<ControllerInput> &reports);
+    std::array<pollfd, 2> pollfds() const;
     std::shared_ptr<ControllerDevice> device() const {
         return device_;
     }

@@ -38,7 +38,6 @@ class FileDescriptor {
     }
 };
 FileDescriptor above_stdio(int descriptor);
-ssize_t write_pipe(int descriptor, const void *data, size_t size);
 double monotonic_time();
 double raw_time();
 uint64_t raw_time_ns();

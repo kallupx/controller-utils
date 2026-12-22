@@ -31,18 +31,15 @@ jobs:
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y \
             g++ make pkg-config libegl1-mesa-dev libgl1-mesa-dev libjson-c-dev libssl-dev \
-            libcairo2-dev libfontconfig1-dev libcurl4-openssl-dev \
-            libboost-dev libsystemd-dev python3
+            libcairo2-dev libfontconfig1-dev \
+            libboost-dev libsystemd-dev python3 desktop-file-utils
       - name: Build and verify the selected package
         env:
           FRAME_CHANNEL: ${{ inputs.channel }}
           FRAME_BUILD: ${{ inputs.build_id }}
         run: |
-          python3 tools/frame_sdk.py build/frame-sdk
-          make -j4 frame-optical build/optical_session_test build/tracked_input_test CPPFLAGS=-Ibuild/frame-sdk
-          ./build/optical_session_test
-          ./build/tracked_input_test
-          python3 -m unittest discover -s tests -p 'test_stage_frame.py'
+          make -j4 frame-optical check-unit
+          python3 -m unittest tests/test_frame_install.py tests/test_packaging.py -v
           name="controller-utils-frame-$FRAME_CHANNEL"
           args=()
           if test -n "${FRAME_BUILD:-}"; then args+=(--build-id "$FRAME_BUILD"); fi

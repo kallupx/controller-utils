@@ -24,7 +24,9 @@ ProtectedDirectory directory(const std::filesystem::path &data) {
 }
 void validate(const TrackingCalibration &value) {
     name(value.body.controller_serial);
-    OrientationFilter checked(value.body, value.body.controller_serial, value.emitter);
+    if (value.body.schema != 1)
+        throw std::invalid_argument("unsupported body calibration");
+    validate_body_geometry(value.body, value.emitter);
 }
 } // namespace
 TrackingCalibration TrackingCalibration::from_json(json_object *value) {

@@ -23,6 +23,13 @@ struct TipCursor {
         result[14] = -.006f;
         return result;
     }
+    const Matrix &pointer_offset(int degrees) {
+        if (degrees != offset_degrees) {
+            base = offset(degrees);
+            offset_degrees = degrees;
+        }
+        return base;
+    }
     void reset() {
         touching = active = false;
         angle = {};
@@ -30,7 +37,7 @@ struct TipCursor {
     }
     Matrix update(const Matrix &body, float x, float y, double time, bool touch, bool held,
                   int degrees, int sensitivity_percent = DefaultTrackpadSensitivity) {
-        const auto base = offset(degrees);
+        const auto &base = pointer_offset(degrees);
         if (!touch) {
             touching = false;
             motion.reset();
@@ -65,5 +72,9 @@ struct TipCursor {
         // Keep the captured controller pose and swipe so angle edits apply during a held cursor.
         return multiply(multiply(inverse_rigid(body), anchor), multiply(base, turn));
     }
+
+  private:
+    int offset_degrees = DefaultPointerAngle;
+    Matrix base = offset();
 };
 } // namespace ct

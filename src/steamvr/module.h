@@ -2,7 +2,6 @@
 #include <array>
 #include <cstring>
 #include "code.h"
-#include <dlfcn.h>
 #include <link.h>
 
 namespace ct::steamvr {
@@ -17,46 +16,6 @@ class Module {
     std::vector<Range> ranges_;
 
   public:
-    explicit Module(const void *address) {
-        struct Scan {
-            std::vector<Range> ranges;
-            bool found = false, failed = false;
-        } scan;
-        dl_iterate_phdr(
-            [](dl_phdr_info *info, size_t, void *context) {
-                auto &scan = *static_cast<Scan *>(context);
-                if (info->dlpi_name && *info->dlpi_name)
-                    return 0;
-                if (scan.found) {
-                    scan.failed = true;
-                    return 1;
-                }
-                scan.found = true;
-                try {
-                    const uintptr_t base = info->dlpi_addr;
-                    for (size_t i = 0; i < info->dlpi_phnum; ++i) {
-                        const auto &s = info->dlpi_phdr[i];
-                        if (s.p_type != PT_LOAD || !(s.p_flags & PF_R))
-                            continue;
-                        if (s.p_vaddr > UINTPTR_MAX - base ||
-                            s.p_memsz > UINTPTR_MAX - base - s.p_vaddr) {
-                            scan.failed = true;
-                            return 1;
-                        }
-                        scan.ranges.push_back({base + s.p_vaddr, base + s.p_vaddr + s.p_memsz,
-                                               bool(s.p_flags & PF_X) && !(s.p_flags & PF_W)});
-                    }
-                } catch (...) {
-                    scan.failed = true;
-                    return 1;
-                }
-                return 0;
-            },
-            &scan);
-        ranges_ = std::move(scan.ranges);
-        if (scan.failed || !scan.found || !contains(address, 1))
-            throw std::runtime_error("Native interface mapping is unavailable");
-    }
     static Module loaded(const void *address, const char *expected_path) {
         if (!address || !expected_path || expected_path[0] != '/')
             throw std::runtime_error("Invalid native module identity");

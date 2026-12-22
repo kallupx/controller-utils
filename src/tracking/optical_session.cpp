@@ -1,5 +1,4 @@
 #include "optical_session.h"
-#include "interaction/gestures.h"
 #include "platform/linux/resource.h"
 #include <algorithm>
 #include <iostream>
@@ -8,23 +7,6 @@ namespace ct {
 namespace {
 double optical_smoothing(const Settings &settings) {
     return settings.smoothing_ms / 500.;
-}
-FileDescriptor connect_gate(const char *channel, bool *no_listener = nullptr) {
-    FileDescriptor gate(socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
-    sockaddr_un address{};
-    const auto length = optical::address(address, channel);
-    if (no_listener)
-        *no_listener = false;
-    if (!gate)
-        return {};
-    if (connect(gate.get(), reinterpret_cast<sockaddr *>(&address), length)) {
-        if (no_listener)
-            *no_listener = errno == ECONNREFUSED;
-        return {};
-    }
-    if (!optical::same_user(gate.get()))
-        return {};
-    return gate;
 }
 } // namespace
 OpticalSession::OpticalSession(RuntimeView &r, std::shared_ptr<ControllerDevice> d,
@@ -35,13 +17,17 @@ OpticalSession::OpticalSession(RuntimeView &r, std::shared_ptr<ControllerDevice>
                                const std::optional<TrackingResume> &saved)
     : runtime(r), device(std::move(d)), cal(std::move(c)), save_calibration(std::move(save)),
       settings(options), imu(cal.body, device->serial(), cal.emitter),
-      position(optical_smoothing(options)), serial(device->serial()) {
+      position(optical_smoothing(options)), serial(device->serial()),
+      resume(saved && saved->headset_serial == cal.headset_serial &&
+                     saved->controller_serial == serial
+                 ? saved
+                 : std::nullopt),
+      input(runtime, *device, serial) {
+    update_options(options);
     started = last_imu = raw_time();
     status = "Waiting for Frame's tracking cameras.";
     if (runtime.serial(0) != cal.headset_serial || !runtime.head_pose())
         throw std::runtime_error("Put the calibrated Frame on to start tracking.");
-    if (saved && saved->headset_serial == cal.headset_serial && saved->controller_serial == serial)
-        resume = saved;
     try {
         driver.reset(socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
         sockaddr_un a{};
@@ -50,14 +36,8 @@ OpticalSession::OpticalSession(RuntimeView &r, std::shared_ptr<ControllerDevice>
             !optical::same_user(driver.get()))
             throw std::runtime_error(
                 "Controller Utils optical driver is unavailable. Restart SteamVR.");
-        camera =
-            children({"/usr/bin/python3", "-B", (root / "optical/frame_camera_runtime.py").string(),
-                      cal.headset_serial});
-        try {
-            filter = ui(serial, false);
-        } catch (const std::exception &e) {
-            input.error = e.what();
-        }
+        camera = children({(root / "optical/frame_optical_worker").string(), cal.headset_serial});
+        input.open(ui);
     } catch (...) {
         close();
         throw;
@@ -72,19 +52,19 @@ OpticalSession::~OpticalSession() {
 }
 void OpticalSession::send_command(const char *op) {
     json::Value msg(json_object_new_object());
-    json_object_object_add(msg.get(), "op", json_object_new_string(op));
-    json_object_object_add(msg.get(), "time", json_object_new_double(raw_time()));
+    json::set(msg.get(), "op", op);
+    json::set(msg.get(), "time", raw_time());
     camera->send(msg.get());
 }
 void OpticalSession::acquire() {
-    discard_resume();
+    resume.discard(alignment, position);
     restart_anchor = false;
     send_command("reacquire");
     guide.begin(raw_time());
 }
 void OpticalSession::recenter() {
     const auto head = runtime.head_pose(2);
-    if (resume || !alignment || !imu.orientation || !head) {
+    if (resume.pending() || !alignment || !imu.orientation || !head) {
         acquire();
         return;
     }
@@ -96,117 +76,13 @@ void OpticalSession::recenter() {
     if (!guide.started)
         guide.finish(raw_time());
 }
-void OpticalSession::rebase(const RigidPose &delta) {
-    validate_pose(delta);
-    // Optical poses use raw space. The renderer already applies the standing transform.
-}
 void OpticalSession::update_options(const Settings &options) {
     if (lit && options.brightness != settings.brightness)
         device->enable_ir(options.brightness);
     settings = options;
     position.smoothing = optical_smoothing(options);
-}
-void OpticalSession::controls(const std::optional<ControllerInput> &report, bool enabled,
-                              bool typing) {
-    input.enabled = enabled;
-    input.typing = typing;
-    if (report && (!input.received || report->received > *input.received)) {
-        const auto &state = report->report;
-        auto controls = input_controls(state);
-        // Leave Steam with released controls before the controller switches streams.
-        input.gamepad_neutral = !(state.buttons & ButtonMask) && !controls.pad_touch &&
-                                !controls.scroll_touch && controls.trigger < .1 &&
-                                controls.grip < .1 &&
-                                std::hypot(state.left_stick[0], state.left_stick[1]) < .2 &&
-                                std::hypot(state.right_stick[0], state.right_stick[1]) < .2;
-        const auto previous = input.received && report->received - *input.received <= .15
-                                  ? input.input.value_or(InputControls{})
-                                  : InputControls{};
-        const auto pressed = [](bool touched, double pressure, bool held) {
-            return touched && pressure >= (held ? .075 : .12);
-        };
-        controls.pad_click |=
-            pressed(controls.pad_touch, report->report.right_pad[2], previous.pad_click);
-        controls.scroll_click |=
-            pressed(controls.scroll_touch, report->report.left_pad[2], previous.scroll_click);
-        input.input = controls;
-        input.buttons = report->report.buttons;
-        input.received = report->received;
-    }
-}
-bool OpticalSession::confirm_input_gate(int index, double now) {
-    if (index < 0 || index >= 16) {
-        input_gate.reset();
-        gate_index = -1;
-        gate_sent = gate_confirmed = 0;
-        return false;
-    }
-    if (!input_gate)
-        return false;
-    if (gate_index != index || now - gate_sent >= .15) {
-        gate_sent = now;
-        int32_t value = index;
-        if (gate_index != index)
-            gate_confirmed = 0;
-        gate_index = index;
-        if (send(input_gate.get(), &value, sizeof(value), MSG_NOSIGNAL) != sizeof(value)) {
-            input_gate.reset();
-            gate_index = -1;
-            gate_confirmed = 0;
-            return false;
-        }
-    }
-    int32_t ack;
-    while (true) {
-        const auto n = recv(input_gate.get(), &ack, sizeof(ack), MSG_TRUNC);
-        if (n < 0 && errno == EAGAIN)
-            break;
-        if (n != sizeof(ack)) {
-            input_gate.reset();
-            gate_index = -1;
-            gate_confirmed = 0;
-            return false;
-        }
-        if (ack == index)
-            gate_confirmed = now;
-    }
-    return gate_confirmed && now - gate_confirmed < .45;
-}
-void OpticalSession::clear_filter_confirmation(double now) {
-    input.filter_active = false;
-    input.filter_index.reset();
-    input.filter_confirmed.reset();
-    filter_epoch = now;
-}
-bool OpticalSession::update_beam(double now) {
-    if (!input.native_active || !input.activation_confirmed || !input.input ||
-        !input.input->pad_touch) {
-        beam_gate.reset();
-        beam_sent = 0;
-        return runtime.set_menu_cursor(input.native_active && input.activation_confirmed &&
-                                               input.input
-                                           ? MenuCursor::Laser
-                                           : MenuCursor::Inactive);
-    }
-    if (beam_gate && now - beam_sent < .15)
-        return false;
-    const auto index = runtime.primary_dashboard_device();
-    if (!index || *index >= vr::k_unMaxTrackedDeviceCount ||
-        runtime.serial(*index) != "controllerutils-sc26-input-" + serial) {
-        beam_gate.reset();
-        beam_sent = 0;
-        return runtime.set_menu_cursor(MenuCursor::Inactive);
-    }
-    if (!beam_sent || now - beam_sent >= .15) {
-        beam_sent = now;
-        if (!beam_gate)
-            beam_gate = connect_gate("beam");
-        const int32_t device_index = *index;
-        if (beam_gate && send(beam_gate.get(), &device_index, sizeof(device_index), MSG_NOSIGNAL) !=
-                             sizeof(device_index))
-            beam_gate.reset();
-    }
-    return runtime.set_menu_cursor(beam_gate ? MenuCursor::Inactive : MenuCursor::Touchpad);
+    const auto &select = settings.bindings[BindingAction::Select];
+    trigger_binding = std::find(select.begin(), select.end(), 0x800000) != select.end();
 }
 void OpticalSession::observation(json_object *event, double now) {
     auto op = json::string(json::field(event, "op"));
@@ -224,7 +100,7 @@ void OpticalSession::observation(json_object *event, double now) {
         device->enable_imu();
         device->enable_ir(0);
         send_command("dark");
-        if (resume)
+        if (resume.pending())
             send_command("check_resume");
         last_imu = raw_time();
         source_ready = true;
@@ -247,7 +123,7 @@ void OpticalSession::observation(json_object *event, double now) {
         return;
     if (guide.started && t < *guide.started)
         return;
-    const auto head = heads.at(t);
+    const auto head = heads.interpolate_at(t);
     if ((op != "seed" && t <= fix) || now - t < -.02 || now - t > (op == "seed" ? .55 : .15) ||
         !head || !imu.clock.scale) {
         if (op == "seed")
@@ -255,19 +131,16 @@ void OpticalSession::observation(json_object *event, double now) {
         return;
     }
     Vector3 point;
-    std::optional<Quaternion> measured;
-    const auto before = imu.history.at(t);
-    if (before)
-        measured = quaternion(*before);
+    auto measured = imu.history.at(t);
     if (op == "seed") {
         const auto pose = json::numbers<12>(json::field(event, "transform"));
-        validate_pose(pose);
+        const auto rotation = quaternion(pose);
         point = translation(pose);
         if (!finite(point) || norm(point) > 1.6) {
             acquire();
             return;
         }
-        const auto world = multiply(quaternion(*head), quaternion(pose));
+        const auto world = multiply(head->orientation, rotation);
         if (!measured) {
             if (imu.orientation) {
                 acquire();
@@ -277,7 +150,7 @@ void OpticalSession::observation(json_object *event, double now) {
             imu.orientation_time = t;
             measured = world;
         }
-        discard_resume();
+        resume.discard(alignment, position);
         alignment = multiply(world, conjugate(*measured));
         restart_anchor = bool(guide.started);
         if (!restart_anchor)
@@ -293,15 +166,15 @@ void OpticalSession::observation(json_object *event, double now) {
         const auto origin = json::numbers<3>(json::field(event, "origin"));
         const auto ray = json::numbers<3>(json::field(event, "direction"));
         if (finite(origin) && norm(origin) < .5 && std::abs(norm(ray) - 1) < .001)
-            position.correct_bearing(t, transform_point(*head, origin),
-                                     rotate(quaternion(*head), unit(ray)), emitter, now);
+            position.correct_bearing(t, add(head->position, rotate(head->orientation, origin)),
+                                     rotate(head->orientation, unit(ray)), emitter, now);
         return;
     }
     if (!finite(point) || norm(point) > 1.6)
         return;
-    const auto led = transform_point(*head, point);
-    const bool confirming_resume = resume && op == "led";
-    if (confirming_resume && !check_resume(t, led, *measured))
+    const auto led = add(head->position, rotate(head->orientation, point));
+    const bool confirming_resume = resume.pending() && op == "led";
+    if (confirming_resume && !resume.check(t, led, *measured, cal.emitter, alignment, position))
         return;
     if (!alignment)
         return;
@@ -319,7 +192,7 @@ void OpticalSession::observation(json_object *event, double now) {
         fix = t;
         if (confirming_resume) {
             send_command("resume");
-            resume.reset();
+            resume.confirm();
         }
         if (restart_anchor) {
             restart_anchor = false;
@@ -327,79 +200,8 @@ void OpticalSession::observation(json_object *event, double now) {
         }
     }
 }
-bool OpticalSession::check_resume(double time, const Vector3 &led, const Quaternion &orientation) {
-    if (!position.observations.empty() && time <= position.observations.back().time)
-        return false;
-    auto expected = resume->led;
-    const auto predicted = position.at(time);
-    const bool moving = resume_motion_since && time >= resume_motion_since - .02;
-    if (moving && predicted && alignment)
-        expected = add(predicted->position, rotate(multiply(*alignment, orientation), cal.emitter));
-    if (distance(led, expected) > (moving ? .22 : .15)) {
-        discard_resume();
-        return false;
-    }
-    if (!alignment && !resume_still_since)
-        return false;
-    if (resume_seen && time > resume_seen && time - resume_seen <= .15) {
-        if (!alignment)
-            alignment = multiply(resume->pose.orientation, conjugate(orientation));
-        return true;
-    }
-    resume_seen = time;
-    return false;
-}
-void OpticalSession::discard_resume() {
-    if (!resume)
-        return;
-    resume.reset();
-    alignment.reset();
-    position = InertialPosition(position.smoothing);
-}
-void OpticalSession::observe_motion(const ControllerReport &report) {
-    const auto acceleration = imu.body_vector(report.acceleration);
-    const double gravity = norm(acceleration);
-    const double angular = norm(subtract(report.angular_velocity, imu.bias));
-    const bool quiet = angular < .15 && std::abs(gravity - 9.80665) < .8;
-    if (quiet)
-        last_up = scale(acceleration, 1 / gravity);
-    if (!resume)
-        return;
-    const bool tilted = quiet && dot(*last_up, resume->up) < .94;
-    if (alignment) {
-        if (!resume_motion_since && (tilted || angular > .3 || std::abs(gravity - 9.80665) > .8))
-            resume_motion_since = last_imu;
-    } else if (angular > .65 || tilted ||
-               (resume_still_since && std::abs(gravity - 9.80665) > 1.8)) {
-        discard_resume();
-    } else if (!quiet) {
-        resume_still_since = 0;
-        resume_seen = 0;
-    } else if (!resume_still_since) {
-        resume_still_since = last_imu;
-    }
-}
-bool OpticalSession::showing_resume(double now) const {
-    return resume && now - last_imu < .15 &&
-           (alignment || (resume_still_since && last_imu - resume_still_since >= .12));
-}
 std::optional<TrackingResume> OpticalSession::checkpoint() const {
-    if (resume)
-        return resume_motion_since ? std::nullopt : resume;
-    if (!acquired() || !imu.orientation || !imu.orientation_time)
-        return {};
-    const auto now = raw_time();
-    const auto estimated = position.value(now);
-    if (!estimated)
-        return {};
-    const auto orientation = multiply(*alignment, *imu.orientation);
-    const auto up = last_up.value_or(rotate(conjugate(orientation), {0, 1, 0}));
-    const auto led = add(*estimated, rotate(orientation, cal.emitter));
-    return TrackingResume{cal.headset_serial,
-                          serial,
-                          led,
-                          up,
-                          {fix, now, *estimated, *imu.orientation_time, orientation}};
+    return resume.checkpoint(acquired(), raw_time(), fix, cal, imu, alignment, position);
 }
 std::optional<BodyPoseMessage> OpticalSession::step(const std::vector<ControllerInput> &reports) {
     const double now = raw_time(), mono = monotonic_time();
@@ -407,8 +209,7 @@ std::optional<BodyPoseMessage> OpticalSession::step(const std::vector<Controller
     if (!head)
         throw std::runtime_error("Headset asleep. Tracking will resume when worn.");
     heads.add(now, head);
-    if (resume && resume_motion_since && now - resume_motion_since > .85)
-        discard_resume();
+    resume.expire(now, alignment, position);
     for (const auto &r : reports) {
         if (!source_ready)
             break;
@@ -419,7 +220,7 @@ std::optional<BodyPoseMessage> OpticalSession::step(const std::vector<Controller
         imu.sample(r.report, r.received, now - mono, head, gravity_gain);
         if (imu.clock.last_tick != tick) {
             last_imu = r.received + now - mono;
-            observe_motion(r.report);
+            resume.observe_motion(r.report, imu, last_imu, alignment, position);
             if (!cal.gyro_calibrated) {
                 if (fix && !position.stationary)
                     gyro_calibration = {};
@@ -442,14 +243,10 @@ std::optional<BodyPoseMessage> OpticalSession::step(const std::vector<Controller
         if (!imu.orientation_time || old == imu.orientation_time)
             continue;
         const double t = *imu.orientation_time;
-        if (!alignment && showing_resume(now) && now - t >= -.02 && now - t <= .15) {
-            alignment = multiply(resume->pose.orientation, conjugate(*imu.orientation));
-            position.sample(t, {}, 0);
-            position.observe(t, resume->pose.position, now);
+        if (resume.align(now, last_imu, imu, alignment, position))
             continue;
-        }
         if (alignment && imu.orientation && (!position.time || t > *position.time)) {
-            if (resume && !resume_motion_since)
+            if (resume.holding_position())
                 position.sample(t, {}, 0);
             else {
                 const auto acc = rotate(*imu.orientation, imu.body_vector(r.report.acceleration));
@@ -466,35 +263,35 @@ std::optional<BodyPoseMessage> OpticalSession::step(const std::vector<Controller
         throw std::runtime_error("Camera worker stopped.");
     if (source_ready && now - notified >= .015) {
         json::Value msg(json_object_new_object());
-        json_object_object_add(msg.get(), "op", json_object_new_string("sample"));
-        json_object_object_add(msg.get(), "time", json_object_new_double(now));
-        if (resume && (resume_still_since || resume_motion_since)) {
-            auto led = resume->led;
-            if (resume_motion_since && alignment && imu.orientation)
-                if (const auto estimated = position.value(now))
-                    led = add(*estimated,
-                              rotate(multiply(*alignment, *imu.orientation), cal.emitter));
-            const auto prior = transform_point(inverse_pose(*head), led);
-            json_object_object_add(msg.get(), "prior", json::value(prior));
+        json::set(msg.get(), "op", "sample");
+        json::set(msg.get(), "time", now);
+        const auto relative_to_head = [&](const Vector3 &point) {
+            return rotate(conjugate(heads.samples.back().orientation),
+                          subtract(point, translation(*head)));
+        };
+        if (const auto led = resume.prior(now, imu, alignment, position)) {
+            const auto prior = relative_to_head(*led);
+            json::set(msg.get(), "prior", json::Value(json::value(prior)));
         } else if (alignment && imu.orientation && imu.orientation_time &&
                    wire::fresh_input_time(*imu.orientation_time, now) &&
                    now - *imu.orientation_time < .06 && fix && now - fix < .8) {
             if (const auto p = position.value(now)) {
                 const auto emitter = rotate(multiply(*alignment, *imu.orientation), cal.emitter);
-                const auto prior = transform_point(inverse_pose(*head), add(*p, emitter));
-                json_object_object_add(msg.get(), "prior", json::value(prior));
+                const auto prior = relative_to_head(add(*p, emitter));
+                json::set(msg.get(), "prior", json::Value(json::value(prior)));
             }
         }
-        if (!reports.empty()) {
+        if ((!alignment || resume.pending() || guide.started) && !reports.empty()) {
             const auto &r = reports.back().report;
-            auto a = imu.body_vector(r.acceleration);
-            if (norm(a) > 8.8 && norm(a) < 10.8 && norm(r.angular_velocity) < 1.5) {
-                const auto up = unit(a);
+            const auto a = imu.body_vector(r.acceleration);
+            const double gravity = norm(a);
+            if (gravity > 8.8 && gravity < 10.8 && norm(r.angular_velocity) < 1.5) {
+                const auto up = scale(a, 1 / gravity);
                 json_object *arr = json_object_new_array();
                 json_object_array_add(arr,
                                       json::value(Vector3{(*head)[4], (*head)[5], (*head)[6]}));
                 json_object_array_add(arr, json::value(up));
-                json_object_object_add(msg.get(), "up", arr);
+                json::set(msg.get(), "up", json::Value(arr));
             }
         }
         camera->send(msg.get());
@@ -528,97 +325,15 @@ std::optional<BodyPoseMessage> OpticalSession::step(const std::vector<Controller
         last_valid_pose = result;
     else if (last_valid_pose && wire::fresh_input_time(last_valid_pose->orientation_time, now))
         result = last_valid_pose;
-    const bool wanted = result && input.enabled && input.received && mono - *input.received < .15;
-    bool claim = wanted && filter && mono >= filter_retry;
-    if (claim && !input.native_active && !input_gate && mono >= gate_retry) {
-        input_gate = connect_gate("input", &input_gate_absent);
-        gate_retry = input_gate ? 0 : mono + .75;
-        input_gate_seen |= bool(input_gate);
-    }
-    // Steam clients without the native input gate need the controller’s dedicated Bluetooth stream.
-    const bool bluetooth_menu = input_gate_absent && !input_gate_seen;
-    claim = claim && (input_gate || (bluetooth_menu && !(input.buttons & 0x10010)));
-    const bool filtered = claim && input.filter_active && input.filter_confirmed &&
-                          mono - *input.filter_confirmed < .75;
-    const bool was_active = input.native_active;
-    const bool bluetooth_active =
-        device->menu_reports(filtered && bluetooth_menu && (was_active || input.gamepad_neutral));
-    input.native_active =
-        filtered && (bluetooth_menu ? bluetooth_active
-                                    : confirm_input_gate(input.filter_index.value_or(-1), mono));
-    if (claim && !input.native_active &&
-        (was_active || (input.filter_requested && mono - filter_attempt >= .45))) {
-        filter_retry = mono + .75;
-        claim = false;
-    }
-    if (!claim)
-        confirm_input_gate(-1, mono);
-    if (filter) {
-        try {
-            if (claim != input.filter_requested || input.typing != input.filter_typing ||
-                mono - last_filter >= .15) {
-                if (claim != input.filter_requested || input.typing != input.filter_typing) {
-                    clear_filter_confirmation(mono);
-                    if (claim && !input.filter_requested)
-                        filter_attempt = mono;
-                }
-                FilterRequest req;
-                req.enabled = claim;
-                req.typing = input.typing;
-                req.details = claim || input.typing;
-                if (input.input) {
-                    req.touches = unsigned(input.input->scroll_touch) |
-                                  (unsigned(input.input->pad_touch) << 1);
-                    req.held = input.buttons != 0 ||
-                               std::max(input.input->trigger, input.input->grip) > .1;
-                }
-                filter->send(req);
-                input.filter_requested = claim;
-                input.filter_typing = input.typing;
-                last_filter = mono;
-            }
-            for (auto &event : filter->poll()) {
-                if (auto *ack = std::get_if<FilterState>(&event); ack && ack->serial == serial &&
-                                                                  ack->time >= filter_epoch &&
-                                                                  ack->time <= mono + .02) {
-                    input.filter_active = ack->active;
-                    input.filter_index =
-                        ack->active ? std::optional<int>(ack->index) : std::nullopt;
-                    input.filter_confirmed = ack->time;
-                    input.keyboard_health = ack->keyboard_health;
-                    input.error.reset();
-                } else if (auto *err = std::get_if<FilterError>(&event))
-                    throw std::runtime_error(err->message);
-            }
-        } catch (const std::exception &e) {
-            input.error = e.what();
-            clear_filter_confirmation(mono);
-            input.native_active = false;
-            confirm_input_gate(-1, mono);
-            filter_retry = mono + .75;
-        }
-    }
-    if (!input.native_active) {
-        device->menu_reports(false);
-        input.activation_confirmed = false;
-    }
-    if (now - sent >= .009 && input.native_active && !input.activation_confirmed) {
-        const auto index = runtime.primary_dashboard_device();
-        input.activation_confirmed =
-            index && runtime.serial(*index) == "controllerutils-sc26-input-" + serial;
-    }
-    const bool cursor_only = update_beam(mono);
-    if (now - sent >= .009) {
-        auto controls = input.input.value_or(InputControls{});
-        controls.activate = !input.activation_confirmed;
+    const bool publish = now - sent >= .009;
+    const bool cursor_only = input.update(result.has_value(), mono, publish);
+    if (publish) {
+        auto controls = input.virtual_controls();
         if (bound_input) {
             // Both the native gate and Bluetooth menu transport feed this same virtual
             // pointer. Leave axes and pad contacts intact, remap only the digital actions.
             const auto click = bound_input->held[binding_index(BindingAction::Select)];
             const auto secondary = bound_input->held[binding_index(BindingAction::Secondary)];
-            const auto select = settings.effective_bindings()[BindingAction::Select];
-            const bool trigger_binding =
-                std::find(select.begin(), select.end(), 0x800000) != select.end();
             controls.trigger =
                 click ? (bound_input->click & 0x800000 ? std::max(.5, controls.trigger) : 1.)
                       : (trigger_binding && controls.trigger < .45 ? controls.trigger : 0.);
@@ -636,7 +351,7 @@ std::optional<BodyPoseMessage> OpticalSession::step(const std::vector<Controller
         if (serial.size() >= sizeof(packet.serial))
             throw std::runtime_error("Invalid controller serial");
         serial.copy(packet.serial, serial.size());
-        packet.input = bridge_input(started, now, driver_pose, controls, input.native_active,
+        packet.input = bridge_input(started, now, driver_pose, controls, input.active(),
                                     settings.pointer_angle_deg);
         if (cursor_only)
             packet.input.flags |= wire::TouchpadCursor;
@@ -649,26 +364,18 @@ std::optional<BodyPoseMessage> OpticalSession::step(const std::vector<Controller
             throw std::runtime_error("Optical driver disconnected.");
         sent = now;
     }
-    if (!result && showing_resume(now)) {
-        result = resume->pose;
-        result->position_time = now;
-        result->orientation_time = last_imu;
-        if (resume_motion_since && alignment && imu.orientation)
-            if (const auto estimated = position.value(now)) {
-                result->position = *estimated;
-                result->orientation = multiply(*alignment, *imu.orientation);
-            }
-    }
+    if (!result)
+        result = resume.preview(now, last_imu, imu, alignment, position);
     if (!source_ready)
         return {};
-    if (resume && result)
+    if (resume.pending() && result)
         status = "Showing the last known gamepad position.";
     else
         status = result
                      ? (now - fix > .15 ? "Using motion sensors between stereo LED fixes."
                                         : "Tracking with Frame cameras and gamepad motion sensors.")
-                     : (lit ? (resume ? "Looking for the gamepad where it was left."
-                                      : "Looking for the gamepad and your hands.")
+                     : (lit ? (resume.pending() ? "Looking for the gamepad where it was left."
+                                                : "Looking for the gamepad and your hands.")
                             : "Starting Frame cameras.");
     if (!result || result->orientation_time <= last_rendered_orientation ||
         result->time < last_rendered_fix)
@@ -677,40 +384,38 @@ std::optional<BodyPoseMessage> OpticalSession::step(const std::vector<Controller
     last_rendered_fix = result->time;
     return result;
 }
-json::Value OpticalSession::presentation() {
+std::optional<ui::Feedback> OpticalSession::presentation() {
     const double now = raw_time();
     if (now - last_presentation < .05)
-        return {};
+        return std::nullopt;
     last_presentation = now;
     if (bound_input && bound_input->restart)
-        return tracking_feedback(now, "restart",
-                                 bound_input->restart_on_release
-                                     ? "Hold, then release to restart tracking."
-                                     : "Keep holding to restart tracking.",
-                                 bound_input->restart);
+        return ui::Feedback{true, "restart",
+                            bound_input->restart_on_release
+                                ? "Hold, then release to restart tracking."
+                                : "Keep holding to restart tracking.",
+                            now, *bound_input->restart};
     if (bound_input && bound_input->realign)
-        return tracking_feedback(now, "realign",
-                                 "Point the gamepad where you are looking. Hold, then release.",
-                                 bound_input->realign);
+        return ui::Feedback{true, "realign",
+                            "Point the gamepad where you are looking. Hold, then release.", now,
+                            *bound_input->realign};
     if (lit && guide.started)
-        return tracking_feedback(now, "palm",
-                                 "Restarting tracking. Hold the gamepad normally where the "
-                                 "cameras can see it.");
-    if (!fix && !showing_resume(now))
-        return tracking_feedback(now, lit && !resume ? "palm" : "connecting", status);
+        return ui::Feedback{true, "palm",
+                            "Restarting tracking. Hold the gamepad normally where the "
+                            "cameras can see it.",
+                            now};
+    if (!fix && !resume.showing(now, last_imu, alignment))
+        return ui::Feedback{true, lit && !resume.pending() ? "palm" : "connecting", status, now};
     if (guide.completed && now - *guide.completed < 2)
-        return tracking_feedback(now, "ready", "Gamepad aligned.", 1);
-    return json::parse(R"({"op":"tracking_feedback","active":false})");
+        return ui::Feedback{true, "ready", "Gamepad aligned.", now, 1.};
+    return ui::Feedback{false, {}, {}};
 }
 void OpticalSession::close() {
     if (closed)
         return;
     closed = true;
-    device->menu_reports(false);
+    input.disconnect();
     driver.reset();
-    input_gate.reset();
-    beam_gate.reset();
-    runtime.set_menu_cursor(MenuCursor::Inactive);
     std::exception_ptr failure;
     try {
         if (camera)
@@ -719,8 +424,7 @@ void OpticalSession::close() {
         failure = std::current_exception();
     }
     try {
-        if (filter)
-            filter->close();
+        input.close();
     } catch (...) {
         failure = std::current_exception();
     }

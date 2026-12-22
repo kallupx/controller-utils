@@ -35,6 +35,11 @@ OrientationFilter::OrientationFilter(const BodyCalibration &calibration, const s
       emitter(emitter) {
     if (calibration.schema != 1 || calibration.controller_serial != serial)
         throw std::invalid_argument("body calibration belongs to a different controller");
+    validate_body_geometry(calibration, emitter);
+}
+void validate_body_geometry(const BodyCalibration &calibration, const Vector3 &emitter) {
+    const auto &mount = calibration.body_from_report_rotation;
+    const auto &bias = calibration.gyro_bias_report_rad_s;
     RigidPose rotation{};
     for (size_t i = 0; i < 3; ++i)
         for (size_t j = 0; j < 3; ++j)
@@ -47,6 +52,30 @@ OrientationFilter::OrientationFilter(const BodyCalibration &calibration, const s
         std::any_of(emitter.begin(), emitter.end(), [](double v) { return std::abs(v) >= .2; }))
         throw std::invalid_argument(
             "supply the calibrated emitter offset or an explicit preview offset");
+}
+void OrientationHistory::add(double timestamp, const Quaternion &orientation) {
+    if (!std::isfinite(timestamp) || (!samples.empty() && timestamp <= samples.back().time))
+        throw std::invalid_argument("orientation time must increase");
+    samples.push_back({timestamp, orientation});
+    if (samples.size() > 256)
+        samples.pop_front();
+}
+std::optional<Quaternion> OrientationHistory::at(double timestamp) const {
+    if (!std::isfinite(timestamp))
+        throw std::invalid_argument("invalid camera exposure time");
+    if (samples.size() < 2 || timestamp < samples.front().time || timestamp > samples.back().time)
+        return {};
+    for (size_t i = samples.size() - 1; i > 0; --i) {
+        const auto &first = samples[i - 1], &second = samples[i];
+        if (timestamp < first.time || (timestamp == first.time && i > 1))
+            continue;
+        const double cosine = dot(first.orientation, second.orientation);
+        if (second.time - first.time > .05 || std::abs(cosine) < CosPiOverEight)
+            return {};
+        return interpolate(first.orientation, second.orientation,
+                           (timestamp - first.time) / (second.time - first.time), cosine);
+    }
+    return {};
 }
 Vector3 OrientationFilter::body_vector(const Vector3 &value) const {
     return {dot(mount[0], value), dot(mount[1], value), dot(mount[2], value)};
@@ -65,16 +94,15 @@ void OrientationFilter::sample(const ControllerReport &imu, double received, dou
         throw std::invalid_argument("invalid clock sample");
     if (clock.last_tick && (imu.sensor_tick != *clock.last_tick || clock.modulus != modulus)) {
         const auto delta = (imu.sensor_tick + modulus - *clock.last_tick) % modulus;
-        if (clock.modulus != modulus || received - clock.points.back().second > 1 ||
+        if (clock.modulus != modulus || received - clock.last_received() > 1 ||
             delta * clock.scale.value_or(1) * 1e-6 > .05) {
             const auto old_scale = clock.scale;
             clock = SensorClock{};
             clock.scale = old_scale;
             clock.offset = received;
             previous.reset();
-            history = PoseHistory{};
+            history.samples.clear();
             still.clear();
-            ++imu_recoveries;
         }
     }
     const auto timestamp = clock.add(imu.sensor_tick, received, modulus);
@@ -104,15 +132,14 @@ void OrientationFilter::sample(const ControllerReport &imu, double received, dou
             return;
         }
         orientation = recenter(mean, *head);
-        recenter_time = *timestamp + frame_offset;
-        acceleration_bias = subtract(mean, scale(direction, 9.80665));
     } else if (before) {
         const double dt = (elapsed - before->first) * *clock.scale;
         auto corrected = scale(add(omega, before->second), .5);
         const auto predicted = rotate(conjugate(*orientation), {0, 1, 0});
         if (gravity > .9 * 9.80665 && gravity < 1.1 * 9.80665) {
             const auto measured = unit(up);
-            if (dot(measured, predicted) > std::cos(20 * std::acos(-1.) / 180))
+            constexpr double CosTwentyDegrees = .9396926207859084;
+            if (dot(measured, predicted) > CosTwentyDegrees)
                 corrected = add(corrected, scale(cross(measured, predicted), gravity_gain));
         }
         orientation = integrate(*orientation, corrected, dt);
@@ -120,6 +147,6 @@ void OrientationFilter::sample(const ControllerReport &imu, double received, dou
     if (!timestamp)
         return;
     orientation_time = *timestamp + frame_offset;
-    history.add(*orientation_time, rigid_pose(*orientation, {}));
+    history.add(*orientation_time, *orientation);
 }
 } // namespace ct

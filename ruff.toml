@@ -4,7 +4,7 @@ extend-exclude = ["build", "third_party", "assets"]
 
 [per-file-target-version]
 "tools/frame_*.py" = "py312"
-"packaging/frame_install.py" = "py312"
+"packaging/*.py" = "py312"
 
 [lint]
 select = ["E4", "E7", "E9", "F", "I"]

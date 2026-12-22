@@ -17,18 +17,29 @@ struct BodyCalibration {
 Vector3 unit(const Vector3 &value);
 Quaternion recenter(const Vector3 &gravity, const RigidPose &head);
 
+void validate_body_geometry(const BodyCalibration &calibration, const Vector3 &emitter);
+
+class OrientationHistory {
+  public:
+    struct Sample {
+        double time;
+        Quaternion orientation;
+    };
+    std::deque<Sample> samples;
+    void add(double timestamp, const Quaternion &orientation);
+    std::optional<Quaternion> at(double timestamp) const;
+};
+
 class OrientationFilter {
   public:
     std::array<Vector3, 3> mount;
     Vector3 bias, emitter;
     SensorClock clock;
-    PoseHistory history;
+    OrientationHistory history;
     std::deque<Vector3> still;
     std::optional<std::pair<double, Vector3>> previous;
     std::optional<Quaternion> orientation;
-    std::optional<double> orientation_time, recenter_time;
-    Vector3 acceleration_bias{};
-    unsigned imu_recoveries = 0;
+    std::optional<double> orientation_time;
     OrientationFilter(const BodyCalibration &calibration, const std::string &serial,
                       const Vector3 &emitter);
     Vector3 body_vector(const Vector3 &value) const;

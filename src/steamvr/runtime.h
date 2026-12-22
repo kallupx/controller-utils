@@ -1,4 +1,5 @@
 #pragma once
+#include "module.h"
 #include "tracking/math.h"
 #include "touchpad_cursor.h"
 #include <optional>
@@ -25,6 +26,8 @@ class Runtime final : public RuntimeView {
     void (*shutdown_)() = nullptr;
     void *(*interface_)(const char *, vr::EVRInitError *) = nullptr;
     bool initialized_ = false;
+    const void *paths_ = nullptr;
+    std::optional<steamvr::Module> vrclient_module_;
     TouchpadCursor cursor_;
 
   public:
@@ -48,6 +51,7 @@ class Runtime final : public RuntimeView {
     std::optional<RigidPose> head_pose(int origin = 1) override;
     std::optional<unsigned> primary_dashboard_device() override;
     bool set_menu_cursor(MenuCursor mode) override;
+    const steamvr::Module &vrclient_module(const void *address);
     uint64_t path_handle(const char *name);
     void close();
 };

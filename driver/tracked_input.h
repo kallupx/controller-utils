@@ -5,10 +5,16 @@
 #include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 namespace ct {
+namespace wire {
+struct AppInput;
+}
 struct TrackedInputState {
     double time = 0;
     bool enabled = false, activate = true, cursor_only = false;
@@ -29,15 +35,19 @@ class TrackedInput final : public vr::ITrackedDeviceServerDriver {
     vr::TrackedDeviceIndex_t index = vr::k_unTrackedDeviceIndexInvalid;
     vr::PropertyContainerHandle_t container = vr::k_ulInvalidPropertyContainer;
     std::string serial;
+    char raw_serial_[20]{};
     bool registered = false, connected = false, trigger_down = false, grip_down = false,
          armed = false, dirty = false;
     double last_input_time = 0;
-    vr::VRInputComponentHandle_t trigger_value = 0, trigger_click = 0, trigger_touch = 0;
-    vr::VRInputComponentHandle_t grip_value = 0, grip_click = 0, grip_touch = 0;
-    vr::VRInputComponentHandle_t stick_x = 0, stick_y = 0, stick_click = 0, stick_touch = 0;
-    vr::VRInputComponentHandle_t bumper = 0, back = 0, tip = 0, activate = 0;
-    vr::VRInputComponentHandle_t pad_x = 0, pad_y = 0, pad_touch = 0, pad_click = 0;
-    vr::VRInputComponentHandle_t scroll_x = 0, scroll_y = 0, scroll_touch = 0, scroll_click = 0;
+    template <class T> struct Component {
+        vr::VRInputComponentHandle_t handle = 0;
+        std::optional<T> published;
+    };
+    Component<float> trigger_value, grip_value, stick_x, stick_y, pad_x, pad_y, scroll_x, scroll_y;
+    Component<bool> trigger_click, trigger_touch, grip_click, grip_touch, stick_click, stick_touch,
+        bumper, back, activate, pad_touch, pad_click, scroll_touch, scroll_click;
+    vr::VRInputComponentHandle_t tip = 0;
+    std::optional<Matrix> last_tip;
     vr::DriverPose_t last_pose{};
     TipCursor cursor;
     PadMotionFilter scroll_motion;
@@ -52,8 +62,8 @@ class TrackedInput final : public vr::ITrackedDeviceServerDriver {
         return pose;
     }
     static bool fresh(double value, double now) {
-        return std::isfinite(value) && std::isfinite(now) && value > 0 && now - value >= -.02 &&
-               now - value <= .15;
+        const auto age = now - value;
+        return value > 0 && age >= -.02 && age <= .15;
     }
     static bool quaternion_valid(const vr::HmdQuaternion_t &q) {
         const double norm = q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z;
@@ -74,28 +84,40 @@ class TrackedInput final : public vr::ITrackedDeviceServerDriver {
                     return false;
         return true;
     }
-    void boolean(const char *path, vr::VRInputComponentHandle_t &handle) {
-        if (input->CreateBooleanComponent(container, path, &handle) != vr::VRInputError_None)
+    void boolean(const char *path, Component<bool> &component) {
+        component = {};
+        if (input->CreateBooleanComponent(container, path, &component.handle) !=
+            vr::VRInputError_None)
             throw std::runtime_error("cannot create native boolean input");
     }
-    void scalar(const char *path, vr::VRInputComponentHandle_t &handle, bool two_sided = false) {
-        if (input->CreateScalarComponent(container, path, &handle, vr::VRScalarType_Absolute,
-                                         two_sided ? vr::VRScalarUnits_NormalizedTwoSided
-                                                   : vr::VRScalarUnits_NormalizedOneSided) !=
-            vr::VRInputError_None)
+    void scalar(const char *path, Component<float> &component, bool two_sided = false) {
+        component = {};
+        if (input->CreateScalarComponent(
+                container, path, &component.handle, vr::VRScalarType_Absolute,
+                two_sided ? vr::VRScalarUnits_NormalizedTwoSided
+                          : vr::VRScalarUnits_NormalizedOneSided) != vr::VRInputError_None)
             throw std::runtime_error("cannot create native scalar input");
     }
     void property(vr::ETrackedPropertyError error) {
         if (error != vr::TrackedProp_Success)
             throw std::runtime_error("cannot set native input property");
     }
-    bool set_boolean(vr::VRInputComponentHandle_t handle, bool value, double offset = 0) {
-        return !handle ||
-               input->UpdateBooleanComponent(handle, value, offset) == vr::VRInputError_None;
+    template <class T, class Update>
+    bool set(Component<T> &component, T value, double offset, Update update) {
+        if (!component.handle || component.published == value)
+            return true;
+        if ((input->*update)(component.handle, value, offset) != vr::VRInputError_None) {
+            component.published.reset();
+            return false;
+        }
+        component.published = value;
+        return true;
     }
-    bool set_scalar(vr::VRInputComponentHandle_t handle, float value, double offset = 0) {
-        return !handle ||
-               input->UpdateScalarComponent(handle, value, offset) == vr::VRInputError_None;
+    bool set_boolean(Component<bool> &component, bool value, double offset = 0) {
+        return set(component, value, offset, &vr::IVRDriverInput::UpdateBooleanComponent);
+    }
+    bool set_scalar(Component<float> &component, float value, double offset = 0) {
+        return set(component, value, offset, &vr::IVRDriverInput::UpdateScalarComponent);
     }
     static Matrix matrix(const vr::HmdQuaternion_t &q, const double *position) {
         const double s = 2 / (q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z);
@@ -114,30 +136,44 @@ class TrackedInput final : public vr::ITrackedDeviceServerDriver {
         return result;
     }
     static Matrix world_body(const vr::DriverPose_t &body) {
-        return multiply(
-            matrix(body.qWorldFromDriverRotation, body.vecWorldFromDriverTranslation),
-            multiply(matrix(body.qRotation, body.vecPosition),
-                     matrix(body.qDriverFromHeadRotation, body.vecDriverFromHeadTranslation)));
+        const auto rotation = matrix(body.qRotation, body.vecPosition);
+        const auto identity_transform = [](const vr::HmdQuaternion_t &q, const double *p) {
+            return q.w == 1 && q.x == 0 && q.y == 0 && q.z == 0 && p[0] == 0 && p[1] == 0 &&
+                   p[2] == 0;
+        };
+        if (identity_transform(body.qWorldFromDriverRotation, body.vecWorldFromDriverTranslation) &&
+            identity_transform(body.qDriverFromHeadRotation, body.vecDriverFromHeadTranslation))
+            return rotation;
+        return multiply(matrix(body.qWorldFromDriverRotation, body.vecWorldFromDriverTranslation),
+                        multiply(rotation, matrix(body.qDriverFromHeadRotation,
+                                                  body.vecDriverFromHeadTranslation)));
     }
-    bool set_tip(const Matrix &matrix) {
+    bool set_tip(const Matrix &matrix, bool force = false) {
+        if (!tip || (!force && last_tip == matrix))
+            return true;
         vr::HmdMatrix34_t offset{};
         for (int r = 0; r < 3; ++r)
             for (int c = 0; c < 4; ++c)
                 offset.m[r][c] = matrix[4 * c + r];
-        return !tip || input->UpdatePoseComponent(tip, &offset, 0) == vr::VRInputError_None;
+        if (input->UpdatePoseComponent(tip, &offset, 0) != vr::VRInputError_None) {
+            last_tip.reset();
+            return false;
+        }
+        last_tip = matrix;
+        return true;
     }
     void release() {
-        for (auto handle :
-             {trigger_click, trigger_touch, grip_click, grip_touch, stick_click, stick_touch,
-              bumper, back, pad_touch, pad_click, scroll_touch, scroll_click, activate})
-            set_boolean(handle, false);
-        for (auto handle :
-             {trigger_value, grip_value, stick_x, stick_y, pad_x, pad_y, scroll_x, scroll_y})
-            set_scalar(handle, 0);
+        for (auto *component :
+             {&trigger_click, &trigger_touch, &grip_click, &grip_touch, &stick_click, &stick_touch,
+              &bumper, &back, &pad_touch, &pad_click, &scroll_touch, &scroll_click, &activate})
+            set_boolean(*component, false);
+        for (auto *component : {&trigger_value, &grip_value, &stick_x, &stick_y, &pad_x, &pad_y,
+                                &scroll_x, &scroll_y})
+            set_scalar(*component, 0);
         cursor.reset();
         scroll_motion.reset();
         scroll_position = {};
-        set_tip(TipCursor::offset());
+        set_tip(cursor.pointer_offset(DefaultPointerAngle));
         trigger_down = grip_down = false;
     }
 
@@ -148,14 +184,17 @@ class TrackedInput final : public vr::ITrackedDeviceServerDriver {
         if (!host || !input || !properties_)
             throw std::invalid_argument("missing OpenVR input interface");
     }
-    bool register_device(const std::string &actual_serial) {
+    bool register_device(std::string_view actual_serial) {
         if (registered)
-            return serial == "controllerutils-sc26-input-" + actual_serial;
+            return actual_serial == raw_serial_;
         if (actual_serial.size() < 8 || actual_serial.size() > 19 ||
             !std::all_of(actual_serial.begin(), actual_serial.end(),
                          [](char c) { return (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'); }))
             throw std::invalid_argument("invalid native input serial");
-        serial = "controllerutils-sc26-input-" + actual_serial;
+        std::copy(actual_serial.begin(), actual_serial.end(), raw_serial_);
+        raw_serial_[actual_serial.size()] = 0;
+        serial = "controllerutils-sc26-input-";
+        serial += actual_serial;
         registered =
             host->TrackedDeviceAdded(serial.c_str(), vr::TrackedDeviceClass_Controller, this);
         return registered;
@@ -211,7 +250,8 @@ class TrackedInput final : public vr::ITrackedDeviceServerDriver {
             if (input->CreatePoseComponent(container, "/pose/cursor", &tip) !=
                 vr::VRInputError_None)
                 throw std::runtime_error("cannot create native pointer pose");
-            if (!set_tip(TipCursor::offset()))
+            last_tip.reset();
+            if (!set_tip(cursor.pointer_offset(DefaultPointerAngle)))
                 throw std::runtime_error("cannot set native pointer pose");
             release();
             last_pose = disconnected_pose();
@@ -237,8 +277,24 @@ class TrackedInput final : public vr::ITrackedDeviceServerDriver {
                                   std::isfinite(state.pad_y) && std::abs(state.pad_y) <= 1 &&
                                   std::isfinite(state.scroll_x) && std::abs(state.scroll_x) <= 1 &&
                                   std::isfinite(state.scroll_y) && std::abs(state.scroll_y) <= 1;
-        if (!state.enabled || !fresh(state.time, now) || !fresh(pose_time, now) ||
-            state.time < last_input_time || !values_valid || !pose_valid(body)) {
+        if (!values_valid || !pose_valid(body)) {
+            yield();
+            return;
+        }
+        // Direct updates surface tip write errors even when the submitted pose is identical.
+        update_validated(body, pose_time, state, now, true);
+    }
+
+  private:
+    friend void publish_input(TrackedInput &tracked, const wire::AppInput &app_input, double time,
+                              int trackpad_sensitivity_percent);
+
+    void update_validated(const vr::DriverPose_t &body, double pose_time,
+                          const TrackedInputState &state, double now, bool force_tip = false) {
+        if (index == vr::k_unTrackedDeviceIndexInvalid)
+            return;
+        if (!state.enabled || !body.poseIsValid || !fresh(state.time, now) ||
+            !fresh(pose_time, now) || state.time < last_input_time) {
             yield();
             return;
         }
@@ -276,7 +332,7 @@ class TrackedInput final : public vr::ITrackedDeviceServerDriver {
             if (armed && state.pad_touch && state.cursor_only)
                 for (int i = 0; i < 3; ++i)
                     aim[12 + i] += 4.f * aim[8 + i];
-            if (!set_tip(aim)) {
+            if (!set_tip(aim, force_tip)) {
                 yield();
                 return;
             }
@@ -334,6 +390,8 @@ class TrackedInput final : public vr::ITrackedDeviceServerDriver {
         if (!ok)
             yield();
     }
+
+  public:
     void yield() {
         if (index == vr::k_unTrackedDeviceIndexInvalid || !dirty)
             return;
@@ -369,7 +427,7 @@ class TrackedInput final : public vr::ITrackedDeviceServerDriver {
         if (!response || !size)
             return;
         response[0] = 0;
-        if (request && std::string(request) == "cursor_status")
+        if (request && std::strcmp(request, "cursor_status") == 0)
             std::snprintf(
                 response, size, "{\"flags\":%u,\"cursor_updates\":%llu}",
                 input_status.load(std::memory_order_relaxed),

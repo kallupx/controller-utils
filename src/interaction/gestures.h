@@ -2,7 +2,6 @@
 #include "controller/report.h"
 #include <optional>
 #include <string>
-#include <vector>
 
 namespace ct {
 struct ButtonLabel {
@@ -50,17 +49,6 @@ class BindingCapture {
     std::optional<double> started;
     explicit BindingCapture(double now) : deadline(now + 10) {}
     std::optional<uint32_t> update(std::optional<uint32_t> buttons, double now);
-};
-
-class SteamShortcuts {
-  public:
-    bool down = false, fired = false, keyboard_chord = false, screenshot_chord = false,
-         camera_armed = false, second_tap = false;
-    bool hold_enabled = false;
-    std::optional<double> started, last_tap, last_sample;
-    std::vector<std::string> update(uint32_t buttons, double now, bool enabled,
-                                    bool keyboard = false, bool observed = true);
-    std::optional<double> progress(double now) const;
 };
 
 struct KeyboardObservation {

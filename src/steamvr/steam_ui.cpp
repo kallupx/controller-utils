@@ -36,7 +36,7 @@ std::string bounded(const std::string &text) {
 SteamUiClient::SteamUiClient(std::string serial, bool keyboard_only, SteamUiConnect connect,
                              std::function<double()> monotonic)
     : serial_(std::move(serial)), keyboard_only_(keyboard_only),
-      connect_(connect ? std::move(connect) : connect_steam_ui),
+      connect_(connect ? std::move(connect) : [] { return connect_steam_ui(); }),
       clock_(monotonic ? std::move(monotonic) : monotonic_time) {
     if (!steamui::serial_valid(serial_))
         throw std::invalid_argument("Expected one valid controller serial");
@@ -71,6 +71,7 @@ void SteamUiClient::send(const FilterRequest &request) {
     const auto time = clock_();
     if (!std::isfinite(time) || time < 0)
         throw std::invalid_argument("Invalid Steam UI heartbeat time");
+    bool immediate;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (stopping_ || !running_)
@@ -79,6 +80,19 @@ void SteamUiClient::send(const FilterRequest &request) {
                       request_.tap != next.tap;
         request_ = next;
         heartbeat_ = time;
+        immediate = immediate_;
+    }
+    if (immediate)
+        changed_.notify_one();
+}
+void SteamUiClient::request_keyboard() {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (stopping_ || !running_)
+            throw std::runtime_error("Steam input filter stopped");
+        if (keyboard_only_)
+            return;
+        keyboard_requested_ = true;
     }
     changed_.notify_one();
 }
@@ -92,11 +106,23 @@ std::vector<FilterEvent> SteamUiClient::poll() {
     }
     return result;
 }
+std::vector<FilterEvent> SteamUiClient::poll_keyboard() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<FilterEvent> result;
+    result.swap(keyboard_events_);
+    return result;
+}
 void SteamUiClient::publish(FilterEvent event) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (events_.size() == 128)
         throw std::runtime_error("Steam input filter event limit exceeded");
     events_.push_back(std::move(event));
+}
+void SteamUiClient::publish_keyboard(FilterEvent event) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (keyboard_events_.size() == 128)
+        throw std::runtime_error("Steam input filter event limit exceeded");
+    keyboard_events_.push_back(std::move(event));
 }
 void SteamUiClient::run() {
     std::unique_ptr<SteamUiConnection> connection;
@@ -114,34 +140,53 @@ void SteamUiClient::run() {
             while (true) {
                 FilterRequest request;
                 double heartbeat;
+                bool keyboard;
                 {
                     std::unique_lock<std::mutex> lock(mutex_);
-                    if (clock_() < next && !immediate_ && !stopping_)
-                        changed_.wait_for(lock, std::chrono::milliseconds(25),
-                                          [&] { return stopping_ || immediate_; });
+                    const auto remaining = next - clock_();
+                    if (remaining > 0)
+                        changed_.wait_for(lock, std::chrono::duration<double>(remaining), [&] {
+                            return stopping_ || immediate_ || keyboard_requested_;
+                        });
                     if (stopping_)
                         break;
-                    if (std::exchange(immediate_, false))
+                    keyboard = std::exchange(keyboard_requested_, false);
+                    if (!keyboard && std::exchange(immediate_, false))
                         next = 0;
                     request = request_;
                     heartbeat = heartbeat_;
                 }
                 const auto now = clock_();
-                if (now < next)
+                if (!keyboard && now < next)
                     continue;
                 const bool enabled = request.enabled && now - heartbeat < 2;
                 const bool typing = request.typing && now - heartbeat < 2;
                 try {
-                    if (!enabled && !typing && !cleanup_needed) {
-                        connection.reset();
+                    if (!keyboard && !enabled && !typing && !cleanup_needed) {
                         publish(FilterState{false, -1, serial_, now});
                         next = clock_() + .20;
                         continue;
                     }
+                    bool reused = bool(connection);
                     if (!connection)
                         connection = connect_();
                     if (!connection)
                         throw std::runtime_error("Steam UI connection is unavailable");
+                    if (keyboard) {
+                        json::Value result;
+                        try {
+                            result = connection->renew({serial_, owner_, false, true, true});
+                        } catch (const std::exception &) {
+                            if (!reused)
+                                throw;
+                            connection = connect_();
+                            if (!connection)
+                                throw std::runtime_error("Steam UI connection is unavailable");
+                            result = connection->renew({serial_, owner_, false, true, true});
+                        }
+                        publish_keyboard(confirmation(result.get(), serial_, clock_()));
+                        continue;
+                    }
                     cleanup_needed = cleanup_needed || enabled || typing;
                     auto result = connection->renew({serial_, owner_, enabled, false, false, typing,
                                                      request.touches, request.held,
@@ -149,17 +194,18 @@ void SteamUiClient::run() {
                     auto state = confirmation(result.get(), serial_, clock_());
                     cleanup_needed = state.active || keyboard_watch(result.get());
                     publish(std::move(state));
-                    if (!cleanup_needed && !enabled && !typing)
-                        connection.reset();
                     last_error.clear();
                     next = clock_() + .20;
                 } catch (const std::exception &error) {
                     connection.reset();
-                    if (last_error != error.what()) {
+                    if (keyboard) {
+                        publish_keyboard(FilterError{bounded(error.what())});
+                    } else if (last_error != error.what()) {
                         last_error = error.what();
                         publish(FilterError{bounded(last_error)});
                     }
-                    next = clock_() + .50;
+                    if (!keyboard)
+                        next = clock_() + .50;
                 }
             }
         }
@@ -167,7 +213,7 @@ void SteamUiClient::run() {
         std::lock_guard<std::mutex> lock(mutex_);
         terminal_error_ = bounded(error.what());
     }
-    if (!keyboard_only_ && (connection || cleanup_needed)) {
+    if (cleanup_needed) {
         try {
             if (!connection)
                 connection = connect_();
