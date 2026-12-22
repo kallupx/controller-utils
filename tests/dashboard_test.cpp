@@ -48,6 +48,8 @@ Status enabled_status() {
     status.smoothing = 20;
     status.pointer_angle_deg = ct::DefaultPointerAngle;
     status.trackpad_sensitivity_percent = ct::DefaultTrackpadSensitivity;
+    status.short_hold_ms = ct::DefaultShortHoldMs;
+    status.long_hold_ms = ct::DefaultLongHoldMs;
     return status;
 }
 void apply(Dashboard &dashboard, Status status) {
@@ -260,6 +262,116 @@ void trackpad_sensitivity_slider() {
     CHECK((changes == std::vector<int>{150, 200, 50, 100}));
     CHECK(!dashboard.trackpad_sensitivity.pending && dashboard.trackpad_sensitivity.value == 100);
     CHECK(dashboard.pointer_angle.value == ct::DefaultPointerAngle);
+}
+void hold_duration_sliders() {
+    std::vector<std::pair<int, int>> changes;
+    Dashboard dashboard(nullptr, [&](ct::ui::Event event) {
+        const auto hold = std::get<ct::ui::HoldDurations>(event);
+        changes.emplace_back(hold.short_hold_ms, hold.long_hold_ms);
+    });
+    const auto sync = [&](int short_ms = ct::DefaultShortHoldMs,
+                          int long_ms = ct::DefaultLongHoldMs) {
+        auto status = enabled_status();
+        status.short_hold_ms = short_ms;
+        status.long_hold_ms = long_ms;
+        apply(dashboard, std::move(status));
+    };
+    const auto mouse = [&](vr::EVREventType type, float x, float y) {
+        CHECK(dashboard.pointer(mouse_event(type, x, y, 3)) == Control::None);
+    };
+    const auto drag = [&](const Dashboard::Slider &slider, int value) {
+        const float y = float(slider.row + 62 - dashboard.scroll_offset());
+        const int minimum = dashboard.slider_min(slider);
+        const int maximum = dashboard.slider_max(slider);
+        const float x = float(Dashboard::slider_start) +
+                        float(Dashboard::slider_end - Dashboard::slider_start) *
+                            float(value - minimum) / float(maximum - minimum);
+        mouse(Move, x, y);
+        mouse(Down, x, y);
+        CHECK(dashboard.slider_drag && dashboard.slider_drag->slider == &slider);
+        mouse(Up, x, y);
+        CHECK(!dashboard.slider_drag);
+    };
+    dashboard.page = Tab::Controls;
+    sync();
+    CHECK(dashboard.short_hold.value == 1000 && dashboard.long_hold.value == 5000);
+    CHECK(dashboard.hold_timings().short_seconds() == 1 &&
+          dashboard.hold_timings().long_seconds() == 5);
+    CHECK(dashboard.hit(1000, Dashboard::short_hold_row + 48) == Control::ShortHold);
+    dashboard.page = Tab::Tracking;
+    CHECK(dashboard.hit(1000, Dashboard::short_hold_row + 48) != Control::ShortHold);
+    dashboard.page = Tab::Controls;
+    drag(dashboard.short_hold, 500);
+    CHECK(changes.size() == 1 && changes[0] == std::make_pair(500, 5000));
+    CHECK(dashboard.short_hold.value == 500 &&
+          dashboard.pending_holds == std::make_pair(500, 5000));
+    sync();
+    CHECK(dashboard.short_hold.value == 500 && dashboard.long_hold.value == 5000 &&
+          dashboard.pending_holds == std::make_pair(500, 5000));
+    sync(500, 5000);
+    CHECK(dashboard.short_hold.value == 500 && !dashboard.pending_holds);
+    drag(dashboard.long_hold, 1500);
+    CHECK(changes.size() == 2 && changes[1] == std::make_pair(500, 1500));
+    sync(500, 1500);
+    CHECK(dashboard.short_hold.value == 500 && dashboard.long_hold.value == 1500 &&
+          !dashboard.pending_holds);
+    dashboard.hovered = Control::None;
+    save_preview(paint(dashboard), "build/hold-durations-check.png");
+    dashboard.page = Tab::Tracking;
+    dashboard.hovered = Control::None;
+    save_preview(paint(dashboard), "build/hold-durations-hints-check.png");
+    dashboard.page = Tab::Controls;
+    drag(dashboard.long_hold, dashboard.slider_min(dashboard.long_hold));
+    CHECK(changes.size() == 3 && changes[2] == std::make_pair(500, 600));
+    sync(500, 600);
+    CHECK(!dashboard.pending_holds && dashboard.long_hold.value == 600);
+    sync(500, 1500);
+    CHECK(dashboard.long_hold.value == 1500);
+    drag(dashboard.short_hold, dashboard.slider_max(dashboard.short_hold));
+    CHECK(changes.size() == 4 && changes[3] == std::make_pair(1400, 1500));
+    sync(1400, 1500);
+    sync();
+    CHECK(dashboard.short_hold.value == 1000 && dashboard.long_hold.value == 5000);
+    dashboard.hovered = Control::None;
+    save_preview(paint(dashboard), "build/hold-durations-default-check.png");
+
+    sync(500, 1500);
+    CHECK(dashboard.short_hold.value == 500 && dashboard.long_hold.value == 1500);
+    drag(dashboard.short_hold, 1000);
+    CHECK(changes.size() == 5 && changes[4] == std::make_pair(1000, 1500));
+    CHECK(dashboard.pending_holds == std::make_pair(1000, 1500));
+    drag(dashboard.short_hold, 500);
+    CHECK(changes.size() == 6 && changes[5] == std::make_pair(500, 1500));
+    CHECK(dashboard.pending_holds == std::make_pair(500, 1500));
+    sync(500, 1500);
+    CHECK(!dashboard.pending_holds);
+    drag(dashboard.long_hold, 600);
+    CHECK(changes.size() == 7 && changes[6] == std::make_pair(500, 600));
+    CHECK(dashboard.pending_holds == std::make_pair(500, 600));
+    sync(1000, 1500);
+    CHECK(dashboard.short_hold.value == 500 && dashboard.long_hold.value == 600 &&
+          dashboard.pending_holds == std::make_pair(500, 600));
+    sync(500, 600);
+    CHECK(!dashboard.pending_holds);
+
+    const float short_y = float(Dashboard::short_hold_row + 62 - dashboard.scroll_offset());
+    const int short_minimum = dashboard.slider_min(dashboard.short_hold);
+    const int short_maximum = dashboard.slider_max(dashboard.short_hold);
+    const float short_x = float(Dashboard::slider_start) +
+                          float(Dashboard::slider_end - Dashboard::slider_start) *
+                              float(400 - short_minimum) / float(short_maximum - short_minimum);
+    mouse(Move, short_x, short_y);
+    mouse(Down, short_x, short_y);
+    CHECK(dashboard.slider_drag && dashboard.slider_drag->slider == &dashboard.short_hold);
+    CHECK(dashboard.short_hold.value == 400);
+    sync(300, 2000);
+    CHECK(dashboard.short_hold.value == 400 && dashboard.long_hold.value == 600);
+    mouse(Up, short_x, short_y);
+    CHECK(!dashboard.slider_drag);
+    CHECK(changes.size() == 8 && changes[7] == std::make_pair(400, 600));
+    CHECK(dashboard.pending_holds == std::make_pair(400, 600));
+    sync(400, 600);
+    CHECK(!dashboard.pending_holds);
 }
 void popup_dropdowns() {
     std::vector<PopupSettings> changes;
@@ -548,9 +660,9 @@ void dashboard_overlay_events() {
     const auto click = [&](float x, float y) { queue_click(dashboard, overlay, x, y); };
     click(100, 245);
     CHECK(dashboard.page == Tab::Controls);
-    const int first_navigation_control = Dashboard::navigation_heading +
-                                         Dashboard::section_heading_height +
-                                         Dashboard::card_height / 2;
+    dashboard.scroll_by(dashboard.scroll_limit(Tab::Controls));
+    const int first_navigation_control =
+        Dashboard::shortcuts_row + Dashboard::card_height / 2 - dashboard.scroll_offset();
     click(1100, first_navigation_control);
     CHECK((actions == std::vector<std::string>{"steam_shortcuts"}));
     actions.clear();
@@ -821,6 +933,7 @@ TEST(dashboard, pointer_handoff_and_sliders) {
     pointer_handoff();
     pointer_angle_slider();
     trackpad_sensitivity_slider();
+    hold_duration_sliders();
 }
 TEST(dashboard, popups_and_scrolling) {
     popup_dropdowns();

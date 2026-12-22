@@ -147,6 +147,7 @@ bool Dashboard::accept(const ct::ui::Command &command) {
     sync(dirty, smoothing, next.smoothing);
     sync_slider(pointer_angle, next.pointer_angle_deg);
     sync_slider(trackpad_sensitivity, next.trackpad_sensitivity_percent);
+    sync_hold_durations(next.short_hold_ms, next.long_hold_ms);
     sync(dirty, popup, next.popup);
     sync(dirty, autostart, next.autostart);
     sync(dirty, pinned, next.pinned);
@@ -417,7 +418,7 @@ Control Dashboard::hit(float x, float y) const {
             return Control::ScrollDown;
     }
     if (in_view && page == Tab::Controls && x >= slider_start - 14 && x <= slider_end + 14)
-        for (const auto *slider : {&pointer_angle, &trackpad_sensitivity})
+        for (const auto *slider : {&pointer_angle, &trackpad_sensitivity, &short_hold, &long_hold})
             if (content_y >= slider->row && content_y < slider->row + card_height)
                 return slider->action;
     Control hit = Control::None;
@@ -458,11 +459,37 @@ bool Dashboard::available(const Button &button) const {
     return true;
 }
 
+int Dashboard::slider_min(const Slider &slider) const {
+    if (&slider == &long_hold)
+        return std::max(slider.min, short_hold.value + slider.step);
+    return slider.min;
+}
+
+int Dashboard::slider_max(const Slider &slider) const {
+    if (&slider == &short_hold)
+        return std::min(slider.max, long_hold.value - slider.step);
+    return slider.max;
+}
+
+bool Dashboard::hold_drag_active() const {
+    return slider_drag && (slider_drag->slider == &short_hold || slider_drag->slider == &long_hold);
+}
+
 void Dashboard::sync_slider(Slider &slider, int value) {
     if (slider.pending == value)
         slider.pending.reset();
     if ((!slider_drag || slider_drag->slider != &slider) && !slider.pending)
         sync(dirty, slider.value, value);
+}
+
+void Dashboard::sync_hold_durations(int short_hold_ms, int long_hold_ms) {
+    if (pending_holds && pending_holds->first == short_hold_ms &&
+        pending_holds->second == long_hold_ms)
+        pending_holds.reset();
+    if (hold_drag_active() || pending_holds)
+        return;
+    sync(dirty, short_hold.value, short_hold_ms);
+    sync(dirty, long_hold.value, long_hold_ms);
 }
 
 void Dashboard::adjust_slider(float x) {
@@ -471,8 +498,9 @@ void Dashboard::adjust_slider(float x) {
     auto &slider = *slider_drag->slider;
     const float ratio = (std::clamp(x, float(slider_start), float(slider_end)) - slider_start) /
                         (slider_end - slider_start);
-    const int steps = (slider.max - slider.min) / slider.step;
-    const int value = slider.min + std::lround(ratio * steps) * slider.step;
+    const int minimum = slider_min(slider);
+    const int steps = (slider_max(slider) - minimum) / slider.step;
+    const int value = minimum + std::lround(ratio * steps) * slider.step;
     sync(dirty, slider.value, value);
 }
 
@@ -482,13 +510,18 @@ void Dashboard::finish_slider_drag() {
     auto &slider = *slider_drag->slider;
     const int initial = slider_drag->initial;
     slider_drag.reset();
-    // Keep the native pointer steady while it previews either slider.
+    // Keep the native pointer steady while it previews a slider.
     if (slider.value != initial) {
-        slider.pending = slider.value;
-        if (&slider == &pointer_angle)
+        if (&slider == &pointer_angle) {
+            slider.pending = slider.value;
             emit(ct::ui::PointerAngle{slider.value});
-        else
+        } else if (&slider == &trackpad_sensitivity) {
+            slider.pending = slider.value;
             emit(ct::ui::TrackpadSensitivity{slider.value});
+        } else {
+            pending_holds = std::pair{short_hold.value, long_hold.value};
+            emit(ct::ui::HoldDurations{short_hold.value, long_hold.value});
+        }
     }
 }
 
@@ -582,7 +615,7 @@ Control Dashboard::pointer(const vr::VREvent_t &event) {
     } else if (down) {
         pressed = hovered;
         dirty |= pressed != Control::None;
-        for (auto *slider : {&pointer_angle, &trackpad_sensitivity})
+        for (auto *slider : {&pointer_angle, &trackpad_sensitivity, &short_hold, &long_hold})
             if (pressed == slider->action) {
                 slider_drag = SliderDrag{source, slider, slider->value};
                 adjust_slider(mouse_x);
@@ -694,7 +727,7 @@ void Dashboard::paint_tracking(cairo_t *c) const {
                 continue;
             auto keys = ButtonGlyphs::binding(ct::binding_label(mask));
             const auto method =
-                " (" + std::string(ct::activation_hint(bindings.activation(action, slot))) + ")";
+                " (" + ct::activation_hint(bindings.activation(action, slot), hold_timings()) + ")";
             std::string ellipsis;
             while (canvas.glyphs.layout(c, keys + ellipsis + method, size).x_advance >
                    alignment_w) {
@@ -734,8 +767,8 @@ void Dashboard::paint_slider(cairo_t *c, const Slider &slider, const std::string
         return;
     row(c, slider.row, slider.title, slider.description, 528);
     constexpr int span = slider_end - slider_start;
-    const double knob =
-        slider_start + span * double(slider.value - slider.min) / (slider.max - slider.min);
+    const int minimum = slider_min(slider), maximum = slider_max(slider);
+    const double knob = slider_start + span * double(slider.value - minimum) / (maximum - minimum);
     canvas.centered(c, slider_start, slider.row + 8, span, 38, label, 22);
     const int track_y = slider.row + 62;
     Canvas::rectangle(c, slider_start, track_y - 3, span, 6, Palette::disabled);
@@ -758,6 +791,9 @@ void Dashboard::paint_controls(cairo_t *c) const {
     if (percent % 100)
         sensitivity_label += "." + std::to_string(percent % 100 / 10);
     paint_slider(c, trackpad_sensitivity, sensitivity_label + "×");
+    section_title(c, hold_heading, "Hold durations");
+    paint_slider(c, short_hold, ct::hold_duration_seconds(short_hold.value) + " s");
+    paint_slider(c, long_hold, ct::hold_duration_seconds(long_hold.value) + " s");
     section_title(c, navigation_heading, "Navigation and typing");
     card(c, navigation_row);
     const auto tip = [&](int line, const char *label, const char *description) {
@@ -785,7 +821,7 @@ std::string Dashboard::binding_text(ct::BindingAction action, bool include_activ
         text += ButtonGlyphs::binding(ct::binding_label(mask));
         if (include_activation && bindings.configurable(action))
             text +=
-                " (" + std::string(ct::activation_hint(bindings.activation(action, slot))) + ")";
+                " (" + ct::activation_hint(bindings.activation(action, slot), hold_timings()) + ")";
     }
     return text.empty() ? "Unbound" : text;
 }
@@ -807,10 +843,11 @@ void Dashboard::paint_bindings(cairo_t *c) const {
                 popup_x - card_gap - 120 - inner_x - padding);
             if (editable_activation()) {
                 const auto mode = bindings.activation(*editing_binding, slot);
-                std::string help = ct::activation_hint(mode);
+                std::string help = ct::activation_hint(mode, hold_timings());
                 if (mode == ct::Activation::Hold ||
                     (mode == ct::Activation::CustomHold && (mask & ct::SteamButton)))
-                    help = "release after 1 second and before 4";
+                    help = "release after " + ct::hold_duration_hint(short_hold.value) +
+                           " and before 4";
                 help[0] = char(std::toupper(static_cast<unsigned char>(help[0])));
                 paint_dropdown(c, activation_dropdowns[slot], help + ".");
             }
