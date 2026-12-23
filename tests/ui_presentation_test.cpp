@@ -110,4 +110,18 @@ TEST(ui_presentation, exchanges_typed_events_across_threads) {
     std::vector<Command> commands;
     channel.commands(commands);
     assert(commands.empty());
+
+    Presentation holds;
+    Status baseline{}, updated{};
+    updated.short_hold_ms = 500;
+    updated.long_hold_ms = 1500;
+    assert(baseline.short_hold_ms == 1000 && baseline.long_hold_ms == 5000);
+    assert(!(baseline == updated));
+    holds.send(std::make_unique<Status>(updated));
+    holds.emit(HoldDurations{500, 1500});
+    holds.commands(commands);
+    holds.events(events);
+    assert(commands.size() == 1 && *std::get<std::unique_ptr<Status>>(commands[0]) == updated);
+    assert(events.size() == 1 && std::get<HoldDurations>(events[0]).short_hold_ms == 500 &&
+           std::get<HoldDurations>(events[0]).long_hold_ms == 1500);
 }

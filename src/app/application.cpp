@@ -271,6 +271,18 @@ void Application::dispatch(const ui::Event &event, bool in_dashboard, bool &rest
                       throw std::invalid_argument("invalid trackpad sensitivity");
                   set(&Settings::trackpad_sensitivity_percent, sensitivity.percent, true);
               },
+              [&](ui::HoldDurations holds) {
+                  if (!valid_hold_durations(holds.short_hold_ms, holds.long_hold_ms))
+                      throw std::invalid_argument("invalid hold durations");
+                  if (holds.short_hold_ms != options_.short_hold_ms ||
+                      holds.long_hold_ms != options_.long_hold_ms) {
+                      auto next = options_;
+                      next.short_hold_ms = holds.short_hold_ms;
+                      next.long_hold_ms = holds.long_hold_ms;
+                      update_options(std::move(next), true, true);
+                      bindings_.reset();
+                  }
+              },
               [&](ui::PopupChanged popup) {
                   if (size_t(popup.settings.size) >= ui::popup_size_labels.size() ||
                       size_t(popup.settings.position) >= ui::popup_position_labels.size())
@@ -381,12 +393,13 @@ void Application::step(bool awake, bool connected, const std::vector<ControllerI
                 capture_.reset();
                 bindings_.reset();
                 bindings_.update(options_.bindings, eligible, latest_buttons_, time,
-                                 local_input && fresh);
+                                 local_input && fresh, options_.hold_timings());
                 last_status_ = 0;
             }
             return;
         }
-        routed = bindings_.update(values, eligible, latest_buttons_, time, local_input && fresh);
+        routed = bindings_.update(values, eligible, latest_buttons_, time, local_input && fresh,
+                                  options_.hold_timings());
         fired |= routed.fired;
     };
     const bool began_in_capture = bool(capture_);
@@ -582,6 +595,8 @@ void Application::step(bool awake, bool connected, const std::vector<ControllerI
             options_.smoothing_ms,
             options_.pointer_angle_deg,
             options_.trackpad_sensitivity_percent,
+            options_.short_hold_ms,
+            options_.long_hold_ms,
             connected,
             bool(count || (input && (input->error || (keyboard_.typing &&
                                                       input->keyboard_health == "recovering")))),

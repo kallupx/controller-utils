@@ -1,5 +1,6 @@
 #pragma once
 #include "gestures.h"
+#include "hold_durations.h"
 #include "platform/json.h"
 #include <array>
 #include <bitset>
@@ -27,7 +28,7 @@ enum class BindingMode { Default, Press, DoubleTap, Hold };
 inline constexpr std::array binding_mode_labels{"Press", "Double tap", "Hold"};
 std::optional<BindingMode> binding_mode(std::string_view key);
 const char *binding_mode_key(BindingMode mode);
-const char *activation_hint(Activation activation);
+std::string activation_hint(Activation activation, const HoldTimings &timings = {});
 BindingMode displayed_mode(Activation activation);
 
 struct BindingDefinition {
@@ -38,8 +39,8 @@ struct BindingDefinition {
 
 inline constexpr uint32_t SteamButton = 0x10000, QuickAccessButton = 0x10;
 inline constexpr std::array<BindingDefinition, 12> BindingDefinitions{{
-    {"realign", "Realign", "Hold 1 second, then release.", Activation::Realign, {0x4040}},
-    {"restart", "Restart tracking", "Hold for 5 seconds.", Activation::Restart, {0x4040}},
+    {"realign", "Realign", "Hold, then release.", Activation::Realign, {0x4040}},
+    {"restart", "Restart tracking", "Hold to restart tracking.", Activation::Restart, {0x4040}},
     {"ui_control",
      "Toggle UI control",
      "Press to turn aiming and the pad cursor on or off.",
@@ -62,11 +63,7 @@ inline constexpr std::array<BindingDefinition, 12> BindingDefinitions{{
      Activation::Press,
      {SteamButton | 4}},
     {"dashboard", "Steam dashboard", "Tap to open or close.", Activation::Tap, {SteamButton}},
-    {"recenter",
-     "Recenter SteamVR",
-     "Hold 1 second, then release.",
-     Activation::Hold,
-     {SteamButton}},
+    {"recenter", "Recenter SteamVR", "Hold, then release.", Activation::Hold, {SteamButton}},
     {"passthrough",
      "Passthrough",
      "Tap twice to toggle passthrough.",
@@ -150,7 +147,6 @@ class BindingRouter {
         uint64_t subsets = 0, suppressed = 0, long_holds = 0;
         bool exact = false, limited_hold = false, wait_for_release = false;
         bool supersets = false, double_tap = false, has_short_hold = false;
-        double release_limit = 0;
     };
     std::array<Press, SlotCount> presses_{};
     std::array<Candidate, SlotCount> candidates_{};
@@ -164,7 +160,7 @@ class BindingRouter {
 
   public:
     BindingResult update(const Bindings &bindings, BindingActions eligible, uint32_t buttons,
-                         double now, bool fresh);
+                         double now, bool fresh, const HoldTimings &timings = {});
     void reset() {
         initialized_ = false;
     }

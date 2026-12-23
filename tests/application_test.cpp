@@ -264,6 +264,33 @@ TEST(application, slider_changes_reach_session_and_debounce_disk_saves) {
     CHECK(host.saves.size() == 3 && host.saves.back().pointer_angle_deg == 10);
 }
 
+TEST(application, hold_duration_changes_reach_session_and_debounce_disk_saves) {
+    Scenario s;
+    auto &host = s.host;
+    s.step();
+    CHECK(host.saves.empty());
+    s.events({HoldDurations{500, 1500}});
+    s.step();
+    CHECK(s.app.options().short_hold_ms == 500 && s.app.options().long_hold_ms == 1500);
+    CHECK(host.tracks == 1 && host.applied.size() == 1 && host.saves.empty());
+    CHECK(host.applied.back().short_hold_ms == 500 && host.applied.back().long_hold_ms == 1500);
+    CHECK(host.last_status().short_hold_ms == 500 && host.last_status().long_hold_ms == 1500);
+    s.advance(.39);
+    CHECK(host.saves.empty());
+    s.advance(.02);
+    CHECK(host.saves.size() == 1 && host.saves.back().short_hold_ms == 500 &&
+          host.saves.back().long_hold_ms == 1500);
+    s.events({HoldDurations{500, 1500}});
+    s.advance(.5);
+    CHECK(host.saves.size() == 1 && host.applied.size() == 1);
+    s.report(0);
+    s.report(SteamButton);
+    for (int i = 0; i < 4; ++i)
+        s.report(SteamButton, .1);
+    s.report(0, .11);
+    CHECK(host.shortcuts.size() == 1 && host.shortcuts.front() == "recenter");
+}
+
 TEST(application, resume_checkpoint_survives_sleep_and_disconnect) {
     Scenario s;
     auto &host = s.host;
@@ -370,9 +397,13 @@ TEST(application, validates_events_and_classifies_retry_errors) {
     static_assert(std::is_same_v<decltype(KeyboardState::visible), bool>);
     static_assert(std::is_same_v<decltype(PointerAngle::degrees), int>);
     static_assert(std::is_same_v<decltype(TrackpadSensitivity::percent), int>);
+    static_assert(std::is_same_v<decltype(HoldDurations::short_hold_ms), int>);
+    static_assert(std::is_same_v<decltype(HoldDurations::long_hold_ms), int>);
     static_assert(std::tuple_size_v<decltype(OriginChanged::transform)> == 12);
     for (const Event &event :
          {Event{PointerAngle{31}}, Event{TrackpadSensitivity{49}}, Event{TrackpadSensitivity{155}},
+          Event{HoldDurations{150, 1500}}, Event{HoldDurations{500, 1550}},
+          Event{HoldDurations{1500, 1500}}, Event{HoldDurations{1500, 500}},
           Event{PopupChanged{{PopupSize(4), PopupPosition::Center}}},
           Event{PopupChanged{{PopupSize::Medium, PopupPosition(-1)}}},
           Event{KeyboardState{1100., true, false, true}},

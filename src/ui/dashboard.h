@@ -9,6 +9,8 @@ enum class Control {
     None,
     PointerAngle,
     TrackpadSensitivity,
+    ShortHold,
+    LongHold,
     PopupSize,
     PopupPosition,
     PopupDismiss,
@@ -74,9 +76,12 @@ struct Dashboard {
     static constexpr int smoothing_row = settings_heading + section_heading_height,
                          popup_size_y = smoothing_row + row_pitch,
                          popup_position_y = popup_size_y + row_pitch;
-    static constexpr int angle_row = second_row, sensitivity_row = third_row;
+    static constexpr int angle_row = second_row, sensitivity_row = third_row,
+                         hold_heading = sensitivity_row + card_height + padding,
+                         short_hold_row = hold_heading + section_heading_height,
+                         long_hold_row = short_hold_row + row_pitch;
     static constexpr int slider_start = 856, slider_end = inner_right - 14;
-    static constexpr int navigation_heading = sensitivity_row + card_height + padding,
+    static constexpr int navigation_heading = long_hold_row + card_height + padding,
                          shortcuts_row = navigation_heading + section_heading_height,
                          navigation_row = shortcuts_row + row_pitch,
                          keyboard_row = navigation_row + row_pitch;
@@ -130,6 +135,15 @@ struct Dashboard {
         ct::MinTrackpadSensitivity,   ct::MaxTrackpadSensitivity,
         ct::TrackpadSensitivityStep,  ct::DefaultTrackpadSensitivity,
         "Trackpad sensitivity",       "Adjusts cursor speed when swiping the right pad."};
+    Slider short_hold{Control::ShortHold,  short_hold_row,
+                      ct::MinShortHoldMs,  ct::MaxShortHoldMs,
+                      ct::ShortHoldStepMs, ct::DefaultShortHoldMs,
+                      "Short hold",        "Hold time for Realign and Hold shortcuts."};
+    Slider long_hold{Control::LongHold,  long_hold_row,
+                     ct::MinLongHoldMs,  ct::MaxLongHoldMs,
+                     ct::LongHoldStepMs, ct::DefaultLongHoldMs,
+                     "Long hold",        "Hold time to restart tracking."};
+    std::optional<std::pair<int, int>> pending_holds = {};
     ct::ui::PopupSettings popup;
     Control open_dropdown = Control::None;
     float mouse_x = 0, mouse_y = 0;
@@ -262,7 +276,14 @@ struct Dashboard {
     bool button_visible(const Button &button) const;
     Control hit(float x, float y) const;
     bool available(const Button &button) const;
+    ct::HoldTimings hold_timings() const {
+        return {short_hold.value, long_hold.value};
+    }
+    int slider_min(const Slider &slider) const;
+    int slider_max(const Slider &slider) const;
+    bool hold_drag_active() const;
     void sync_slider(Slider &slider, int value);
+    void sync_hold_durations(int short_hold_ms, int long_hold_ms);
     void adjust_slider(float x);
     void finish_slider_drag();
     void cancel_pointer();

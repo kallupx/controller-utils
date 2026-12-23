@@ -10,7 +10,7 @@ bool includes(uint32_t set, uint32_t part) {
     return part && (set & part) == part;
 }
 
-constexpr double TapGap = .5, ShortHold = 1, LongHold = 5, TimingTolerance = 1e-9;
+constexpr double TapGap = .5, TimingTolerance = 1e-9;
 
 bool short_press(Activation mode) {
     return mode == Activation::Press || mode == Activation::Tap;
@@ -68,12 +68,12 @@ BindingMode displayed_mode(Activation activation) {
                                                  : BindingMode::Press;
 }
 
-const char *activation_hint(Activation activation) {
+std::string activation_hint(Activation activation, const HoldTimings &timings) {
     if (short_hold(activation))
-        return "hold 1 second, then release";
+        return "hold " + hold_duration_hint(timings.short_hold_ms) + ", then release";
     switch (activation) {
     case Activation::Restart:
-        return "hold 5 seconds";
+        return "hold " + hold_duration_hint(timings.long_hold_ms);
     case Activation::DoubleTap:
         return "tap twice";
     case Activation::Tap:
@@ -267,21 +267,20 @@ void BindingRouter::configure() {
         entry.limited_hold = mode == Activation::Hold || (entry.mask & SteamButton);
         entry.wait_for_release =
             entry.supersets || entry.double_tap || entry.has_short_hold || entry.long_holds;
-        entry.release_limit =
-            mode == Activation::Press && !entry.double_tap && !entry.has_short_hold
-                ? (entry.long_holds ? LongHold : std::numeric_limits<double>::infinity())
-                : ShortHold;
     }
 }
 
 BindingResult BindingRouter::update(const Bindings &bindings, BindingActions eligible,
-                                    uint32_t buttons, double now, bool fresh) {
+                                    uint32_t buttons, double now, bool fresh,
+                                    const HoldTimings &timings) {
     BindingResult result;
     buttons &= ButtonMask;
     if (!fresh) {
         reset();
         return result;
     }
+    const double short_hold_seconds = timings.short_seconds();
+    const double long_hold_seconds = timings.long_seconds();
     const bool bindings_changed = bindings_ != bindings;
     const bool eligibility_changed = eligible_ != eligible;
     const bool reset_all =
@@ -343,13 +342,13 @@ BindingResult BindingRouter::update(const Bindings &bindings, BindingActions eli
                  [&](const Candidate &other) { press(other) = {{}, {}, {}, true}; });
     });
 
-    // A five-second action can win between the final down report and release.
+    // A long hold can win between the final down report and release.
     uint64_t long_winners = 0;
     for (size_t i = 0; i < count_; ++i) {
         const auto &entry = candidates_[i];
         const auto &state = press(entry);
         if (entry.mode == Activation::Restart && !state.blocked && state.since &&
-            reached(now - *state.since, LongHold))
+            reached(now - *state.since, long_hold_seconds))
             long_winners |= uint64_t(1) << i;
     }
     const auto update_press = [&](const Candidate &entry, bool is_down) {
@@ -393,22 +392,23 @@ BindingResult BindingRouter::update(const Bindings &bindings, BindingActions eli
             if (holds(mode) && !long_won) {
                 const auto action = BindingAction(entry.action);
                 if (action == BindingAction::Realign &&
-                    !(entry.long_holds && reached(held, ShortHold)))
-                    result.realign = std::clamp(held / ShortHold, 0., 1.);
+                    !(entry.long_holds && reached(held, short_hold_seconds)))
+                    result.realign = std::clamp(held / short_hold_seconds, 0., 1.);
                 if (action == BindingAction::Restart &&
                     (mode != Activation::Restart || !entry.has_short_hold ||
-                     reached(held, ShortHold))) {
+                     reached(held, short_hold_seconds))) {
                     result.restart_on_release = short_hold(mode);
                     const double progress =
                         mode == Activation::Restart
-                            ? (entry.has_short_hold ? (held - ShortHold) / (LongHold - ShortHold)
-                                                    : held / LongHold)
-                            : held / ShortHold;
+                            ? (entry.has_short_hold ? (held - short_hold_seconds) /
+                                                          (long_hold_seconds - short_hold_seconds)
+                                                    : held / long_hold_seconds)
+                            : held / short_hold_seconds;
                     result.restart = std::clamp(progress, 0., 1.);
                 }
-                if (action == BindingAction::Recenter && reached(held, .5) &&
+                if (action == BindingAction::Recenter && reached(held, short_hold_seconds * .5) &&
                     (!entry.limited_hold || !reached(held, 4)))
-                    result.recenter = std::min(held / ShortHold, 1.);
+                    result.recenter = std::min(held / short_hold_seconds, 1.);
             }
             return;
         }
@@ -427,11 +427,16 @@ BindingResult BindingRouter::update(const Bindings &bindings, BindingActions eli
         }
         if (mode == Activation::Restart && long_won && !state.committed)
             fire();
-        if (short_hold(mode) && reached(held, ShortHold) && !long_won &&
+        if (short_hold(mode) && reached(held, short_hold_seconds) && !long_won &&
             (!entry.limited_hold || !reached(held, 4)))
             fire();
         if (short_press(mode) || mode == Activation::DoubleTap) {
-            if (!state.committed && !long_won && !reached(held, entry.release_limit)) {
+            const double limit =
+                mode == Activation::Press && !entry.double_tap && !entry.has_short_hold
+                    ? (entry.long_holds ? long_hold_seconds
+                                        : std::numeric_limits<double>::infinity())
+                    : short_hold_seconds;
+            if (!state.committed && !long_won && !reached(held, limit)) {
                 if (state.second) {
                     if (mode == Activation::DoubleTap)
                         fire();

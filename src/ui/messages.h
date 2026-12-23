@@ -1,6 +1,7 @@
 #pragma once
 #include "body_pose.h"
 #include "interaction/bindings.h"
+#include "interaction/hold_durations.h"
 #include "interaction/pointer_angle.h"
 #include "interaction/trackpad_sensitivity.h"
 #include "popup_settings.h"
@@ -28,6 +29,7 @@ struct Status {
     bool enabled, binding_capture, steam_shortcuts, autostart, pinned;
     int smoothing;
     int pointer_angle_deg, trackpad_sensitivity_percent;
+    int short_hold_ms = DefaultShortHoldMs, long_hold_ms = DefaultLongHoldMs;
     std::optional<bool> gamepad_connected, status_attention;
     std::optional<SoftwareUpdate> update;
     PopupSettings popup;
@@ -37,9 +39,9 @@ struct Status {
   private:
     auto fields() const -> decltype(auto) {
         return std::tie(message, enabled, binding_capture, steam_shortcuts, autostart, pinned,
-                        smoothing, pointer_angle_deg, trackpad_sensitivity_percent,
-                        gamepad_connected, status_attention, update, popup.size, popup.position,
-                        bindings, binding_message);
+                        smoothing, pointer_angle_deg, trackpad_sensitivity_percent, short_hold_ms,
+                        long_hold_ms, gamepad_connected, status_attention, update, popup.size,
+                        popup.position, bindings, binding_message);
     }
 
   public:
@@ -85,6 +87,9 @@ struct PointerAngle {
 struct TrackpadSensitivity {
     int percent;
 };
+struct HoldDurations {
+    int short_hold_ms, long_hold_ms;
+};
 struct PopupChanged {
     PopupSettings settings;
 };
@@ -102,7 +107,7 @@ struct OriginChanged {
     std::array<double, 12> transform;
 };
 struct Quit {};
-using Event = std::variant<Action, PointerEnabled, PointerAngle, TrackpadSensitivity, PopupChanged,
-                           KeyboardState, OriginChanged, BindingEdit, Quit>;
+using Event = std::variant<Action, PointerEnabled, PointerAngle, TrackpadSensitivity, HoldDurations,
+                           PopupChanged, KeyboardState, OriginChanged, BindingEdit, Quit>;
 using EventSink = std::function<void(Event)>;
 } // namespace ct::ui
