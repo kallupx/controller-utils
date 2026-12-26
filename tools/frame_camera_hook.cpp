@@ -87,12 +87,168 @@ static_assert(!synchronized_views({1, 1, .9992, 1.0008}, AllMask));
 static_assert(!synchronized_views({1, 1.004, 1, 1}, FrontMask));
 static_assert(!synchronized_views({0, 1, 1, 1}, FrontMask));
 
+enum class Exposure { Ignore, Ir, Scene };
+
 // In 50/60 Hz lighting modes the scene follows IR by 21.62/24.95 ms respectively.
+// At 60 Hz SLAM with 30 Hz controller IR, an extra scene frame sits 8.29 ms after IR and
+// 16.67 ms before the next scene (15/20 ms at 50 Hz).
+constexpr bool ir_gap(double seconds) {
+    return seconds > .007 && seconds < .010;
+}
+constexpr bool short_gap(double seconds) {
+    return seconds >= .0055 && seconds <= .0125;
+}
+constexpr bool fast_scene_gap(double seconds) {
+    return seconds >= .013 && seconds <= .0185;
+}
 constexpr bool scene_gap(double seconds) {
-    return seconds >= .020 && seconds <= .026;
+    return seconds >= .0195 && seconds <= .026;
+}
+constexpr bool stock_ir_preceding_gap(double seconds) {
+    return seconds >= .0195 && seconds <= .036;
 }
 static_assert(scene_gap(.021622) && scene_gap(.024955));
 static_assert(!scene_gap(.008378) && !scene_gap(.030) && !scene_gap(1. / 30));
+
+struct ExposureCadence {
+    double last_sof = 0;
+    double last_gap = 0;
+    bool fast_scene = false;
+    uint8_t stock_streak = 0;
+
+    constexpr void reset_phase() {
+        last_gap = 0;
+        fast_scene = false;
+        stock_streak = 0;
+    }
+    constexpr void reset() {
+        last_sof = 0;
+        reset_phase();
+    }
+
+    constexpr Exposure classify(double sof) {
+        const double previous = last_sof;
+        last_sof = sof;
+        if (!previous || sof <= previous) {
+            reset_phase();
+            return Exposure::Ignore;
+        }
+        const double gap = sof - previous;
+        if (gap > .050) {
+            reset_phase();
+            return Exposure::Ignore;
+        }
+        const double prev = last_gap;
+        last_gap = gap;
+        if (fast_scene_gap(gap)) {
+            if (short_gap(prev)) {
+                fast_scene = true;
+                stock_streak = 0;
+                return Exposure::Scene;
+            }
+            if (fast_scene)
+                stock_streak = 0;
+            return Exposure::Ignore;
+        }
+        if (ir_gap(gap)) {
+            if (fast_scene_gap(prev)) {
+                fast_scene = true;
+                stock_streak = 0;
+                return Exposure::Ir;
+            }
+            if (!fast_scene && stock_ir_preceding_gap(prev))
+                return Exposure::Ir;
+            return Exposure::Ignore;
+        }
+        if (scene_gap(gap) && short_gap(prev)) {
+            if (fast_scene) {
+                if (++stock_streak < 2)
+                    return Exposure::Ignore;
+                fast_scene = false;
+                stock_streak = 0;
+            }
+            return Exposure::Scene;
+        }
+        return Exposure::Ignore;
+    }
+};
+
+template <size_t N>
+constexpr bool check_cadence(const std::array<double, N> &gaps,
+                             const std::array<Exposure, N> &expected) {
+    ExposureCadence cadence{};
+    double sof = 10.;
+    if (cadence.classify(sof) != Exposure::Ignore)
+        return false;
+    for (size_t i = 0; i < N; ++i) {
+        sof += gaps[i];
+        if (cadence.classify(sof) != expected[i])
+            return false;
+    }
+    return true;
+}
+
+static_assert(check_cadence<6>({.008378, .024955, .008378, .024955, .008378, .024955},
+                               {Exposure::Ignore, Exposure::Scene, Exposure::Ir, Exposure::Scene,
+                                Exposure::Ir, Exposure::Scene}));
+static_assert(check_cadence<6>({.021622, .008378, .021622, .008378, .030000, .008378},
+                               {Exposure::Ignore, Exposure::Ir, Exposure::Scene, Exposure::Ir,
+                                Exposure::Ignore, Exposure::Ir}));
+static_assert(check_cadence<9>(
+    {.008289, .016667, .008378, .008289, .016667, .008378, .008289, .016667, .008378},
+    {Exposure::Ignore, Exposure::Scene, Exposure::Ir, Exposure::Ignore, Exposure::Scene,
+     Exposure::Ir, Exposure::Ignore, Exposure::Scene, Exposure::Ir}));
+static_assert(check_cadence<6>({.006622, .015000, .008378, .006622, .015000, .008378},
+                               {Exposure::Ignore, Exposure::Scene, Exposure::Ir, Exposure::Ignore,
+                                Exposure::Scene, Exposure::Ir}));
+static_assert(check_cadence<6>({.011622, .020000, .008378, .011622, .020000, .008378},
+                               {Exposure::Ignore, Exposure::Scene, Exposure::Ir, Exposure::Ignore,
+                                Exposure::Scene, Exposure::Ir}));
+static_assert(
+    check_cadence<8>({.008289, .016667, .008378, .008289, .025045, .008289, .016667, .008378},
+                     {Exposure::Ignore, Exposure::Scene, Exposure::Ir, Exposure::Ignore,
+                      Exposure::Ignore, Exposure::Ignore, Exposure::Scene, Exposure::Ir}));
+static_assert(
+    check_cadence<8>({.008289, .016667, .008378, .024955, .008378, .008289, .016667, .008378},
+                     {Exposure::Ignore, Exposure::Scene, Exposure::Ir, Exposure::Ignore,
+                      Exposure::Ignore, Exposure::Ignore, Exposure::Scene, Exposure::Ir}));
+static_assert(check_cadence<7>({.008289, .016667, .008378, .033333, .008289, .016667, .008378},
+                               {Exposure::Ignore, Exposure::Scene, Exposure::Ir, Exposure::Ignore,
+                                Exposure::Ignore, Exposure::Scene, Exposure::Ir}));
+static_assert(check_cadence<9>(
+    {.008289, .016667, .008378, .008289, .016667, .016667, .016667, .008378, .008289},
+    {Exposure::Ignore, Exposure::Scene, Exposure::Ir, Exposure::Ignore, Exposure::Scene,
+     Exposure::Ignore, Exposure::Ignore, Exposure::Ir, Exposure::Ignore}));
+static_assert(check_cadence<4>({.016667, .008378, .008289, .016667},
+                               {Exposure::Ignore, Exposure::Ir, Exposure::Ignore,
+                                Exposure::Scene}));
+static_assert(check_cadence<4>({.008378, .008289, .016667, .008378},
+                               {Exposure::Ignore, Exposure::Ignore, Exposure::Scene,
+                                Exposure::Ir}));
+static_assert(check_cadence<6>({.024955, .008378, .033333, .024955, .008378, .024955},
+                               {Exposure::Ignore, Exposure::Ir, Exposure::Ignore, Exposure::Ignore,
+                                Exposure::Ir, Exposure::Scene}));
+static_assert(check_cadence<14>({.008378, .024955, .008378, .008289, .016667, .008378, .024955,
+                                 .008378, .024955, .008378, .500000, .008289, .016667, .008378},
+                                {Exposure::Ignore, Exposure::Scene, Exposure::Ir, Exposure::Ignore,
+                                 Exposure::Scene, Exposure::Ir, Exposure::Ignore, Exposure::Ignore,
+                                 Exposure::Scene, Exposure::Ir, Exposure::Ignore, Exposure::Ignore,
+                                 Exposure::Scene, Exposure::Ir}));
+static_assert(check_cadence<4>({1. / 30, 1. / 30, 1. / 30, 1. / 30},
+                               {Exposure::Ignore, Exposure::Ignore, Exposure::Ignore,
+                                Exposure::Ignore}));
+static_assert(check_cadence<4>({1. / 45, 1. / 45, 1. / 45, 1. / 45},
+                               {Exposure::Ignore, Exposure::Ignore, Exposure::Ignore,
+                                Exposure::Ignore}));
+static_assert(check_cadence<4>({1. / 60, 1. / 60, 1. / 60, 1. / 60},
+                               {Exposure::Ignore, Exposure::Ignore, Exposure::Ignore,
+                                Exposure::Ignore}));
+static_assert(check_cadence<4>({1. / 90, 1. / 90, 1. / 90, 1. / 90},
+                               {Exposure::Ignore, Exposure::Ignore, Exposure::Ignore,
+                                Exposure::Ignore}));
+static_assert(check_cadence<4>({1. / 120, 1. / 120, 1. / 120, 1. / 120},
+                               {Exposure::Ignore, Exposure::Ignore, Exposure::Ignore,
+                                Exposure::Ignore}));
 
 struct LumaPlane {
     uint32_t stride = 0, size = 0;
@@ -178,7 +334,7 @@ struct Camera {
     size_t dma_size;
     std::string serial;
     std::atomic<int> device{-1}, retired{-1};
-    double last_sof = 0;
+    ExposureCadence cadence{};
     std::optional<LumaPlane> isp_luma = std::nullopt;
     uint32_t stride = 0;
     std::array<Metadata, VIDEO_MAX_FRAME> metadata{};
@@ -385,7 +541,7 @@ class CameraHook {
         auto &camera = cameras[index];
         const int active = camera.device.load();
         ++camera.generation;
-        camera.last_sof = 0;
+        camera.cadence.reset();
         for (auto &entry : camera.metadata)
             entry.reset();
         if (leased.views[index].device == active)
@@ -515,6 +671,8 @@ class CameraHook {
         reader = std::move(client);
         pidfd = std::move(process_fd);
         last_published = {};
+        for (auto &camera : cameras)
+            camera.cadence.reset();
         want_scene = true;
         cache_enabled = false;
     }
@@ -624,11 +782,12 @@ class CameraHook {
         const double sof = sof_time(camera, buffer.m.planes[1]);
         if (!sof)
             return;
-        const double gap = sof - std::exchange(camera.last_sof, sof);
-        const bool ir = gap > .007 && gap < .010;
+        const auto exposure = camera.cadence.classify(sof);
         const bool front = index < FrontViews;
-        if (!ir && (!want_scene || !front || !scene_gap(gap)))
+        if (exposure == Exposure::Ignore ||
+            (exposure == Exposure::Scene && (!want_scene || !front)))
             return;
+        const bool ir = exposure == Exposure::Ir;
         auto &view = pending[ir].views[index];
         if (sof <= std::max(last_published[ir], view.sof) + Tolerance)
             return;
@@ -877,7 +1036,7 @@ class CameraHook {
                         camera.retired_generation = camera.generation;
                         camera.retired.store(old);
                         ++camera.generation;
-                        camera.last_sof = 0;
+                        camera.cadence.reset();
                         for (auto &entry : camera.metadata)
                             entry.reset();
                         for (auto &group : pending)
